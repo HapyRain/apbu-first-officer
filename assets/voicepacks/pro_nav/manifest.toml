@@ -1,0 +1,1113 @@
+schema_version = 1
+
+[pack]
+id = "pro_nav"
+name = "专业车机导航"
+description = "沉稳清晰的航空专业导航语音，咬字利落克制，适合长途与沉浸飞行"
+version = 1
+language = "zh-CN"
+
+[doubao]
+# 语音合成大模型 3.0（Seed-TTS 3.0，voice.cn-beijing.volces.com）；旧 2.0 用 api_version = "v3" + seed-tts-2.0
+api_version = "v3.0"
+# 3.0 由 model_id=doubao-seed-tts-3.0 + 路径里的音色选模型；resource_id 仅用于标注与区分 build_lock
+resource_id = "seed-tts-3.0"
+cluster = "volcano_tts"
+# 3.0 音色：甜美桃子 3.0（备选：multi_female_tuanzi_v3_uranus_bigtts 团子 / multi_female_zhixingnv_v3_uranus_bigtts 知性女声 / multi_male_m191_v3_uranus_bigtts 云舟）
+voice_type = "multi_female_tianmeitaozi_v3_uranus_bigtts"
+sample_rate = 24000
+speed_ratio = 1.03
+loudness_rate = 0
+emotion = ""
+
+[dsp]
+target_lufs = -16.0
+true_peak_dbtp = -1.0
+trim_lead_threshold_db = -42.0
+trim_trail_threshold_db = -48.0
+lead_pad_ms = 8
+trail_pad_ms = 35
+codec = "ogg_vorbis"
+vorbis_quality = 3.0
+
+# ---------------------------------------------------------------------------
+# 分组 A：角色入座、待机与设置试听（4 个 ClipId）
+# ---------------------------------------------------------------------------
+
+[[clips]]
+id = "seat_entered_pilot"
+priority = "p3"
+variants = [
+  "主驾已就位，飞行导航系统已开启。",
+  "您已入座主驾驶位，全程语音为您护航。",
+]
+
+[[clips]]
+id = "seat_entered_copilot"
+priority = "p3"
+variants = [
+  "副驾已就位，协同飞行导航已开启。",
+  "您已入座副驾驶位，导航与检查单已同步开启。",
+]
+
+[[clips]]
+id = "seat_left_standby"
+priority = "p3"
+variants = [
+  "已离开驾驶座，部分权限被关闭，保留高危告警提醒。",
+]
+
+[[clips]]
+id = "audition_sample"
+priority = "p2"
+variants = [
+  "您好，我是专业飞行导航助手，前方航线畅通，祝您本次航班平安顺飞。",
+]
+
+# ---------------------------------------------------------------------------
+# 分组 B：起飞前检查单（18 个 ClipId，含 1~10 号座离散整句）
+# ---------------------------------------------------------------------------
+
+[[clips]]
+id = "pre_takeoff_door_main"
+priority = "p2"
+variants = [
+  "起飞前提醒，主舱门尚未关闭，请确认关门。",
+]
+
+[[clips]]
+id = "pre_takeoff_door_exit_l"
+priority = "p2"
+variants = [
+  "起飞前提醒，左侧应急出口尚未关闭。",
+]
+
+[[clips]]
+id = "pre_takeoff_door_exit_r"
+priority = "p2"
+variants = [
+  "起飞前提醒，右侧应急出口尚未关闭。",
+]
+
+[[clips]]
+id = "pre_takeoff_doors_multi"
+priority = "p2"
+variants = [
+  "起飞前提醒，多扇舱门未关闭，请全部关闭后再滑跑。",
+]
+
+[[clips]]
+id = "pre_takeoff_ramp_down"
+priority = "p2"
+variants = [
+  "登机坡道尚未收回，请在起飞前收好登机梯。",
+]
+
+[[clips]]
+id = "pre_takeoff_belt_sign"
+priority = "p2"
+variants = [
+  "安全带提示灯尚未点亮，请先打开安全带灯。",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_unbuckled_summary"
+priority = "p2"
+variants = [
+  "客舱内仍有乘客未系好安全带，请检查确认。",
+  "起飞前检查，尚有就座乘客未扣好安全带。",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_1"
+priority = "p2"
+variants = [
+  "一号座乘客尚未系好安全带，请提醒系带。",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_2"
+priority = "p2"
+variants = [
+  "二号座乘客尚未系好安全带，请提醒系带。",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_3"
+priority = "p2"
+variants = [
+  "三号座乘客尚未系好安全带，请提醒系带。",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_4"
+priority = "p2"
+variants = [
+  "四号座乘客尚未系好安全带，请提醒系带。",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_5"
+priority = "p2"
+variants = [
+  "五号座乘客尚未系好安全带，请提醒系带。",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_6"
+priority = "p2"
+variants = [
+  "六号座乘客尚未系好安全带，请提醒系带。",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_7"
+priority = "p2"
+variants = [
+  "七号座乘客尚未系好安全带，请提醒系带。",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_8"
+priority = "p2"
+variants = [
+  "八号座乘客尚未系好安全带，请提醒系带。",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_9"
+priority = "p2"
+variants = [
+  "九号座乘客尚未系好安全带，请提醒系带。",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_10"
+priority = "p2"
+variants = [
+  "十号座乘客尚未系好安全带，请提醒系带。",
+]
+
+[[clips]]
+id = "pre_takeoff_ready"
+priority = "p3"
+variants = [
+  "起飞前检查单已全部完成，具备起飞条件，请推油门起飞。",
+  "舱门与安全带均已就绪，允许起飞。",
+]
+
+# ---------------------------------------------------------------------------
+# 分组 C：起飞、爬升检查单与空中开门（10 个 ClipId）
+# ---------------------------------------------------------------------------
+
+[[clips]]
+id = "takeoff_started"
+priority = "p3"
+variants = [
+  "开始起飞滑跑，请保持跑道中心线。",
+  "已进入起飞阶段，注意加速抬轮。",
+]
+
+[[clips]]
+id = "takeoff_airborne"
+priority = "p3"
+variants = [
+  "飞机已安全离地，请保持稳定爬升率。",
+]
+
+[[clips]]
+id = "post_takeoff_gear_up"
+priority = "p2"
+variants = [
+  "起飞后起落架尚未收回，请及时收起以降低阻力。",
+  "提醒，起落架仍处于放下状态，请收回起落架。",
+]
+
+[[clips]]
+id = "post_takeoff_flaps_up"
+priority = "p2"
+variants = [
+  "已进入巡航爬升，请及时收回襟翼提升空速。",
+  "提醒，襟翼尚未收回，请注意收起襟翼。",
+]
+
+[[clips]]
+id = "post_takeoff_gear_and_flaps_up"
+priority = "p2"
+variants = [
+  "已完成离地爬升，请及时收回起落架和襟翼，减少油耗。",
+]
+
+[[clips]]
+id = "airborne_door_open_main"
+priority = "p1"
+variants = [
+  "警告，主舱门在空中被打开，请立即关闭主舱门！",
+]
+
+[[clips]]
+id = "airborne_door_open_exit_l"
+priority = "p1"
+variants = [
+  "警告，左侧应急出口空中开启，请立即关闭！",
+]
+
+[[clips]]
+id = "airborne_door_open_exit_r"
+priority = "p1"
+variants = [
+  "警告，右侧应急出口空中开启，请立即关闭！",
+]
+
+[[clips]]
+id = "airborne_door_open_ramp"
+priority = "p1"
+variants = [
+  "警告，尾部坡道门在空中处于展开状态，请立即收回！",
+]
+
+[[clips]]
+id = "airborne_door_open_generic"
+priority = "p1"
+variants = [
+  "警告，检测到舱门在空中开启，请立即检查并关闭！",
+]
+
+# ---------------------------------------------------------------------------
+# 分组 D：巡航离散里程节点（9 个 ClipId）
+# ---------------------------------------------------------------------------
+
+[[clips]]
+id = "nav_rem_60km"
+priority = "p3"
+variants = [
+  "距离目的地还有六十公里，当前航线正常，请平稳巡航。",
+]
+
+[[clips]]
+id = "nav_rem_50km"
+priority = "p3"
+variants = [
+  "距离目的地还有五十公里，请继续沿当前航线飞行。",
+]
+
+[[clips]]
+id = "nav_rem_40km"
+priority = "p3"
+variants = [
+  "距离目的地还有四十公里，注意监控油量与航向。",
+]
+
+[[clips]]
+id = "nav_rem_30km"
+priority = "p3"
+variants = [
+  "距离目的地还有三十公里，航程已过大半。",
+]
+
+[[clips]]
+id = "nav_rem_20km"
+priority = "p3"
+variants = [
+  "距离目的地还有二十公里，请留意后续下降时机。",
+]
+
+[[clips]]
+id = "nav_rem_15km"
+priority = "p3"
+variants = [
+  "距离目的地还有十五公里，建议逐步规划进近高度。",
+]
+
+[[clips]]
+id = "nav_rem_10km"
+priority = "p3"
+variants = [
+  "距离目的地还有十公里，即将进入进近区域，请做好减速准备。自动驾驶会在一公里后强制解除。",
+]
+
+[[clips]]
+id = "nav_rem_5km"
+priority = "p3"
+variants = [
+  "距离目的地还有五公里，请对准跑道方向准备进近。",
+]
+
+[[clips]]
+id = "nav_rem_2km"
+priority = "p3"
+variants = [
+  "距离目的地仅剩两公里，请注意控制高度与下降率。",
+]
+
+# ---------------------------------------------------------------------------
+# 分组 E：偏航纠偏、节能建议、低油量与 AP 断开（10 个 ClipId）
+# ---------------------------------------------------------------------------
+
+[[clips]]
+id = "nav_off_route_turn_left"
+priority = "p2"
+variants = [
+  "您已偏离航线，请向左修正航向。",
+  "航线偏右较多，请及时向左转回主航线。",
+]
+
+[[clips]]
+id = "nav_off_route_turn_right"
+priority = "p2"
+variants = [
+  "您已偏离航线，请向右修正航向。",
+  "航线偏左较多，请及时向右转回主航线。",
+]
+
+[[clips]]
+id = "nav_off_route_slight_left"
+priority = "p2"
+variants = [
+  "航向略微偏右，建议小幅向左微调。",
+]
+
+[[clips]]
+id = "nav_off_route_slight_right"
+priority = "p2"
+variants = [
+  "航向略微偏左，建议小幅向右微调。",
+]
+
+[[clips]]
+id = "nav_off_route_generic"
+priority = "p2"
+variants = [
+  "您已偏离预定航线，请注意对照航向及时修正。",
+]
+
+[[clips]]
+id = "nav_back_on_route"
+priority = "p3"
+variants = [
+  "已重新回到主航线，请保持当前航向。",
+]
+
+[[clips]]
+id = "cruise_high_throttle_tip"
+priority = "p2"
+variants = [
+  "当前油门长期处于高负荷，空速充足，建议适当收油门节省燃油。",
+  "巡航推力偏大，可小幅收油以降低油耗。",
+]
+
+[[clips]]
+id = "fuel_low_caution"
+priority = "p2"
+variants = [
+  "燃油余量偏低，请注意控制油门并尽量直飞目的地。",
+]
+
+[[clips]]
+id = "fuel_low_critical"
+priority = "p1"
+variants = [
+  "警告，燃油严重不足，请立即节能直飞尽快着陆！",
+]
+
+[[clips]]
+id = "ap_tripped_unexpected"
+priority = "p2"
+variants = [
+  "注意，自动驾驶已意外断开，请立即接管手动操控。",
+  "自动驾驶已跳开，请手动稳住飞机姿态。",
+]
+
+# ---------------------------------------------------------------------------
+# 分组 F：进近与着陆引导（10 个 ClipId）
+# ---------------------------------------------------------------------------
+
+[[clips]]
+id = "approach_prepare"
+priority = "p2"
+variants = [
+  "已进入进近阶段，请减速下降，准备放起落架与襟翼并开安全带灯。",
+  "进入降落进近程序，请检查起落架、襟翼及安全带指示灯。",
+]
+
+[[clips]]
+id = "approach_gear_missing"
+priority = "p1"
+variants = [
+  "警告，低空进近尚未放下起落架，请立即放起落架！",
+]
+
+[[clips]]
+id = "approach_flaps_missing"
+priority = "p2"
+variants = [
+  "进近检查提醒，襟翼尚未展开，建议放下襟翼辅助减速。",
+]
+
+[[clips]]
+id = "approach_belt_sign_off"
+priority = "p2"
+variants = [
+  "进近提醒，安全带提示灯未亮，请及时开启。",
+]
+
+[[clips]]
+id = "approach_descent_too_fast"
+priority = "p2"
+variants = [
+  "下降率偏大，请注意轻拉机头拉平，准备轻着陆。",
+  "下降过快，请适当带杆减小垂直速度。",
+]
+
+[[clips]]
+id = "approach_flare_now"
+priority = "p1"
+variants = [
+  "即将接地，立即轻拉机头拉平！",
+  "高度接近跑道，请柔和拉平接地！",
+]
+
+[[clips]]
+id = "approach_bank_too_steep"
+priority = "p2"
+variants = [
+  "进近姿态倾斜偏大，请及时改平机翼并对正姿态。",
+]
+
+[[clips]]
+id = "landing_touchdown_smooth"
+priority = "p3"
+variants = [
+  "平稳接地，轻着陆表现优秀，请减速滑跑至停稳。",
+  "完美轻着陆，请稳住方向减速刹车。",
+]
+
+[[clips]]
+id = "landing_touchdown_hard"
+priority = "p3"
+variants = [
+  "飞机已接地，着陆下降率偏大，请减速稳住滑跑。",
+  "已接地，本次着陆略重，请注意刹车停稳。",
+]
+
+[[clips]]
+id = "landing_complete_arrived"
+priority = "p3"
+variants = [
+  "飞机已停稳，本次航班顺利到达目的地，辛苦了。",
+  "已安全到达并停稳，欢迎来到目的地机场。",
+]
+
+# ---------------------------------------------------------------------------
+# 分组 G：P0 致命紧急与核心故障告警（17 个 ClipId，严控 <= 16 有效字）
+# ---------------------------------------------------------------------------
+
+[[clips]]
+id = "gpws_pull_up"
+priority = "p0"
+speed_ratio = 1.12
+variants = [
+  "高度过低，立即拉起！",
+  "近地告警，拉起机头！",
+]
+
+[[clips]]
+id = "stall_recover"
+priority = "p0"
+speed_ratio = 1.12
+variants = [
+  "飞机失速，推杆增速！",
+  "失速告警，压低机头给油！",
+]
+
+[[clips]]
+id = "crashed"
+priority = "p0"
+speed_ratio = 1.12
+variants = [
+  "飞机坠毁，本次航班终止。",
+]
+
+[[clips]]
+id = "ditched_water"
+priority = "p0"
+speed_ratio = 1.12
+variants = [
+  "飞机水上迫降，本次航班终止。",
+]
+
+[[clips]]
+id = "hazard_fire_start_solo"
+priority = "p0"
+speed_ratio = 1.12
+variants = [
+  "客舱起火，请开自驾前往灭火！",
+]
+
+[[clips]]
+id = "hazard_fire_start_multi"
+priority = "p0"
+speed_ratio = 1.12
+variants = [
+  "客舱起火，请通知乘务员立即灭火！",
+]
+
+[[clips]]
+id = "hazard_fire_escalate_solo"
+priority = "p0"
+speed_ratio = 1.12
+variants = [
+  "火势扩大，请立刻开自驾灭火！",
+]
+
+[[clips]]
+id = "hazard_fire_escalate_multi"
+priority = "p0"
+speed_ratio = 1.12
+variants = [
+  "火势持续扩大，请催促乘务员灭火！",
+]
+
+[[clips]]
+id = "kitchen_fire_solo"
+priority = "p0"
+speed_ratio = 1.12
+variants = [
+  "厨房起火，机身掉耐久，请去灭火！",
+]
+
+[[clips]]
+id = "kitchen_fire_multi"
+priority = "p0"
+speed_ratio = 1.12
+variants = [
+  "厨房暗火，机身掉耐久，请通知乘务！",
+]
+
+[[clips]]
+id = "cabin_breach_solo"
+priority = "p0"
+speed_ratio = 1.12
+variants = [
+  "破窗失压，请开自驾前往修补！",
+]
+
+[[clips]]
+id = "cabin_breach_multi"
+priority = "p0"
+speed_ratio = 1.12
+variants = [
+  "破窗失压，请通知乘务员立即修补！",
+]
+
+[[clips]]
+id = "engine_fail_left_solo"
+priority = "p0"
+speed_ratio = 1.12
+variants = [
+  "左引擎失效，稳住姿态并重启！",
+]
+
+[[clips]]
+id = "engine_fail_left_multi"
+priority = "p0"
+speed_ratio = 1.12
+variants = [
+  "左引擎失效，稳住姿态并通知乘务！",
+]
+
+[[clips]]
+id = "engine_fail_right_solo"
+priority = "p0"
+speed_ratio = 1.12
+variants = [
+  "右引擎失效，稳住姿态并重启！",
+]
+
+[[clips]]
+id = "engine_fail_right_multi"
+priority = "p0"
+speed_ratio = 1.12
+variants = [
+  "右引擎失效，稳住姿态并通知乘务！",
+]
+
+[[clips]]
+id = "engine_fail_both"
+priority = "p0"
+speed_ratio = 1.12
+variants = [
+  "双引擎全部失效，立即稳住滑翔！",
+]
+
+# ---------------------------------------------------------------------------
+# 分组 H：P1 高危威胁、断电、结冰与严重损伤（12 个 ClipId）
+# ---------------------------------------------------------------------------
+
+[[clips]]
+id = "power_trip_solo"
+priority = "p1"
+variants = [
+  "全机断电跳闸，请开启自动驾驶前去复位保险丝。",
+]
+
+[[clips]]
+id = "power_trip_multi"
+priority = "p1"
+variants = [
+  "全机断电跳闸，请通知乘务员前往复位保险丝。",
+]
+
+[[clips]]
+id = "icing_warning_solo"
+priority = "p1"
+variants = [
+  "机体出现结冰，请留意操控并适时开自驾除冰。",
+]
+
+[[clips]]
+id = "icing_warning_multi"
+priority = "p1"
+variants = [
+  "机体出现结冰，请稳住操控并通知乘务员除冰。",
+]
+
+[[clips]]
+id = "threat_birds_ahead"
+priority = "p1"
+variants = [
+  "正前方发现鸟群，建议立即拉升或转向躲避！",
+]
+
+[[clips]]
+id = "threat_birds_above"
+priority = "p1"
+variants = [
+  "上方发现鸟群，请保持或小幅下降高度规避！",
+]
+
+[[clips]]
+id = "threat_birds_left"
+priority = "p1"
+variants = [
+  "左前方发现鸟群，建议向右转向或拉升躲避！",
+]
+
+[[clips]]
+id = "threat_birds_right"
+priority = "p1"
+variants = [
+  "右前方发现鸟群，建议向左转向或拉升躲避！",
+]
+
+[[clips]]
+id = "threat_unknown_ahead"
+priority = "p1"
+variants = [
+  "正前方发现高速不明威胁，请立即规避！",
+]
+
+[[clips]]
+id = "threat_unknown_left"
+priority = "p1"
+variants = [
+  "左前方发现不明威胁，建议向右或拉升规避！",
+]
+
+[[clips]]
+id = "threat_unknown_right"
+priority = "p1"
+variants = [
+  "右前方发现不明威胁，建议向左或拉升规避！",
+]
+
+[[clips]]
+id = "hull_low_warning"
+priority = "p1"
+variants = [
+  "警告，机身结构耐久过低，请优先控制险情并平稳飞行。",
+]
+
+# ---------------------------------------------------------------------------
+# 分组 I：状态恢复、天气变化与详细档客舱细节（17 个 ClipId）
+# ---------------------------------------------------------------------------
+
+[[clips]]
+id = "hazard_fire_cleared"
+priority = "p3"
+variants = [
+  "客舱火情已扑灭，警报解除。",
+]
+
+[[clips]]
+id = "kitchen_fire_cleared"
+priority = "p3"
+variants = [
+  "厨房火情已控制，机身耐久恢复稳定。",
+]
+
+[[clips]]
+id = "cabin_breach_cleared"
+priority = "p3"
+variants = [
+  "破损舷窗已修补，客舱压力恢复正常。",
+]
+
+[[clips]]
+id = "power_restored"
+priority = "p3"
+variants = [
+  "电力供应已恢复正常。",
+]
+
+[[clips]]
+id = "engine_restarted"
+priority = "p3"
+variants = [
+  "引擎重启成功，推力已恢复正常。",
+]
+
+[[clips]]
+id = "icing_cleared"
+priority = "p3"
+variants = [
+  "机身结冰已清除，气动状态恢复正常。",
+]
+
+[[clips]]
+id = "weather_turbulence"
+priority = "p3"
+variants = [
+  "前方进入颠簸气流区，请确认安全带灯开启并稳住操控。",
+]
+
+[[clips]]
+id = "weather_storm"
+priority = "p3"
+variants = [
+  "即将进入风暴天气区，颠簸加剧，请警惕结冰与设备异常。",
+]
+
+[[clips]]
+id = "weather_ice"
+priority = "p3"
+variants = [
+  "进入结冰气象区，请密切关注机体结冰情况。",
+]
+
+[[clips]]
+id = "weather_air_pockets"
+priority = "p3"
+variants = [
+  "前方出现气流空洞，可能伴随高度骤降，请注意保持高度。",
+]
+
+[[clips]]
+id = "weather_clear"
+priority = "p3"
+variants = [
+  "已驶离恶劣天气区，当前气象转晴。",
+]
+
+[[clips]]
+id = "microwave_done_tip"
+priority = "p3"
+variants = [
+  "提示，客舱微波炉加热已完成，请尽快取出餐食以免烤糊起火。",
+]
+
+[[clips]]
+id = "cabin_puddle_solo"
+priority = "p3"
+variants = [
+  "客舱出现积水，巡航平稳时可开自驾清理。",
+]
+
+[[clips]]
+id = "cabin_puddle_multi"
+priority = "p3"
+variants = [
+  "客舱出现积水，可通知乘务员前往清理。",
+]
+
+[[clips]]
+id = "cabin_vomit_solo"
+priority = "p3"
+variants = [
+  "客舱出现乘客呕吐物，有空请开自驾清理。",
+]
+
+[[clips]]
+id = "cabin_vomit_multi"
+priority = "p3"
+variants = [
+  "客舱出现乘客呕吐物，请通知乘务员尽快处理。",
+]
+
+[[clips]]
+id = "cabin_leak_overflow"
+priority = "p3"
+variants = [
+  "客舱出现漏水溢流，请注意安排处理。",
+]
+
+# ---------------------------------------------------------------------------
+# 分组 J：前瞻预判、巡航控速与进近规划（14 个 ClipId + 35 个动态拼接 Token）
+# ---------------------------------------------------------------------------
+
+[[clips]]
+id = "nav_upcoming_turn_left"
+priority = "p2"
+variants = [
+  "前方弯道，请准备向左转向。",
+]
+
+[[clips]]
+id = "nav_upcoming_turn_right"
+priority = "p2"
+variants = [
+  "前方弯道，请准备向右转向。",
+]
+
+[[clips]]
+id = "nav_upcoming_ridge_climb"
+priority = "p1"
+variants = [
+  "前方出现山脊，建议提前拉升高度，注意地形净空。",
+]
+
+[[clips]]
+id = "nav_upcoming_weather_storm"
+priority = "p2"
+variants = [
+  "前方即将接近雷暴区，请提前规划绕行或稳住姿态。",
+]
+
+[[clips]]
+id = "nav_upcoming_weather_ice"
+priority = "p2"
+variants = [
+  "前方即将接近结冰区，请提前留意防冰与操控。",
+]
+
+[[clips]]
+id = "nav_upcoming_weather_turbulence"
+priority = "p2"
+variants = [
+  "前方即将接近强湍流区，建议提前控速并稳住机身。",
+]
+
+[[clips]]
+id = "nav_upcoming_weather_air_pockets"
+priority = "p2"
+variants = [
+  "前方即将接近气穴区，可能出现高度骤降，请提前规划。",
+]
+
+[[clips]]
+id = "cruise_speed_periodic"
+priority = "p3"
+variants = [
+  "当前巡航空速稳定，飞行状态良好。",
+]
+
+[[clips]]
+id = "cruise_speed_too_fast"
+priority = "p2"
+variants = [
+  "当前空速偏快，建议适当收油以经济速度巡航。",
+]
+
+[[clips]]
+id = "cruise_speed_too_slow"
+priority = "p1"
+variants = [
+  "当前空速偏低，建议适当推油门提速，保持安全裕度。",
+]
+
+[[clips]]
+id = "approach_pre_slow_down"
+priority = "p2"
+variants = [
+  "前方即将进入进近阶段，当前速度偏快，建议提前减速规划。",
+]
+
+[[clips]]
+id = "approach_pre_descend"
+priority = "p2"
+variants = [
+  "前方即将进入进近阶段，当前高度偏高，请提前规划下降梯度。",
+]
+
+[[clips]]
+id = "approach_brief_night"
+priority = "p2"
+variants = [
+  "前方为夜间进近，能见度较低，建议提前减速并对准跑道方向。",
+]
+
+[[clips]]
+id = "approach_brief_high_danger"
+priority = "p2"
+variants = [
+  "前方为高危航段进近，建议提前放轮放襟翼，预留充足修正余量。",
+]
+
+# ---------------------------------------------------------------------------
+# 动态数字拼接词库（35 个 SpeechToken：15 数词 + 20 载句）
+# ---------------------------------------------------------------------------
+
+[[tokens]]
+id = "num_0"
+text = "零"
+speed_ratio = 1.08
+
+[[tokens]]
+id = "num_1"
+text = "一"
+speed_ratio = 1.08
+
+[[tokens]]
+id = "num_2"
+text = "二"
+speed_ratio = 1.08
+
+[[tokens]]
+id = "num_liang"
+text = "两"
+speed_ratio = 1.08
+
+[[tokens]]
+id = "num_3"
+text = "三"
+speed_ratio = 1.08
+
+[[tokens]]
+id = "num_4"
+text = "四"
+speed_ratio = 1.08
+
+[[tokens]]
+id = "num_5"
+text = "五"
+speed_ratio = 1.08
+
+[[tokens]]
+id = "num_6"
+text = "六"
+speed_ratio = 1.08
+
+[[tokens]]
+id = "num_7"
+text = "七"
+speed_ratio = 1.08
+
+[[tokens]]
+id = "num_8"
+text = "八"
+speed_ratio = 1.08
+
+[[tokens]]
+id = "num_9"
+text = "九"
+speed_ratio = 1.08
+
+[[tokens]]
+id = "num_shi"
+text = "十"
+speed_ratio = 1.08
+
+[[tokens]]
+id = "num_bai"
+text = "百"
+speed_ratio = 1.08
+
+[[tokens]]
+id = "num_qian"
+text = "千"
+speed_ratio = 1.08
+
+[[tokens]]
+id = "num_dian"
+text = "点"
+speed_ratio = 1.08
+
+[[tokens]]
+id = "p_ahead"
+text = "前方"
+
+[[tokens]]
+id = "p_km_turn_left"
+text = "公里后左转"
+
+[[tokens]]
+id = "p_km_turn_right"
+text = "公里后右转"
+
+[[tokens]]
+id = "p_km_storm"
+text = "公里有雷暴区，请提前规划"
+
+[[tokens]]
+id = "p_km_ice"
+text = "公里有结冰区，请提前规划"
+
+[[tokens]]
+id = "p_km_turbulence"
+text = "公里有强湍流区，请提前规划"
+
+[[tokens]]
+id = "p_km_air_pockets"
+text = "公里有气穴区，请提前规划"
+
+[[tokens]]
+id = "p_ridge_climb_to"
+text = "前方山脊，建议拉升至"
+
+[[tokens]]
+id = "p_cur_alt"
+text = "当前高度"
+
+[[tokens]]
+id = "p_m_plan_ahead"
+text = "米，请提前规划"
+
+[[tokens]]
+id = "p_m_descend_ahead"
+text = "米，请提前规划下降"
+
+[[tokens]]
+id = "p_cur_speed"
+text = "当前空速"
+
+[[tokens]]
+id = "p_mps"
+text = "米每秒"
+
+[[tokens]]
+id = "p_mps_cruise_ok"
+text = "米每秒，巡航状态良好"
+
+[[tokens]]
+id = "p_suggest_cruise"
+text = "建议巡航"
+
+[[tokens]]
+id = "p_low_accel_to"
+text = "偏低，建议提速至"
+
+[[tokens]]
+id = "p_approach_cur_speed"
+text = "前方即将进近，当前空速"
+
+[[tokens]]
+id = "p_suggest_slow_to"
+text = "建议提前减速至"
+
+[[tokens]]
+id = "p_approach_cur_alt"
+text = "前方即将进近，当前高度"
+
+[[tokens]]
+id = "p_unit_m"
+text = "米"

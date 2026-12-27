@@ -1,0 +1,450 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crossbeam_channel::Sender;
+use rodio::buffer::SamplesBuffer;
+use rodio::{Decoder, Source};
+use tj_core::{ClipId, EarconKind, Priority, SpeechToken, VoicePackId};
+
+use crate::earcon_synth::{earcon_file_name, synthesize_earcon_pcm, EARCON_SAMPLE_RATE};
+use crate::manifest::{load_manifest, ManifestError, VoicePackManifest};
+
+/// Pre-decoded mono/stereo `f32` PCM clip kept in RAM for sub-10ms P0/earcon start latency.
+#[derive(Debug, Clone)]
+pub struct PcmClip {
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub samples: Arc<[f32]>,
+}
+
+impl PcmClip {
+    pub fn to_samples_buffer(&self) -> SamplesBuffer {
+        SamplesBuffer::new(self.channels, self.sample_rate, self.samples.to_vec())
+    }
+
+    pub fn byte_len(&self) -> usize {
+        std::mem::size_of_val(self.samples.as_ref())
+    }
+}
+
+/// Hybrid RAM representation: Earcons + P0 clips are pre-decoded PCM; P1–P3 stay compressed OGG.
+#[derive(Debug, Clone)]
+pub enum CachedVariant {
+    Pcm(PcmClip),
+    CompressedOgg(Arc<[u8]>),
+}
+
+impl CachedVariant {
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Pcm(pcm) => pcm.byte_len(),
+            Self::CompressedOgg(bytes) => bytes.len(),
+        }
+    }
+}
+
+/// Pre-loaded earcon set (disk `.ogg` if available, else procedural royalty-free synthesis).
+#[derive(Debug, Clone)]
+pub struct LoadedEarcons {
+    pub alarm: PcmClip,
+    pub alert: PcmClip,
+    pub chime: PcmClip,
+}
+
+impl LoadedEarcons {
+    pub fn get(&self, kind: EarconKind) -> &PcmClip {
+        match kind {
+            EarconKind::Alarm => &self.alarm,
+            EarconKind::Alert => &self.alert,
+            EarconKind::Chime => &self.chime,
+        }
+    }
+
+    pub fn ram_bytes(&self) -> usize {
+        self.alarm.byte_len() + self.alert.byte_len() + self.chime.byte_len()
+    }
+}
+
+/// Fully loaded single voicepack ready for atomic swap on the audio thread.
+#[derive(Debug)]
+pub struct LoadedVoicePack {
+    pub pack_id: VoicePackId,
+    pub manifest: VoicePackManifest,
+    pub clips: HashMap<ClipId, Vec<CachedVariant>>,
+    pub tokens: HashMap<SpeechToken, PcmClip>,
+    pub ram_bytes: usize,
+    pub missing_clips_count: usize,
+}
+
+impl LoadedVoicePack {
+    pub fn variant_count(&self, clip: ClipId) -> usize {
+        self.clips.get(&clip).map_or(0, Vec::len)
+    }
+
+    pub fn get_variant(&self, clip: ClipId, index: usize) -> Option<&CachedVariant> {
+        self.clips.get(&clip).and_then(|v| v.get(index))
+    }
+
+    /// Seamlessly concatenates a sequence of pre-decoded speech tokens into a single
+    /// click-free [`PcmClip`] with short cosine crossfades.
+    ///
+    /// Returns `None` if `seq` is empty, any token is absent (e.g. `meme_copilot`),
+    /// or sample rate / channel count mismatches — allowing the caller to fall back
+    /// cleanly to the full-sentence `ClipId`.
+    pub fn concat_tokens(&self, seq: &[SpeechToken]) -> Option<PcmClip> {
+        if seq.is_empty() || self.tokens.is_empty() {
+            return None;
+        }
+        let first = self.tokens.get(&seq[0])?;
+        let channels = first.channels;
+        let sample_rate = first.sample_rate;
+        if channels == 0 || sample_rate == 0 {
+            return None;
+        }
+
+        let mut parts: Vec<(SpeechToken, &PcmClip)> = Vec::with_capacity(seq.len());
+        let mut est_samples = 0usize;
+        for &tok in seq {
+            let clip = self.tokens.get(&tok)?;
+            if clip.channels != channels || clip.sample_rate != sample_rate || clip.samples.is_empty()
+            {
+                return None;
+            }
+            est_samples += clip.samples.len();
+            parts.push((tok, clip));
+        }
+
+        let ch = channels as usize;
+        let mut out: Vec<f32> = Vec::with_capacity(est_samples);
+        out.extend_from_slice(&parts[0].1.samples);
+
+        for pair in parts.windows(2) {
+            let (prev_tok, _) = pair[0];
+            let (next_tok, next_clip) = pair[1];
+            let xfade_ms: usize = if prev_tok.is_numeral() && next_tok.is_numeral() {
+                10
+            } else {
+                6
+            };
+            let desired_frames = (sample_rate as usize * xfade_ms) / 1000;
+            let prev_frames = out.len() / ch;
+            let next_frames = next_clip.samples.len() / ch;
+            let xfade_frames = desired_frames.min(prev_frames / 3).min(next_frames / 3);
+
+            if xfade_frames > 0 {
+                let start = out.len() - xfade_frames * ch;
+                let denom = xfade_frames as f32;
+                for f in 0..xfade_frames {
+                    let t = (f as f32 + 0.5) / denom;
+                    let fade_out = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+                    let fade_in = 1.0 - fade_out;
+                    for c in 0..ch {
+                        let oi = start + f * ch + c;
+                        let ni = f * ch + c;
+                        out[oi] = (out[oi] * fade_out + next_clip.samples[ni] * fade_in)
+                            .clamp(-0.98, 0.98);
+                    }
+                }
+                out.extend_from_slice(&next_clip.samples[xfade_frames * ch..]);
+            } else {
+                out.extend_from_slice(&next_clip.samples);
+            }
+        }
+
+        Some(PcmClip {
+            channels,
+            sample_rate,
+            samples: Arc::from(out),
+        })
+    }
+}
+
+/// Decode encoded audio bytes (`.ogg` Vorbis) into a [`PcmClip`].
+pub fn decode_audio_bytes_to_pcm(bytes: &[u8]) -> Result<PcmClip, String> {
+    let cursor = Cursor::new(bytes.to_vec());
+    let decoder = Decoder::new(cursor).map_err(|e| format!("decode failed: {e}"))?;
+    let channels = decoder.channels();
+    let sample_rate = decoder.sample_rate();
+    let samples: Vec<f32> = decoder.collect();
+    if samples.is_empty() {
+        return Err("decoded audio buffer is empty".to_string());
+    }
+    Ok(PcmClip {
+        channels,
+        sample_rate,
+        samples: Arc::from(samples),
+    })
+}
+
+/// Load `assets/earcons/*.ogg`, falling back to deterministic procedural synthesis if absent.
+pub fn load_earcons(assets_root: &Path) -> LoadedEarcons {
+    let load_one = |kind: EarconKind| -> PcmClip {
+        let path = assets_root.join("earcons").join(earcon_file_name(kind));
+        if let Ok(bytes) = fs::read(&path) {
+            match decode_audio_bytes_to_pcm(&bytes) {
+                Ok(pcm) => return pcm,
+                Err(err) => tracing::warn!(
+                    path = %path.display(),
+                    %err,
+                    "failed to decode earcon asset; falling back to procedural synth"
+                ),
+            }
+        }
+        PcmClip {
+            channels: 1,
+            sample_rate: EARCON_SAMPLE_RATE,
+            samples: Arc::from(synthesize_earcon_pcm(kind, EARCON_SAMPLE_RATE)),
+        }
+    };
+
+    LoadedEarcons {
+        alarm: load_one(EarconKind::Alarm),
+        alert: load_one(EarconKind::Alert),
+        chime: load_one(EarconKind::Chime),
+    }
+}
+
+/// Loads voicepack manifests and audio assets from disk with hybrid RAM caching.
+#[derive(Debug, Clone)]
+pub struct VoicePackLoader {
+    assets_root: PathBuf,
+}
+
+impl VoicePackLoader {
+    pub fn new(assets_root: impl Into<PathBuf>) -> Self {
+        Self {
+            assets_root: assets_root.into(),
+        }
+    }
+
+    pub fn assets_root(&self) -> &Path {
+        &self.assets_root
+    }
+
+    pub fn pack_dir(&self, pack: VoicePackId) -> PathBuf {
+        self.assets_root.join("voicepacks").join(pack.as_str())
+    }
+
+    pub fn pack_manifest_path(&self, pack: VoicePackId) -> PathBuf {
+        self.pack_dir(pack).join("manifest.toml")
+    }
+
+    pub fn clip_path(&self, pack: VoicePackId, clip: ClipId, variant_idx: usize) -> PathBuf {
+        self.pack_dir(pack)
+            .join("clips")
+            .join(format!("{}_v{variant_idx}.ogg", clip.as_str()))
+    }
+
+    pub fn token_path(&self, pack: VoicePackId, token: SpeechToken) -> PathBuf {
+        self.pack_dir(pack)
+            .join("tokens")
+            .join(format!("{}.ogg", token.as_str()))
+    }
+
+    /// Synchronously load one voicepack (`manifest.toml` + hybrid PCM/OGG RAM cache).
+    pub fn load_pack(&self, pack: VoicePackId) -> Result<Arc<LoadedVoicePack>, ManifestError> {
+        let manifest_path = self.pack_manifest_path(pack);
+        let manifest = load_manifest(&manifest_path)?;
+        let mut clips = HashMap::with_capacity(manifest.clips.len());
+        let mut ram_bytes = 0usize;
+        let mut missing_clips_count = 0usize;
+
+        for entry in &manifest.clips {
+            let is_p0 = entry.id.policy().priority == Priority::P0Critical;
+            let mut loaded_variants = Vec::with_capacity(entry.variants.len());
+
+            for variant_idx in 0..entry.variants.len() {
+                let path = self.clip_path(pack, entry.id, variant_idx);
+                let bytes = match fs::read(&path) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        tracing::debug!(path = %path.display(), "voice clip file missing");
+                        continue;
+                    }
+                };
+                let variant = if is_p0 {
+                    match decode_audio_bytes_to_pcm(&bytes) {
+                        Ok(pcm) => CachedVariant::Pcm(pcm),
+                        Err(err) => {
+                            tracing::warn!(
+                                path = %path.display(),
+                                %err,
+                                "failed to pre-decode P0 clip; keeping compressed bytes"
+                            );
+                            CachedVariant::CompressedOgg(Arc::from(bytes))
+                        }
+                    }
+                } else {
+                    CachedVariant::CompressedOgg(Arc::from(bytes))
+                };
+                ram_bytes += variant.byte_len();
+                loaded_variants.push(variant);
+            }
+
+            if loaded_variants.is_empty() {
+                missing_clips_count += 1;
+            }
+            clips.insert(entry.id, loaded_variants);
+        }
+
+        let mut tokens = HashMap::with_capacity(manifest.tokens.len());
+        for tok in &manifest.tokens {
+            let path = self.token_path(pack, tok.id);
+            let Ok(bytes) = fs::read(&path) else {
+                tracing::debug!(path = %path.display(), "speech token file missing");
+                continue;
+            };
+            match decode_audio_bytes_to_pcm(&bytes) {
+                Ok(pcm) => {
+                    ram_bytes += pcm.byte_len();
+                    tokens.insert(tok.id, pcm);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        %err,
+                        "failed to decode speech token; dynamic splicing will fall back to clip"
+                    );
+                }
+            }
+        }
+
+        tracing::info!(
+            pack = pack.as_str(),
+            loaded_clips = clips.len().saturating_sub(missing_clips_count),
+            loaded_tokens = tokens.len(),
+            missing_clips_count,
+            ram_bytes,
+            "voicepack loaded"
+        );
+
+        Ok(Arc::new(LoadedVoicePack {
+            pack_id: pack,
+            manifest,
+            clips,
+            tokens,
+            ram_bytes,
+            missing_clips_count,
+        }))
+    }
+
+    /// Load a single clip variant from disk (used for cross-pack `AuditionClip`).
+    pub fn load_single_clip_variant(
+        &self,
+        pack: VoicePackId,
+        clip: ClipId,
+        variant_idx: usize,
+    ) -> Option<CachedVariant> {
+        let path = self.clip_path(pack, clip, variant_idx);
+        let bytes = fs::read(&path).ok()?;
+        Some(CachedVariant::CompressedOgg(Arc::from(bytes)))
+    }
+
+    /// Spawn a short-lived background OS thread to load `pack` without blocking audio playback.
+    pub fn spawn_pack_load(
+        &self,
+        pack: VoicePackId,
+        generation: u64,
+        tx: Sender<(u64, Result<Arc<LoadedVoicePack>, String>)>,
+    ) {
+        let loader = self.clone();
+        let tx_bg = tx.clone();
+        let spawn_res = std::thread::Builder::new()
+            .name(format!("tj-pack-load-{}", pack.as_str()))
+            .spawn(move || {
+                let result = loader.load_pack(pack).map_err(|e| e.to_string());
+                let _ = tx_bg.send((generation, result));
+            });
+        if let Err(err) = spawn_res {
+            let _ = tx.send((
+                generation,
+                Err(format!("failed to spawn pack loader thread: {err}")),
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{DoubaoPackConfig, DspConfig, PackMeta};
+
+    fn dummy_pack(tokens: HashMap<SpeechToken, PcmClip>) -> LoadedVoicePack {
+        LoadedVoicePack {
+            pack_id: VoicePackId::ProNav,
+            manifest: VoicePackManifest {
+                schema_version: 1,
+                pack: PackMeta {
+                    id: VoicePackId::ProNav,
+                    name: "test".to_string(),
+                    description: String::new(),
+                    version: 1,
+                    language: "zh-CN".to_string(),
+                },
+                doubao: DoubaoPackConfig {
+                    api_version: "v3.0".to_string(),
+                    resource_id: "seed-tts-3.0".to_string(),
+                    cluster: "volcano_tts".to_string(),
+                    voice_type: "test".to_string(),
+                    sample_rate: 24_000,
+                    speed_ratio: 1.0,
+                    loudness_rate: 0,
+                    emotion: String::new(),
+                    emotion_scale: None,
+                },
+                dsp: DspConfig::default(),
+                clips: Vec::new(),
+                tokens: Vec::new(),
+            },
+            clips: HashMap::new(),
+            tokens,
+            ram_bytes: 0,
+            missing_clips_count: 0,
+        }
+    }
+
+    #[test]
+    fn concat_tokens_crossfades_and_falls_back_on_missing() {
+        let sr = 24_000u32;
+        let tok_len = 2_400usize; // 100 ms per synthetic token
+        let make_clip = |val: f32| PcmClip {
+            channels: 1,
+            sample_rate: sr,
+            samples: Arc::from(vec![val; tok_len]),
+        };
+
+        let mut tokens = HashMap::new();
+        tokens.insert(SpeechToken::PAhead, make_clip(0.4));
+        tokens.insert(SpeechToken::Num1, make_clip(0.6));
+        tokens.insert(SpeechToken::Num5, make_clip(0.8));
+        tokens.insert(SpeechToken::PKmTurnRight, make_clip(-0.4));
+        let pack = dummy_pack(tokens);
+
+        // PAhead -> Num1 (6 ms = 144), Num1 -> Num5 (10 ms = 240), Num5 -> PKmTurnRight (6 ms = 144)
+        let seq = [
+            SpeechToken::PAhead,
+            SpeechToken::Num1,
+            SpeechToken::Num5,
+            SpeechToken::PKmTurnRight,
+        ];
+        let merged = pack.concat_tokens(&seq).expect("all tokens present");
+        let expected_len = tok_len * 4 - (144 + 240 + 144);
+        assert_eq!(merged.channels, 1);
+        assert_eq!(merged.sample_rate, sr);
+        assert_eq!(merged.samples.len(), expected_len);
+        assert!(merged.samples.iter().all(|&s| s.is_finite() && s.abs() <= 0.98));
+
+        // Missing token returns None -> caller cleanly falls back to ClipId
+        assert!(pack
+            .concat_tokens(&[SpeechToken::PAhead, SpeechToken::NumLiang])
+            .is_none());
+        assert!(pack.concat_tokens(&[]).is_none());
+
+        // Empty token map (e.g. meme_copilot) returns None
+        let empty = dummy_pack(HashMap::new());
+        assert!(empty.concat_tokens(&seq).is_none());
+    }
+}

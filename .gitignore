@@ -1,0 +1,51 @@
+# Rust build outputs
+/target
+**/*.rs.bk
+*.pdb
+
+# Logs & runtime state (keep the 4 golden replay fixtures required by `cargo test`)
+*.log
+!logs/run1_snap.log
+!logs/run2_snap.log
+!logs/run3_snap.log
+!logs/run5_multi2_snap.log
+scan_cache.json
+__pycache__/
+*.pyc
+*.tmp
+*.broken-*
+*.bak
+*.orig
+
+# Local data & scratch artifacts
+data/
+screens/
+reference/
+*.wav
+
+# Synthesized TTS voice clips, spliced tokens & build locks are NOT published in the Git repository.
+# Generate locally with `tj-voicegen` (see README.md).
+assets/voicepacks/*/clips/*.ogg
+assets/voicepacks/*/tokens/*.ogg
+assets/voicepacks/*/build_lock.json
+
+# Secrets & local environment
+.env
+.env.*
+*.pem
+*.pfx
+*.p12
+*.key
+config.toml
+portable.flag
+
+# Packaging / release artifacts
+dist/
+packaging/out/
+*.zip
+
+# Editor & OS junk
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini

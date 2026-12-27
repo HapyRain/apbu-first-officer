@@ -1,0 +1,368 @@
+use serde::{Deserialize, Serialize};
+
+use crate::clip_id::ClipId;
+use crate::model::{
+    GuidanceCategory, GuidanceTier, NavAlgoSource, Priority, RoleMode, SessionMode, TurnDirection,
+    VoicePackId,
+};
+use crate::snapshot::{FlightPhase, ThreatKind, WeatherKind};
+use crate::source::AttachStatus;
+
+pub use crate::model::OffRouteSeverity;
+pub use crate::source::{ReplayCommand, ReplayViewStatus};
+
+/// Read-only view snapshot published via `Arc<RwLock<UiViewModel>>` from Engine thread to `tj-app`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiViewModel {
+    pub updated_at_ms: u64,
+    pub attach_status: AttachStatus,
+    /// Populated when driven by `SnapLogReplaySource` (`--replay` mode).
+    pub replay: Option<ReplayViewStatus>,
+    pub role: RoleMode,
+    pub session: SessionMode,
+    pub crew_count: u8,
+    pub phase: FlightPhase,
+    pub guidance_tier: GuidanceTier,
+    pub active_voice_pack: VoicePackId,
+    pub muted: bool,
+
+    /// Navigation strip summary.
+    pub nav: NavViewModel,
+    /// Compact numeric telemetry strip.
+    pub telemetry: Option<TelemetryStrip>,
+    /// Fixed 5-dot checklist status strip for the car-nav HUD.
+    pub checklist: ChecklistDots,
+    /// Active threats / hazards ranked by severity.
+    pub active_alerts: Vec<ActiveAlertLamp>,
+    /// Currently active voice/alert caption pill (auto-clears after `expires_at_ms`).
+    pub caption_pill: Option<CaptionPill>,
+    /// True while any P0 emergency is active OR within `hud.standby_p0_hold_secs` of last P0.
+    pub standby_p0_wakeup: bool,
+    /// Diagnostic counters for Settings -> Connection & Status tab.
+    pub diagnostics: EngineDiagnostics,
+}
+
+/// Icon classification used by HUD alert lamps and caption pills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AlertIconKind {
+    Fire,
+    Breach,
+    Engine,
+    Power,
+    Ice,
+    Stall,
+    Gpws,
+    BirdThreat,
+    UnknownThreat,
+    Door,
+    Gear,
+    Flaps,
+    Fuel,
+    Nav,
+    Weather,
+    CheckOk,
+    Info,
+}
+
+/// HUD navigation panel view model.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct NavViewModel {
+    pub rem_km: Option<f32>,
+    pub eta_sec: Option<u32>,
+    pub off_route_m: f32,
+    pub turn_direction: Option<TurnDirection>,
+    pub turn_severity: OffRouteSeverity,
+    pub nav_source: Option<NavAlgoSource>,
+    pub heading_deg: Option<f32>,
+    pub weather: Option<WeatherKind>,
+    /// Active threat radar summary (live propagated distance / relative bearing / delta-alt).
+    pub threat: Option<ThreatHudIndicator>,
+}
+
+/// Active threat indicator rendered inside the HUD navigation strip.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ThreatHudIndicator {
+    pub kind: ThreatKind,
+    pub dist_m: f32,
+    pub rel_bearing_deg: f32,
+    pub delta_alt_m: f32,
+    pub closing_mps: f32,
+}
+
+/// Compact numeric telemetry strip shown in the HUD.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TelemetryStrip {
+    pub alt_m: f32,
+    pub speed_mps: f32,
+    pub vs_mps: f32,
+    pub fuel_pct: u8,
+    pub hull_pct: u8,
+    /// True while active Hull bleed is detected (flashes Hull readout red in HUD).
+    pub hull_dropping: bool,
+    pub throttle_pct: u8,
+    pub ap_on: bool,
+    pub gear_down: bool,
+    pub flaps_down: bool,
+    pub belt_on: bool,
+    pub endurance_sec: Option<u32>,
+    pub pax_seated: Option<u8>,
+    pub pax_unbuckled: Option<u8>,
+}
+
+/// Active hazard/alert lamp entry for the HUD strip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveAlertLamp {
+    pub key: String,
+    pub label: String,
+    pub severity: Priority,
+    pub icon: AlertIconKind,
+}
+
+/// Fixed 5-dot checklist status strip for the car-nav HUD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChecklistDots {
+    pub doors: ChecklistDotStatus,
+    pub belts: ChecklistDotStatus,
+    pub gear: ChecklistDotStatus,
+    pub flaps: ChecklistDotStatus,
+    pub ap: ChecklistDotStatus,
+}
+
+/// Status of an individual checklist dot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ChecklistDotStatus {
+    Ok,
+    Warning,
+    Critical,
+    #[default]
+    NotApplicable,
+}
+
+/// Active voice/alert caption pill displayed on the HUD.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptionPill {
+    pub text: String,
+    pub priority: Priority,
+    pub icon: AlertIconKind,
+    pub clip_id: ClipId,
+    /// Number of additional concurrent active alerts beyond the displayed headline (`+N` badge).
+    pub extra_active_count: u8,
+    pub shown_at_ms: u64,
+    /// HUD fades out pill once monotonic clock passes this deadline.
+    pub expires_at_ms: u64,
+}
+
+/// Engine diagnostic counters displayed in Settings -> Connection & Status.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct EngineDiagnostics {
+    pub snapshots_processed: u64,
+    pub world_epoch: u64,
+    pub flight_epoch: u64,
+    pub garbage_hazards_filtered: u64,
+    pub garbage_stations_filtered: u64,
+    pub voice_requests_emitted: u64,
+}
+
+/// Commands sent from `tj-app` to the `tj-core` Engine thread (`T2`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AppCommand {
+    ApplyConfig(UserConfig),
+    ReplayControl(ReplayCommand),
+    ResetFlightState,
+    Shutdown,
+}
+
+/// Persistent user configuration stored in `%APPDATA%\APBUFirstOfficer\config.toml` (`schema_version = 1`).
+///
+/// Note: HUD drag-lock (`hud_locked`) is intentionally runtime-only and ALWAYS boots `true`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserConfig {
+    pub schema_version: u32,
+    pub onboarding_completed: bool,
+    pub general: GeneralConfig,
+    pub audio: AudioConfig,
+    pub categories: CategoryToggles,
+    pub hud: HudConfig,
+    pub hotkeys: HotkeyConfig,
+}
+
+impl UserConfig {
+    pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+    /// Clamps numeric fields into safe ranges and replaces non-finite floats with defaults.
+    pub fn sanitized(mut self) -> Self {
+        if self.schema_version == 0 {
+            self.schema_version = Self::CURRENT_SCHEMA_VERSION;
+        }
+        self.audio.volume = if self.audio.volume.is_finite() {
+            self.audio.volume.clamp(0.0, 1.0)
+        } else {
+            AudioConfig::default().volume
+        };
+        self.hud.opacity = if self.hud.opacity.is_finite() {
+            self.hud.opacity.clamp(0.35, 1.0)
+        } else {
+            HudConfig::default().opacity
+        };
+        self.hud.scale = if self.hud.scale.is_finite() {
+            self.hud.scale.clamp(0.80, 1.40)
+        } else {
+            HudConfig::default().scale
+        };
+        self.hud.standby_p0_hold_secs = self.hud.standby_p0_hold_secs.min(60);
+        self
+    }
+}
+
+/// `[general]` configuration section.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralConfig {
+    pub launch_on_startup: bool,
+    pub open_settings_on_start: bool,
+}
+
+/// `[audio]` configuration section.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioConfig {
+    pub voice_pack: VoicePackId,
+    pub tier: GuidanceTier,
+    /// Master volume `0.0..=1.0`.
+    pub volume: f32,
+    pub muted: bool,
+    pub earcon_enabled: bool,
+    /// Whether `Crashed` / `DitchedWater` is announced while in Standby mode (default `true`).
+    pub announce_crash_in_standby: bool,
+}
+
+/// `[categories]` configuration section (exact 5 canonical categories).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CategoryToggles {
+    pub checklists: bool,
+    pub navigation: bool,
+    pub economy_control: bool,
+    pub hazards: bool,
+    pub landing_flavor: bool,
+}
+
+impl CategoryToggles {
+    pub const fn is_enabled(&self, category: GuidanceCategory) -> bool {
+        match category {
+            GuidanceCategory::Checklists => self.checklists,
+            GuidanceCategory::Navigation => self.navigation,
+            GuidanceCategory::EconomyControl => self.economy_control,
+            GuidanceCategory::Hazards => self.hazards,
+            GuidanceCategory::LandingFlavor => self.landing_flavor,
+        }
+    }
+}
+
+/// HUD screen anchor mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HudAnchor {
+    #[default]
+    TopCenter,
+    Custom,
+}
+
+/// `[hud]` configuration section.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HudConfig {
+    /// `!manual_hidden`
+    pub visible: bool,
+    pub auto_show_cockpit_only: bool,
+    /// Window opacity `0.35..=1.0`.
+    pub opacity: f32,
+    /// HUD scale `0.80..=1.40`.
+    pub scale: f32,
+    pub anchor: HudAnchor,
+    /// Win32 physical virtual-desktop pixel coordinates (used when `anchor == Custom`).
+    pub pos_x: i32,
+    pub pos_y: i32,
+    /// Hold HUD visible after P0 clears in Standby mode (default `5` seconds).
+    pub standby_p0_hold_secs: u8,
+}
+
+/// `[hotkeys]` configuration section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyConfig {
+    pub toggle_mute: String,
+    pub toggle_hud: String,
+    pub toggle_drag_lock: String,
+    pub cycle_voice_pack: String,
+    pub cycle_guidance_tier: String,
+}
+
+impl Default for UserConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: Self::CURRENT_SCHEMA_VERSION,
+            onboarding_completed: false,
+            general: GeneralConfig::default(),
+            audio: AudioConfig::default(),
+            categories: CategoryToggles::default(),
+            hud: HudConfig::default(),
+            hotkeys: HotkeyConfig::default(),
+        }
+    }
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            voice_pack: VoicePackId::ProNav,
+            tier: GuidanceTier::Standard,
+            volume: 0.85,
+            muted: false,
+            earcon_enabled: true,
+            announce_crash_in_standby: true,
+        }
+    }
+}
+
+impl Default for CategoryToggles {
+    fn default() -> Self {
+        Self {
+            checklists: true,
+            navigation: true,
+            economy_control: true,
+            hazards: true,
+            landing_flavor: true,
+        }
+    }
+}
+
+impl Default for HudConfig {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            auto_show_cockpit_only: true,
+            opacity: 0.86,
+            scale: 1.0,
+            anchor: HudAnchor::TopCenter,
+            pos_x: 0,
+            pos_y: 0,
+            standby_p0_hold_secs: 5,
+        }
+    }
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            // Extra Shift avoids `Ctrl+Alt+M`, which is commonly taken by IMEs/other apps
+            // (observed conflicting on every launch on the maintainer's machine).
+            toggle_mute: "Ctrl+Alt+Shift+M".into(),
+            toggle_hud: "Ctrl+Alt+H".into(),
+            toggle_drag_lock: "Ctrl+Alt+L".into(),
+            cycle_voice_pack: "Ctrl+Alt+V".into(),
+            cycle_guidance_tier: "Ctrl+Alt+G".into(),
+        }
+    }
+}

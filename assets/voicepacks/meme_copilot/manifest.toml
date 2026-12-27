@@ -1,0 +1,1027 @@
+schema_version = 1
+
+[pack]
+id = "meme_copilot"
+name = "搞怪副驾（潮流梗）"
+description = "情绪价值拉满的吐槽系副驾，P0 致命险情仍简短清晰不误事"
+version = 1
+language = "zh-CN"
+
+[doubao]
+# 语音合成大模型 3.0（Seed-TTS 3.0，voice.cn-beijing.volces.com）；旧 2.0 用 api_version = "v3" + seed-tts-2.0
+api_version = "v3.0"
+# 3.0 由 model_id=doubao-seed-tts-3.0 + 路径里的音色选模型；resource_id 仅用于标注与区分 build_lock
+resource_id = "seed-tts-3.0"
+cluster = "volcano_tts"
+# 3.0 音色：俏皮女声 3.0（备选：multi_female_huoliyingxiao_nv_v3_uranus_bigtts 活力小满 / multi_male_kailangdidi_v3_uranus_bigtts 开朗弟弟）
+voice_type = "multi_female_qiaopinv_v3_uranus_bigtts"
+sample_rate = 24000
+speed_ratio = 1.06
+loudness_rate = 0
+emotion = "happy"
+emotion_scale = 4
+
+[dsp]
+target_lufs = -16.0
+true_peak_dbtp = -1.0
+trim_lead_threshold_db = -42.0
+trim_trail_threshold_db = -48.0
+lead_pad_ms = 8
+trail_pad_ms = 35
+codec = "ogg_vorbis"
+vorbis_quality = 3.0
+
+# ---------------------------------------------------------------------------
+# 分组 A：角色入座、待机与设置试听（4 个 ClipId）
+# ---------------------------------------------------------------------------
+
+[[clips]]
+id = "seat_entered_pilot"
+priority = "p3"
+variants = [
+  "大小姐驾到通通闪开！导航开机，今天这趟咱尽量别上热搜。",
+  "主驾就位！安全带系好，副驾嘴替已上线。",
+]
+
+[[clips]]
+id = "seat_entered_copilot"
+priority = "p3"
+variants = [
+  "副驾就位！建议您全权主驾，咱先眯一会儿！",
+  "副驾上岗，导航已启动，随时准备帮机长擦屁股。",
+]
+
+[[clips]]
+id = "seat_left_standby"
+priority = "p3"
+variants = [
+  "离开一下，饮茶先啦~",
+]
+
+[[clips]]
+id = "audition_sample"
+priority = "p2"
+variants = [
+  "哈喽机长！副驾已就位，飞得好我猛夸，落地太重记得打开麦克风交流！",
+]
+
+# ---------------------------------------------------------------------------
+# 分组 B：起飞前检查单（18 个 ClipId，含 1~10 号座离散整句）
+# ---------------------------------------------------------------------------
+
+[[clips]]
+id = "pre_takeoff_door_main"
+priority = "p2"
+variants = [
+  "机长是有点闷吗，开窗通风确实能缓解",
+  "主客舱门没关好，建议绕机一周查看是否符合起飞环境",
+]
+
+[[clips]]
+id = "pre_takeoff_door_exit_l"
+priority = "p2"
+variants = [
+  "机舱门没关就想发动啊，快关上，要不然容易被看出是草台班子。",
+]
+
+[[clips]]
+id = "pre_takeoff_door_exit_r"
+priority = "p2"
+variants = [
+  "右边应急出口没关严实，赶紧合上再起飞。",
+]
+
+[[clips]]
+id = "pre_takeoff_doors_multi"
+priority = "p2"
+variants = [
+  "好家伙，好几扇门都敞着，咱这是敞篷客机啊？快全关了！",
+]
+
+[[clips]]
+id = "pre_takeoff_ramp_down"
+priority = "p2"
+variants = [
+  "登机梯还拖在地上呢，收一收，别带去目的地。",
+]
+
+[[clips]]
+id = "pre_takeoff_belt_sign"
+priority = "p2"
+variants = [
+  "安全带灯还没亮呢机长，赶紧点上，合规第一条。",
+  "亮一下安全带灯呗，不然待会儿乘客满机舱乱飞。",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_unbuckled_summary"
+priority = "p2"
+variants = [
+  "后面还有乘客没系安全带呢",
+  "客舱安全带没全扣好，赶紧检查一下，别把顾客甩飞了。",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_1"
+priority = "p2"
+variants = [
+  "一号座那位还没系安全带呢，快去催一下。",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_2"
+priority = "p2"
+variants = [
+  "二号座安全带还松着，麻烦去给扣上。",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_3"
+priority = "p2"
+variants = [
+  "三号座那位还在摆烂没系带，提醒一下。",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_4"
+priority = "p2"
+variants = [
+  "四号座没系安全带，起飞前赶紧安排上。",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_5"
+priority = "p2"
+variants = [
+  "五号座还没系好安全带，记得关照一下。",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_6"
+priority = "p2"
+variants = [
+  "六号座安全带没扣，别让他上天漂移。",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_7"
+priority = "p2"
+variants = [
+  "七号座那位忘系安全带了，快去提醒。",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_8"
+priority = "p2"
+variants = [
+  "八号座还没系带呢，赶紧扣上保平安。",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_9"
+priority = "p2"
+variants = [
+  "九号座安全带没系，起飞前补一补。",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_10"
+priority = "p2"
+variants = [
+  "十号座那位还空着安全带呢，快去处理。",
+]
+
+[[clips]]
+id = "pre_takeoff_ready"
+priority = "p3"
+variants = [
+  "门关了灯亮了人绑好了，万事俱备，油门推满咱冲！",
+  "检查单全绿！机长请开始你的表演，起飞！",
+]
+
+# ---------------------------------------------------------------------------
+# 分组 C：起飞、爬升检查单与空中开门（10 个 ClipId）
+# ---------------------------------------------------------------------------
+
+[[clips]]
+id = "takeoff_started"
+priority = "p3"
+variants = [
+  "推油门咯！全员抓紧扶手，伞兵一号卢本伟申请起飞！",
+  "起飞加速！是时候展现真正的技术了！",
+]
+
+[[clips]]
+id = "takeoff_airborne"
+priority = "p3"
+variants = [
+  "离地升空！咱们正式摆脱地心引力啦。",
+  "真飞起来了！我也是第一次导航！没想到你真的做到了~嘻嘻",
+]
+
+[[clips]]
+id = "post_takeoff_gear_up"
+priority = "p2"
+variants = [
+  "轮子还挂在外面兜风呢？快把起落架收了，油费不要钱啊！",
+  "起飞挺帅，就是起落架还晾在风里，赶紧收了省点油！",
+  "兄弟起落架忘收了，咱这油箱经不起这么加阻力啊。",
+]
+
+[[clips]]
+id = "post_takeoff_flaps_up"
+priority = "p2"
+variants = [
+  "襟翼还张着呢，快收起来，不然飞机飞得像背了降落伞。",
+  "机长收一下襟翼呗，省油提速两不误。",
+]
+
+[[clips]]
+id = "post_takeoff_gear_and_flaps_up"
+priority = "p2"
+variants = [
+  "起落架和襟翼全挂在外面呢！赶紧一起收了，不然油耗直接起飞。",
+  "会不会开飞机啊，起落架襟翼快收一收。",
+]
+
+[[clips]]
+id = "airborne_door_open_main"
+priority = "p1"
+variants = [
+  "卧槽，主舱门空中开了！快去关门，客舱变敞篷了！",
+  "警报！主门半空开了，赶紧关上，别把乘客吸出去！",
+]
+
+[[clips]]
+id = "airborne_door_open_exit_l"
+priority = "p1"
+variants = [
+  "左边应急门在天上开了！快关上，漏风了！",
+]
+
+[[clips]]
+id = "airborne_door_open_exit_r"
+priority = "p1"
+variants = [
+  "右边应急门空中被推开了！快关门，别玩高空跳伞！",
+]
+
+[[clips]]
+id = "airborne_door_open_ramp"
+priority = "p1"
+variants = [
+  "尾部坡道门打开了！",
+  "警报！尾部坡道门开了，赶紧收起来！",
+]
+
+[[clips]]
+id = "airborne_door_open_generic"
+priority = "p1"
+variants = [
+  "有扇舱门在天上开了！快查一下哪扇漏风了，赶紧关上！",
+]
+
+# ---------------------------------------------------------------------------
+# 分组 D：巡航离散里程节点（9 个 ClipId）
+# ---------------------------------------------------------------------------
+
+[[clips]]
+id = "nav_rem_60km"
+priority = "p3"
+variants = [
+  "离目的地还有六十公里，方向盘在自己手里才敢放心眯一会儿~",
+]
+
+[[clips]]
+id = "nav_rem_50km"
+priority = "p3"
+variants = [
+  "还有五十公里，喝口咖啡听听歌，顺便盯着点客舱别着火。",
+]
+
+[[clips]]
+id = "nav_rem_40km"
+priority = "p3"
+variants = [
+  "剩余四十公里，这趟目前还算体面，继续保持。",
+]
+
+[[clips]]
+id = "nav_rem_30km"
+priority = "p3"
+variants = [
+  "还有三十公里！胜利已经在招手，千万别这时候整活。",
+  "距离终点三十公里，油量耐久都看一眼，稳扎稳打。",
+]
+
+[[clips]]
+id = "nav_rem_20km"
+priority = "p3"
+variants = [
+  "还剩二十公里，马上就要考验降落手艺了，提前活动活动手指。",
+  "二十公里啦，准备好准备下降，咱争取拿个轻着陆。",
+]
+
+[[clips]]
+id = "nav_rem_15km"
+priority = "p3"
+variants = [
+  "十五公里！离跑道越来越近，现在可别偏航绕远路啊。",
+]
+
+[[clips]]
+id = "nav_rem_10km"
+priority = "p3"
+variants = [
+  "最后十公里！马上进近，机长请切换认真模式。",
+  "还有十公里到站，乘客快醒醒，马上要落地啦。",
+]
+
+[[clips]]
+id = "nav_rem_5km"
+priority = "p3"
+variants = [
+  "只剩五公里了！跑道就在前面，稳住稳住别手抖。",
+  "最后五公里，奖金就在眼前，这把必须稳稳拿下！",
+]
+
+[[clips]]
+id = "nav_rem_2km"
+priority = "p3"
+variants = [
+  "最后两公里！集中注意力，轻点落地咱就能数钱了！",
+]
+
+# ---------------------------------------------------------------------------
+# 分组 E：偏航纠偏、节能建议、低油量与 AP 断开（10 个 ClipId）
+# ---------------------------------------------------------------------------
+
+[[clips]]
+id = "nav_off_route_turn_left"
+priority = "p2"
+variants = [
+  "偏太右啦，往左打舵！再飞下去咱要去串门了。",
+  "机长左转左转！航线在左边呢，别自己开新地图啊。",
+  "严重偏航，快向左修正，不然油烧光都到不了站。",
+]
+
+[[clips]]
+id = "nav_off_route_turn_right"
+priority = "p2"
+variants = [
+  "偏左了兄弟，往右修一修！目的地可不在左边。",
+  "机长向右转回来，别带着乘客绕远路看风景啦。",
+  "偏航提醒，快向右打舵回归航线。",
+]
+
+[[clips]]
+id = "nav_off_route_slight_left"
+priority = "p2"
+variants = [
+  "稍微往右飘了一点点，轻轻向左修一下就行。",
+]
+
+[[clips]]
+id = "nav_off_route_slight_right"
+priority = "p2"
+variants = [
+  "航线有点偏左，往右轻带一点舵。",
+]
+
+[[clips]]
+id = "nav_off_route_generic"
+priority = "p2"
+variants = [
+  "航线跑偏啦兄弟，看一眼指南针赶紧往回修修！",
+  "偏航提醒，咱离航线有点远了，快找回方向！",
+]
+
+[[clips]]
+id = "nav_back_on_route"
+priority = "p3"
+variants = [
+  "漂亮，回正航线了！就照这个方向直着飞。",
+]
+
+[[clips]]
+id = "cruise_high_throttle_tip"
+priority = "p2"
+variants = [
+  "油门焊死了是吧？空速够了稍微收点油，咱这破飞机经不起这么造。",
+  "机长不用一直地板油，收一点油门省油还能飞更稳。",
+]
+
+[[clips]]
+id = "fuel_low_caution"
+priority = "p2"
+variants = [
+  "油表有点见底的趋势了，省着点飞，别绕路炫技啦。",
+  "提醒一下油量偏低，收点油门直线奔向目的地吧。",
+]
+
+[[clips]]
+id = "fuel_low_critical"
+priority = "p1"
+variants = [
+  "没油啦没油啦！油箱快喝干了，立刻收油直奔跑道！",
+  "严重低油量警告！再不降落待会儿咱就变滑翔机了！",
+]
+
+[[clips]]
+id = "ap_tripped_unexpected"
+priority = "p2"
+variants = [
+  "自动驾驶罢工甩锅了！机长快手搓接管！",
+  "叮，自动驾驶意外断开，方向盘还给你，稳住机头！",
+]
+
+# ---------------------------------------------------------------------------
+# 分组 F：进近与着陆引导（10 个 ClipId）
+# ---------------------------------------------------------------------------
+
+[[clips]]
+id = "approach_prepare"
+priority = "p2"
+variants = [
+  "进入进近阶段！收油减速、放轮子放襟翼，安全带灯亮起来，准备表演降落！",
+  "要降落咯！起落架襟翼安排上，咱争取一把黄油落地。",
+]
+
+[[clips]]
+id = "approach_gear_missing"
+priority = "p1"
+variants = [
+  "兄弟轮子还没放呢！你想拿机肚皮摩擦跑道起火吗？快放起落架！",
+  "警报！快接地了还没放起落架，赶紧拉杆放轮子！",
+]
+
+[[clips]]
+id = "approach_flaps_missing"
+priority = "p2"
+variants = [
+  "襟翼还没放呢机长，放一下降速更稳，不容易冲出跑道。",
+]
+
+[[clips]]
+id = "approach_belt_sign_off"
+priority = "p2"
+variants = [
+  "快落地了安全带灯还没亮，赶紧点上让乘客坐稳。",
+]
+
+[[clips]]
+id = "approach_descent_too_fast"
+priority = "p2"
+variants = [
+  "掉得太猛啦！轻轻拉一下机头拉平，别砸地啊！",
+  "下降率超标了兄弟，轻带杆收一收，不然硬着陆要扣钱的！",
+]
+
+[[clips]]
+id = "approach_flare_now"
+priority = "p1"
+variants = [
+  "马上接地啦，轻轻拉机头拉平！别砸跑道！",
+  "拉平拉平！保住起落架，黄油落地在此一举！",
+]
+
+[[clips]]
+id = "approach_bank_too_steep"
+priority = "p2"
+variants = [
+  "机身有点歪啦，快改平机翼，别侧着翅膀蹭地！",
+]
+
+[[clips]]
+id = "landing_touchdown_smooth"
+priority = "p3"
+variants = [
+  "丝滑！黄油落地！乘客甚至以为还在滑行，这把必须加鸡腿！",
+  "绝了，这接地轻得像羽毛，机长你平时开高铁的吧！",
+  "教科书级轻着陆！这手艺简直能把乘客睡着送回家。",
+]
+
+[[clips]]
+id = "landing_touchdown_hard"
+priority = "p3"
+variants = [
+  "咚！好家伙，这一脚直接给跑道盖了个钢印，乘客灵魂还在天上飘呢！",
+  "落地了，但是差点把起落架跺回客舱，下次轻点哥们！",
+  "只要飞机没散架就算成功降落，就是乘客的腰可能不太满意。",
+]
+
+[[clips]]
+id = "landing_complete_arrived"
+priority = "p3"
+variants = [
+  "稳稳停住，顺利到站！打开舱门送神，坐等发工资数钱！",
+  "安全抵达！活着把飞机开回来了，全员起立鼓掌！",
+]
+
+# ---------------------------------------------------------------------------
+# 分组 G：P0 致命紧急与核心故障告警（17 个 ClipId，严控 <= 16 有效字）
+# ---------------------------------------------------------------------------
+
+[[clips]]
+id = "gpws_pull_up"
+priority = "p0"
+emotion = "angry"
+emotion_scale = 5
+speed_ratio = 1.15
+variants = [
+  "高度太低，快拉起！要啃地了！",
+  "快拉机头！马上贴地擦火花了！",
+]
+
+[[clips]]
+id = "stall_recover"
+priority = "p0"
+emotion = "angry"
+emotion_scale = 5
+speed_ratio = 1.15
+variants = [
+  "失速了！推杆给油，稳住速度！",
+  "警告失速！快压机头拉满油门！",
+]
+
+[[clips]]
+id = "crashed"
+priority = "p0"
+emotion = "angry"
+emotion_scale = 5
+speed_ratio = 1.15
+variants = [
+  "寄了！全员拥抱大地了属于是~",
+  "完犊子，原地解体，下回还是让我来吧",
+]
+
+[[clips]]
+id = "ditched_water"
+priority = "p0"
+emotion = "angry"
+emotion_scale = 5
+speed_ratio = 1.15
+variants = [
+  "扑通！成功把客机开成了潜水艇。",
+]
+
+[[clips]]
+id = "hazard_fire_start_solo"
+priority = "p0"
+emotion = "angry"
+emotion_scale = 5
+speed_ratio = 1.15
+variants = [
+  "客舱起火！开自驾，快去灭火！",
+  "着火啦！开自驾拎灭火器冲！",
+]
+
+[[clips]]
+id = "hazard_fire_start_multi"
+priority = "p0"
+emotion = "angry"
+emotion_scale = 5
+speed_ratio = 1.15
+variants = [
+  "客舱起火！快喊乘务去灭火！",
+  "后面着火了！喊乘务员快救火！",
+]
+
+[[clips]]
+id = "hazard_fire_escalate_solo"
+priority = "p0"
+emotion = "angry"
+emotion_scale = 5
+speed_ratio = 1.15
+variants = [
+  "火烧大了！快开自驾救火，别等烧穿！",
+]
+
+[[clips]]
+id = "hazard_fire_escalate_multi"
+priority = "p0"
+emotion = "angry"
+emotion_scale = 5
+speed_ratio = 1.15
+variants = [
+  "火越烧越大！快催乘务别摸鱼了！",
+]
+
+[[clips]]
+id = "kitchen_fire_solo"
+priority = "p0"
+emotion = "angry"
+emotion_scale = 5
+speed_ratio = 1.15
+variants = [
+  "厨房烤糊起火！开自驾快去救火！",
+]
+
+[[clips]]
+id = "kitchen_fire_multi"
+priority = "p0"
+emotion = "angry"
+emotion_scale = 5
+speed_ratio = 1.15
+variants = [
+  "厨房又冒烟了！快喊乘务去灭火！",
+]
+
+[[clips]]
+id = "cabin_breach_solo"
+priority = "p0"
+emotion = "angry"
+emotion_scale = 5
+speed_ratio = 1.15
+variants = [
+  "破窗失压！开自驾快去贴胶带！",
+  "窗户漏风失压！开自驾去封窗！",
+]
+
+[[clips]]
+id = "cabin_breach_multi"
+priority = "p0"
+emotion = "angry"
+emotion_scale = 5
+speed_ratio = 1.15
+variants = [
+  "破窗失压！快喊乘务拿胶带封窗！",
+  "窗户碎了失压！喊乘务员快修！",
+]
+
+[[clips]]
+id = "engine_fail_left_solo"
+priority = "p0"
+emotion = "angry"
+emotion_scale = 5
+speed_ratio = 1.15
+variants = [
+  "左发歇菜！稳住机头，开自驾重启！",
+]
+
+[[clips]]
+id = "engine_fail_left_multi"
+priority = "p0"
+emotion = "angry"
+emotion_scale = 5
+speed_ratio = 1.15
+variants = [
+  "左发歇菜！稳住机头，喊乘务重启！",
+]
+
+[[clips]]
+id = "engine_fail_right_solo"
+priority = "p0"
+emotion = "angry"
+emotion_scale = 5
+speed_ratio = 1.15
+variants = [
+  "右发歇菜！稳住机头，开自驾重启！",
+]
+
+[[clips]]
+id = "engine_fail_right_multi"
+priority = "p0"
+emotion = "angry"
+emotion_scale = 5
+speed_ratio = 1.15
+variants = [
+  "右发歇菜！稳住机头，喊乘务重启！",
+]
+
+[[clips]]
+id = "engine_fail_both"
+priority = "p0"
+emotion = "angry"
+emotion_scale = 5
+speed_ratio = 1.15
+variants = [
+  "双发全灭！稳住滑翔，立刻抢修！",
+]
+
+# ---------------------------------------------------------------------------
+# 分组 H：P1 高危威胁、断电、结冰与严重损伤（12 个 ClipId）
+# ---------------------------------------------------------------------------
+
+[[clips]]
+id = "power_trip_solo"
+priority = "p1"
+variants = [
+  "跳闸断电啦！快开自驾去推一下保险丝，摸黑飞可不行。",
+  "全机停电了，开自驾去把电闸拉回来！",
+]
+
+[[clips]]
+id = "power_trip_multi"
+priority = "p1"
+variants = [
+  "跳闸黑屏啦！快喊乘务去推电闸，仪表都要歇菜了。",
+  "断电跳闸，通知乘务员赶紧去复位保险丝！",
+]
+
+[[clips]]
+id = "icing_warning_solo"
+priority = "p1"
+variants = [
+  "机身开始结冰了，再不管咱就要变空中冰棍了，注意除冰。",
+]
+
+[[clips]]
+id = "icing_warning_multi"
+priority = "p1"
+variants = [
+  "机身结冰啦！机长稳住舵，喊乘务赶紧去除冰！",
+]
+
+[[clips]]
+id = "threat_birds_ahead"
+priority = "p1"
+variants = [
+  "前方高能鸟群！快拉升躲开，撞碎玻璃要赔钱的！",
+  "正前方有鸟群迎面冲来，赶紧拉杆规避！",
+]
+
+[[clips]]
+id = "threat_birds_above"
+priority = "p1"
+variants = [
+  "头顶有鸟群压过来了！别往上拉，压低机头或者侧绕！",
+]
+
+[[clips]]
+id = "threat_birds_left"
+priority = "p1"
+variants = [
+  "左前方有鸟群！往右打舵或者拉高躲过去！",
+]
+
+[[clips]]
+id = "threat_birds_right"
+priority = "p1"
+variants = [
+  "右前方有鸟群！往左绕一下或者拉升躲避！",
+]
+
+[[clips]]
+id = "threat_unknown_ahead"
+priority = "p1"
+variants = [
+  "前方有不明高速障碍冲过来了！管它是什么先躲再说！",
+  "正前方高能威胁，快转向或拉升避开！",
+]
+
+[[clips]]
+id = "threat_unknown_left"
+priority = "p1"
+variants = [
+  "左前方飞来不明威胁，快往右躲一躲！",
+]
+
+[[clips]]
+id = "threat_unknown_right"
+priority = "p1"
+variants = [
+  "右前方发现不明障碍，快往左拉舵避开！",
+]
+
+[[clips]]
+id = "hull_low_warning"
+priority = "p1"
+variants = [
+  "机身耐久见红了兄弟！别再折腾了，先保命稳着飞！",
+]
+
+# ---------------------------------------------------------------------------
+# 分组 I：状态恢复、天气变化与详细档客舱细节（17 个 ClipId）
+# ---------------------------------------------------------------------------
+
+[[clips]]
+id = "hazard_fire_cleared"
+priority = "p3"
+variants = [
+  "火灭了！消防员干得漂亮，警报解除。",
+  "火情搞定，总算没把飞机烤熟。",
+]
+
+[[clips]]
+id = "kitchen_fire_cleared"
+priority = "p3"
+variants = [
+  "厨房消停了，耐久不再掉血，下次记得盯紧微波炉。",
+]
+
+[[clips]]
+id = "cabin_breach_cleared"
+priority = "p3"
+variants = [
+  "胶带神功生效，窗户封好了，总算不灌冷风了！",
+]
+
+[[clips]]
+id = "power_restored"
+priority = "p3"
+variants = [
+  "来电啦！系统复活，继续稳稳往前冲。",
+  "供电恢复，黑暗时代结束了！",
+]
+
+[[clips]]
+id = "engine_restarted"
+priority = "p3"
+variants = [
+  "引擎复活啦！双发满血回归，继续冲！",
+  "重启成功，推力回来了，这波抢修给满分！",
+]
+
+[[clips]]
+id = "icing_cleared"
+priority = "p3"
+variants = [
+  "冰化干净了，飞机又轻快起来了！",
+]
+
+[[clips]]
+id = "weather_turbulence"
+priority = "p3"
+variants = [
+  "进入颠簸区咯，系好安全带，接下来为您表演免费摇摇车。",
+  "气流有点躁，稳住操舵，别让乘客把饮料泼头上。",
+]
+
+[[clips]]
+id = "weather_storm"
+priority = "p3"
+variants = [
+  "前方暴风雨警告！闪电颠簸套餐已送达，握紧操纵杆！",
+  "冲进风暴区了，注意防冰防跳闸，刺激时刻开始。",
+]
+
+[[clips]]
+id = "weather_ice"
+priority = "p3"
+variants = [
+  "外面冻成大冰柜了，进入结冰区，随时盯着点机翼结冰。",
+]
+
+[[clips]]
+id = "weather_air_pockets"
+priority = "p3"
+variants = [
+  "前方有气流坑，可能会猛地掉高度，手别离杆啊机长！",
+]
+
+[[clips]]
+id = "weather_clear"
+priority = "p3"
+variants = [
+  "熬出头了，天气放晴，万里无云飞起来真舒服。",
+]
+
+[[clips]]
+id = "microwave_done_tip"
+priority = "p3"
+variants = [
+  "叮！微波炉热好啦，快去拿饭盒，再不取待会儿就要烤冒烟啦！",
+]
+
+[[clips]]
+id = "cabin_puddle_solo"
+priority = "p3"
+variants = [
+  "客舱地板积水了，有空开自驾拖一拖，别让乘客滑倒。",
+]
+
+[[clips]]
+id = "cabin_puddle_multi"
+priority = "p3"
+variants = [
+  "客舱漏成小水塘了，喊乘务员拿拖把收拾一下吧。",
+]
+
+[[clips]]
+id = "cabin_vomit_solo"
+priority = "p3"
+variants = [
+  "后面有乘客吐了，这味儿隔着驾驶舱门我都怕，有空开自驾清一下。",
+]
+
+[[clips]]
+id = "cabin_vomit_multi"
+priority = "p3"
+variants = [
+  "客舱里有人吐啦！快派乘务员去救急，晚了全机舱都要跟着吐。",
+]
+
+[[clips]]
+id = "cabin_leak_overflow"
+priority = "p3"
+variants = [
+  "客舱有地方漏水溢流了，记得找机会修修清清。",
+]
+
+# ---------------------------------------------------------------------------
+# 分组 J：前瞻预判、巡航控速与进近规划（14 个 ClipId）
+# ---------------------------------------------------------------------------
+
+[[clips]]
+id = "nav_upcoming_turn_left"
+priority = "p2"
+variants = [
+  "前方大弯道，待会儿准备往左拐，别开过头啦！",
+  "注意注意，前面马上要左转了，手扶好方向盘！",
+]
+
+[[clips]]
+id = "nav_upcoming_turn_right"
+priority = "p2"
+variants = [
+  "前方弯道预警，待会儿准备往右转，提前打灯！",
+  "前面快到右转弯了，机长别走神哦。",
+]
+
+[[clips]]
+id = "nav_upcoming_ridge_climb"
+priority = "p1"
+variants = [
+  "前面有座大山挡路！快提前拉杆爬升，咱可不想给山头理发！",
+  "前方山脊高能预警！高度不够啦，赶紧提前往上拉！",
+]
+
+[[clips]]
+id = "nav_upcoming_weather_storm"
+priority = "p2"
+variants = [
+  "前面蹲着一片大雷暴，建议提前规划，别一头扎进去挨劈！",
+]
+
+[[clips]]
+id = "nav_upcoming_weather_ice"
+priority = "p2"
+variants = [
+  "前方预告大型冷库结冰区，请提前做好心理和除冰准备！",
+]
+
+[[clips]]
+id = "nav_upcoming_weather_turbulence"
+priority = "p2"
+variants = [
+  "前方强湍流路段即将刷脸，建议提前收点油，稳住别晃吐了。",
+]
+
+[[clips]]
+id = "nav_upcoming_weather_air_pockets"
+priority = "p2"
+variants = [
+  "前方有隐藏气流坑，待会儿可能会突然失重，抓紧操纵杆！",
+]
+
+[[clips]]
+id = "cruise_speed_periodic"
+priority = "p3"
+variants = [
+  "报个平安，当前巡航节奏稳得一批，继续保持！",
+  "速度挺舒服，航线也顺，今天这趟飞得真丝滑。",
+]
+
+[[clips]]
+id = "cruise_speed_too_fast"
+priority = "p2"
+variants = [
+  "机长油门踩太狠啦，稍微收一收巡航更稳当！",
+  "超速啦老铁！当前空速偏快，收点油门省油又安全。",
+]
+
+[[clips]]
+id = "cruise_speed_too_slow"
+priority = "p1"
+variants = [
+  "速度掉得有点慢啦！再磨蹭飞机要失速罢工了，快推点油门！",
+]
+
+[[clips]]
+id = "approach_pre_slow_down"
+priority = "p2"
+variants = [
+  "马上要进近了还飙这么快？快提前收油减速，别把跑道当滑梯！",
+]
+
+[[clips]]
+id = "approach_pre_descend"
+priority = "p2"
+variants = [
+  "马上要降落了咱还飘在云彩上呢，快提前规划下降高度！",
+]
+
+[[clips]]
+id = "approach_brief_night"
+priority = "p2"
+variants = [
+  "前方抹黑夜降，外面黑灯瞎火的，提前减速对准跑道稳着落！",
+]
+
+[[clips]]
+id = "approach_brief_high_danger"
+priority = "p2"
+variants = [
+  "前方高危航段进近，别秀操作了，提前放轮减速保平安！",
+]

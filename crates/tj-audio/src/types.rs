@@ -1,0 +1,137 @@
+use std::path::PathBuf;
+use tj_core::{ClipId, VoicePackId, VoiceRequest};
+
+/// Unified voice output boundary used by `tj-core` (engine thread) and `tj-app` (UI/shell threads).
+pub trait VoiceOutput: Send + Sync {
+    /// Enqueue a speech request without blocking the caller.
+    fn enqueue(&self, req: VoiceRequest);
+
+    /// Send a runtime control command (volume, mute, pack switch, audition, earcons, shutdown).
+    fn send_command(&self, cmd: AudioCommand);
+
+    /// Snapshot current audio engine health and diagnostics.
+    fn status(&self) -> AudioStatus;
+
+    /// Gracefully stop the audio thread and release device notifications.
+    fn shutdown(&self) {
+        self.send_command(AudioCommand::Shutdown);
+    }
+}
+
+/// Canonical control commands sent to the audio thread (`cross_audit.md` §4.4).
+#[derive(Debug, Clone)]
+pub enum AudioCommand {
+    /// Master volume `[0.0, 1.0]`, mapped through [`perceptual_gain`] onto voice and earcon sinks.
+    SetVolume(f32),
+    /// Global mute toggle; when `true`, clears active playback and queue while HUD captions remain.
+    SetMuted(bool),
+    /// Asynchronously load and atomically swap to the requested official voicepack.
+    SwitchPack(VoicePackId),
+    /// Immediately audition a specific clip from the specified pack (used by Settings / Onboarding).
+    AuditionClip { pack: VoicePackId, clip: ClipId },
+    /// Toggle tiered aviation earcons (P0 Alarm / P1 Alert / P2–P3 single Chime).
+    SetEarconEnabled(bool),
+    /// Clear queued speech requests (e.g., world reload, return to lobby, crash).
+    ClearQueue { interrupt_current: bool },
+    /// Explicitly request rebuilding the audio output stream (diagnostic recovery action).
+    ForceReconnectDevice,
+    /// Stop the audio thread cleanly.
+    Shutdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioDeviceState {
+    Ready { device_name: String },
+    Reconnecting,
+    /// No active render endpoint (e.g., headphones unplugged); engine stays silent without panicking.
+    Unavailable { reason: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioStatus {
+    /// Last successfully loaded pack (`initial_pack` until the first load completes).
+    pub active_pack: VoicePackId,
+    pub pack_loading: bool,
+    /// Last voicepack load failure (missing/corrupt manifest, unreadable assets). Cleared on
+    /// the next successful load or when a new switch starts.
+    pub pack_error: Option<String>,
+    pub device_state: AudioDeviceState,
+    pub muted: bool,
+    pub volume: f32,
+    pub earcon_enabled: bool,
+    pub queued_count: usize,
+    pub dropped_ttl_total: u64,
+    pub preempted_total: u64,
+    pub cache_ram_bytes: usize,
+    pub missing_clips_count: usize,
+}
+
+impl Default for AudioStatus {
+    fn default() -> Self {
+        Self {
+            active_pack: VoicePackId::default(),
+            pack_loading: false,
+            pack_error: None,
+            device_state: AudioDeviceState::Unavailable {
+                reason: "audio backend not initialized".to_string(),
+            },
+            muted: false,
+            volume: 0.85,
+            earcon_enabled: true,
+            queued_count: 0,
+            dropped_ttl_total: 0,
+            preempted_total: 0,
+            cache_ram_bytes: 0,
+            missing_clips_count: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioConfig {
+    pub assets_root: PathBuf,
+    pub initial_pack: VoicePackId,
+    pub volume: f32,
+    pub muted: bool,
+    pub earcon_enabled: bool,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            assets_root: PathBuf::from("assets"),
+            initial_pack: VoicePackId::ProNav,
+            volume: 0.85,
+            muted: false,
+            earcon_enabled: true,
+        }
+    }
+}
+
+/// Maps normalized UI slider volume `[0.0, 1.0]` to perceptual linear sink gain.
+pub fn perceptual_gain(volume: f32) -> f32 {
+    if !volume.is_finite() {
+        return 0.0;
+    }
+    let v = volume.clamp(0.0, 1.0);
+    if v <= 0.001 {
+        0.0
+    } else {
+        v.powf(1.8)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn perceptual_gain_handles_non_finite_and_bounds() {
+        assert_eq!(perceptual_gain(f32::NAN), 0.0);
+        assert_eq!(perceptual_gain(f32::INFINITY), 0.0);
+        assert_eq!(perceptual_gain(f32::NEG_INFINITY), 0.0);
+        assert_eq!(perceptual_gain(-0.5), 0.0);
+        assert_eq!(perceptual_gain(0.0), 0.0);
+        assert!((perceptual_gain(1.5) - 1.0).abs() < f32::EPSILON);
+    }
+}

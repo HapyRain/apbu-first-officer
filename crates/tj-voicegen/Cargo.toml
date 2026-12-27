@@ -1,0 +1,33 @@
+[package]
+name = "tj-voicegen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = ["vorbis-native"]
+vorbis-native = ["dep:vorbis_rs"]
+
+[dependencies]
+tj-core = { path = "../tj-core" }
+tj-audio = { path = "../tj-audio" }
+
+clap = { workspace = true, features = ["derive"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }
+base64 = { workspace = true }
+sha2 = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+ebur128 = { workspace = true }
+vorbis_rs = { workspace = true, optional = true }
+rodio = { workspace = true }

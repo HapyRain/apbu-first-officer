@@ -1,0 +1,721 @@
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tj_audio::{AudioCommand, VoiceOutput};
+use tj_core::{
+    AppCommand, ClipId, GuidanceTier, HudAnchor, UserConfig, VoicePackId,
+};
+
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+const AUDITION_CLIPS: [ClipId; 3] = [
+    ClipId::AuditionSample,
+    ClipId::PostTakeoffGearUp,
+    ClipId::GpwsPullUp,
+];
+
+/// Notification emitted from `AppConfigStore` to `T4` (UI thread) or `T5` (Shell thread).
+#[derive(Debug, Clone)]
+pub enum UiNotify {
+    ConfigChanged,
+    Toast { message: String },
+    OpenSettings,
+    ResetHudPosition,
+    ToggleDragLock,
+    HudVisibilityChanged { visible: bool },
+}
+
+/// Callback target invoked when config or shell events need to wake `T5`.
+pub trait ShellSyncSink: Send + Sync {
+    fn sync_config(&self, cfg: &UserConfig);
+    fn apply_hotkeys(&self, cfg: &UserConfig);
+}
+
+/// Callback target invoked when `AppConfigStore` needs to wake `T4`.
+pub trait UiWakeSink: Send + Sync {
+    fn notify(&self, event: UiNotify);
+}
+
+struct ConfigState {
+    cfg: UserConfig,
+    revision: u64,
+}
+
+struct PendingSave {
+    cfg: UserConfig,
+    immediate: bool,
+    deadline: Instant,
+}
+
+struct SaveState {
+    pending: Option<PendingSave>,
+    writing: bool,
+    stop: bool,
+}
+
+struct StoreInner {
+    config: Mutex<ConfigState>,
+    fanout_lock: Mutex<()>,
+    engine_tx: crossbeam_channel::Sender<AppCommand>,
+    audio: Arc<dyn VoiceOutput>,
+    save_slot: Arc<(Mutex<SaveState>, Condvar)>,
+    saver_handle: Mutex<Option<JoinHandle<()>>>,
+    shell_sink: Mutex<Option<Arc<dyn ShellSyncSink>>>,
+    ui_sink: Mutex<Option<Arc<dyn UiWakeSink>>>,
+    hud_locked: AtomicBool,
+    audition_cursor: Mutex<[usize; 2]>,
+    persist_enabled: bool,
+}
+
+/// Single-writer configuration coordinator shared between `T4` (UI) and `T5` (Shell).
+///
+/// Guarantees zero split-brain between `config.toml`, `T2` engine, `T3` audio, `T4` HUD/Settings,
+/// and `T5` tray/hotkeys.
+#[derive(Clone)]
+pub struct AppConfigStore {
+    inner: Arc<StoreInner>,
+}
+
+impl AppConfigStore {
+    pub fn new(
+        config_path: PathBuf,
+        initial: UserConfig,
+        engine_tx: crossbeam_channel::Sender<AppCommand>,
+        audio: Arc<dyn VoiceOutput>,
+        persist_enabled: bool,
+    ) -> Self {
+        let save_slot = Arc::new((
+            Mutex::new(SaveState {
+                pending: None,
+                writing: false,
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let saver_path = config_path.clone();
+        let saver_slot = Arc::clone(&save_slot);
+        let saver_handle = thread::Builder::new()
+            .name("tj-config-saver".to_string())
+            .spawn(move || run_saver_loop(saver_path, saver_slot, persist_enabled))
+            .expect("failed to spawn config saver thread");
+
+        Self {
+            inner: Arc::new(StoreInner {
+                config: Mutex::new(ConfigState {
+                    cfg: initial.sanitized(),
+                    revision: 0,
+                }),
+                fanout_lock: Mutex::new(()),
+                engine_tx,
+                audio,
+                save_slot,
+                saver_handle: Mutex::new(Some(saver_handle)),
+                shell_sink: Mutex::new(None),
+                ui_sink: Mutex::new(None),
+                hud_locked: AtomicBool::new(true), // ALWAYS boot click-through locked.
+                audition_cursor: Mutex::new([0; 2]),
+                persist_enabled,
+            }),
+        }
+    }
+
+    pub fn attach_shell_sink(&self, sink: Arc<dyn ShellSyncSink>) {
+        *self
+            .inner
+            .shell_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(sink);
+    }
+
+    pub fn attach_ui_sink(&self, sink: Arc<dyn UiWakeSink>) {
+        *self
+            .inner
+            .ui_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(sink);
+    }
+
+    pub fn snapshot(&self) -> UserConfig {
+        self.inner
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cfg
+            .clone()
+    }
+
+    pub fn is_hud_locked(&self) -> bool {
+        self.inner.hud_locked.load(Ordering::Relaxed)
+    }
+
+    pub fn set_hud_locked(&self, locked: bool) {
+        self.inner.hud_locked.store(locked, Ordering::Relaxed);
+        self.notify_ui(UiNotify::ToggleDragLock);
+        let cfg = self.snapshot();
+        self.sync_shell(&cfg);
+    }
+
+    pub fn toggle_hud_locked(&self) -> bool {
+        let new_locked = !self.is_hud_locked();
+        self.inner.hud_locked.store(new_locked, Ordering::Relaxed);
+        self.notify_ui(UiNotify::ToggleDragLock);
+        self.notify_ui(UiNotify::Toast {
+            message: if new_locked {
+                "已锁定点击穿透".to_string()
+            } else {
+                "位置已解锁，可拖动悬浮条".to_string()
+            },
+        });
+        let cfg = self.snapshot();
+        self.sync_shell(&cfg);
+        new_locked
+    }
+
+    /// Central single-writer mutation entrypoint.
+    ///
+    /// Serializes mutation + fan-out with a monotonic `u64` revision so concurrent callers on `T4`
+    /// and `T5` can never deliver stale snapshots out of order, and writes to a latest-slot saver
+    /// so rapid slider drags can never lose the final config update.
+    pub fn mutate_config<F>(&self, debounce: bool, hotkeys_changed: bool, f: F) -> UserConfig
+    where
+        F: FnOnce(&mut UserConfig),
+    {
+        let _fanout_guard = self
+            .inner
+            .fanout_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let (prev, next, rev) = {
+            let mut guard = self
+                .inner
+                .config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = guard.cfg.clone();
+            f(&mut guard.cfg);
+            let sanitized = guard.cfg.clone().sanitized();
+            guard.cfg = sanitized.clone();
+            guard.revision = guard.revision.wrapping_add(1);
+            (prev, sanitized, guard.revision)
+        };
+        tracing::trace!(revision = rev, debounce, hotkeys_changed, "config mutated");
+
+        // Fan out to T2 (Engine)
+        if let Err(err) = self
+            .inner
+            .engine_tx
+            .try_send(AppCommand::ApplyConfig(next.clone()))
+        {
+            tracing::warn!(%err, revision = rev, "dropped ApplyConfig command to T2");
+        }
+
+        // Fan out targeted AudioCommands to T3
+        if (next.audio.volume - prev.audio.volume).abs() > f32::EPSILON {
+            self.inner
+                .audio
+                .send_command(AudioCommand::SetVolume(next.audio.volume));
+        }
+        if next.audio.muted != prev.audio.muted {
+            self.inner
+                .audio
+                .send_command(AudioCommand::SetMuted(next.audio.muted));
+        }
+        if next.audio.voice_pack != prev.audio.voice_pack {
+            self.inner
+                .audio
+                .send_command(AudioCommand::SwitchPack(next.audio.voice_pack));
+        }
+        if next.audio.earcon_enabled != prev.audio.earcon_enabled {
+            self.inner
+                .audio
+                .send_command(AudioCommand::SetEarconEnabled(next.audio.earcon_enabled));
+        }
+
+        // Fan out to T5 (Shell)
+        self.sync_shell(&next);
+        if hotkeys_changed {
+            if let Some(shell) = self
+                .inner
+                .shell_sink
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                shell.apply_hotkeys(&next);
+            }
+        }
+
+        // Fan out to T4 (UI)
+        if next.hud.visible != prev.hud.visible {
+            self.notify_ui(UiNotify::HudVisibilityChanged {
+                visible: next.hud.visible,
+            });
+        }
+        self.notify_ui(UiNotify::ConfigChanged);
+
+        // Overwrite the latest-slot save state (never drops the final update).
+        if self.inner.persist_enabled {
+            let (lock, cvar) = &*self.inner.save_slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let keep_immediate = !debounce || st.pending.as_ref().is_some_and(|p| p.immediate);
+            let now = Instant::now();
+            st.pending = Some(PendingSave {
+                cfg: next.clone(),
+                immediate: keep_immediate,
+                deadline: if keep_immediate {
+                    now
+                } else {
+                    now + SAVE_DEBOUNCE
+                },
+            });
+            cvar.notify_one();
+        }
+
+        next
+    }
+
+    pub fn toggle_mute(&self) {
+        let next = self.mutate_config(false, false, |c| {
+            c.audio.muted = !c.audio.muted;
+        });
+        let msg = if next.audio.muted {
+            "已静音播报"
+        } else {
+            "已取消静音"
+        };
+        self.notify_ui(UiNotify::Toast {
+            message: msg.to_string(),
+        });
+    }
+
+    pub fn toggle_hud_visible(&self) {
+        let next = self.mutate_config(false, false, |c| {
+            c.hud.visible = !c.hud.visible;
+        });
+        if next.hud.visible {
+            self.notify_ui(UiNotify::Toast {
+                message: "悬浮条已显示".to_string(),
+            });
+        }
+    }
+
+    pub fn cycle_voice_pack(&self) {
+        let next = self.mutate_config(false, false, |c| {
+            c.audio.voice_pack = c.audio.voice_pack.cycle();
+        });
+        let label = match next.audio.voice_pack {
+            VoicePackId::ProNav => "专业车机导航",
+            VoicePackId::MemeCopilot => "搞怪副驾",
+        };
+        self.notify_ui(UiNotify::Toast {
+            message: format!("已切换：{label}"),
+        });
+        // Speak a short confirmation clip from the new pack if not muted.
+        if !next.audio.muted {
+            self.inner.audio.send_command(AudioCommand::AuditionClip {
+                pack: next.audio.voice_pack,
+                clip: ClipId::AuditionSample,
+            });
+        }
+    }
+
+    pub fn cycle_guidance_tier(&self) {
+        let next = self.mutate_config(false, false, |c| {
+            c.audio.tier = c.audio.tier.cycle();
+        });
+        let label = match next.audio.tier {
+            GuidanceTier::Minimal => "极简档",
+            GuidanceTier::Standard => "标准档",
+            GuidanceTier::Detailed => "详细档",
+        };
+        self.notify_ui(UiNotify::Toast {
+            message: format!("播报档位：{label}"),
+        });
+    }
+
+    /// Plays the next clip in `[AuditionSample, PostTakeoffGearUp, GpwsPullUp]` for the given pack.
+    pub fn audition_next_clip(&self, pack: VoicePackId) {
+        let idx = match pack {
+            VoicePackId::ProNav => 0,
+            VoicePackId::MemeCopilot => 1,
+        };
+        let clip = {
+            let mut cursors = self
+                .inner
+                .audition_cursor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let c = AUDITION_CLIPS[cursors[idx] % AUDITION_CLIPS.len()];
+            cursors[idx] = (cursors[idx] + 1) % AUDITION_CLIPS.len();
+            c
+        };
+        self.inner
+            .audio
+            .send_command(AudioCommand::AuditionClip { pack, clip });
+    }
+
+    pub fn set_custom_hud_pos(&self, x: i32, y: i32) {
+        self.mutate_config(false, false, |c| {
+            c.hud.anchor = HudAnchor::Custom;
+            c.hud.pos_x = x;
+            c.hud.pos_y = y;
+        });
+    }
+
+    pub fn reset_hud_pos(&self) {
+        self.inner.hud_locked.store(true, Ordering::Relaxed);
+        self.mutate_config(false, false, |c| {
+            c.hud.anchor = HudAnchor::TopCenter;
+            c.hud.pos_x = 0;
+            c.hud.pos_y = 0;
+            c.hud.visible = true;
+        });
+        self.notify_ui(UiNotify::ResetHudPosition);
+        self.notify_ui(UiNotify::Toast {
+            message: "已重置悬浮条位置".to_string(),
+        });
+    }
+
+    pub fn notify_ui(&self, event: UiNotify) {
+        if let Some(ui) = self
+            .inner
+            .ui_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            ui.notify(event);
+        }
+    }
+
+    fn sync_shell(&self, cfg: &UserConfig) {
+        if let Some(shell) = self
+            .inner
+            .shell_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            shell.sync_config(cfg);
+        }
+    }
+
+    /// Forces any debounced pending write to disk immediately before process exit.
+    pub fn flush_now(&self) {
+        if !self.inner.persist_enabled {
+            return;
+        }
+        let (lock, cvar) = &*self.inner.save_slot;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = st.pending.as_mut() {
+            p.immediate = true;
+            p.deadline = Instant::now();
+            cvar.notify_all();
+        }
+        let (next_st, _) = cvar
+            .wait_timeout_while(st, Duration::from_secs(2), |s| {
+                (s.pending.is_some() || s.writing) && !s.stop
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        drop(next_st);
+    }
+
+    /// Stops the background saver thread cleanly after flushing.
+    pub fn shutdown(&self) {
+        self.flush_now();
+        {
+            let (lock, cvar) = &*self.inner.save_slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.stop = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self
+            .inner
+            .saver_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Loads `UserConfig` from disk with schema migration hook and corrupt-file `.corrupt.<ts>` backup.
+pub fn load_config(path: &Path) -> UserConfig {
+    if !path.exists() {
+        return UserConfig::default();
+    }
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::error!(path = %path.display(), %err, "failed to read config.toml; using defaults");
+            return UserConfig::default();
+        }
+    };
+
+    let mut value: toml::Value = match toml::from_str(&raw) {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::error!(path = %path.display(), %err, "corrupt config.toml; backing up and resetting");
+            backup_corrupt_file(path);
+            return UserConfig::default();
+        }
+    };
+
+    migrate_toml_value(&mut value);
+
+    match value.try_into::<UserConfig>() {
+        Ok(cfg) => cfg.sanitized(),
+        Err(err) => {
+            tracing::error!(path = %path.display(), %err, "schema mismatch in config.toml; backing up and resetting");
+            backup_corrupt_file(path);
+            UserConfig::default()
+        }
+    }
+}
+
+fn migrate_toml_value(value: &mut toml::Value) {
+    if let Some(table) = value.as_table_mut() {
+        let ver = table
+            .get("schema_version")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(0);
+        if ver < UserConfig::CURRENT_SCHEMA_VERSION as i64 {
+            table.insert(
+                "schema_version".to_string(),
+                toml::Value::Integer(UserConfig::CURRENT_SCHEMA_VERSION as i64),
+            );
+        }
+    }
+}
+
+fn backup_corrupt_file(path: &Path) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut backup = path.with_extension(format!("toml.corrupt.{ts}"));
+    for seq in 1..=1000u32 {
+        if !backup.exists() {
+            break;
+        }
+        backup = path.with_extension(format!("toml.corrupt.{ts}.{seq}"));
+    }
+    if let Err(err) = fs::rename(path, &backup) {
+        tracing::warn!(%err, backup = %backup.display(), "failed to rename corrupt config file");
+    }
+}
+
+fn write_config_atomic(path: &Path, cfg: &UserConfig) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let text = match toml::to_string_pretty(cfg) {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::error!(%err, "failed to serialize UserConfig");
+            return;
+        }
+    };
+    let tmp = path.with_extension("toml.tmp");
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        tracing::error!(path = %tmp.display(), %err, "failed to write temp config");
+        let _ = fs::remove_file(&tmp);
+        return;
+    }
+
+    for attempt in 0..3 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => {
+                tracing::debug!(path = %path.display(), "config.toml saved atomically");
+                return;
+            }
+            Err(err) if attempt < 2 => {
+                tracing::debug!(%err, attempt, "config rename blocked; retrying after 50ms");
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => {
+                tracing::error!(path = %path.display(), %err, "failed to finalize atomic config rename");
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
+}
+
+fn run_saver_loop(path: PathBuf, slot: Arc<(Mutex<SaveState>, Condvar)>, persist_enabled: bool) {
+    let (lock, cvar) = &*slot;
+    loop {
+        let cfg_to_write = {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(pending) = st.pending.take() {
+                    let now = Instant::now();
+                    if pending.immediate || st.stop || now >= pending.deadline {
+                        st.writing = true;
+                        break Some(pending.cfg);
+                    }
+                    let wait = pending.deadline.saturating_duration_since(now);
+                    st.pending = Some(pending);
+                    let (next_st, _) = cvar
+                        .wait_timeout(st, wait)
+                        .unwrap_or_else(|e| e.into_inner());
+                    st = next_st;
+                } else if st.stop {
+                    break None;
+                } else {
+                    st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        };
+
+        let Some(cfg) = cfg_to_write else {
+            break;
+        };
+        if persist_enabled {
+            write_config_atomic(&path, &cfg);
+        }
+        {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.writing = false;
+            cvar.notify_all();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tj_config_store_{tag}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn load_config_corrupt_file_is_backed_up_and_reset_to_defaults() {
+        let dir = temp_dir("corrupt");
+        let path = dir.join("config.toml");
+        fs::write(&path, "this is = not [valid toml").unwrap();
+
+        let cfg = load_config(&path);
+        assert_eq!(cfg, UserConfig::default());
+        assert!(!path.exists(), "corrupt config should be renamed away");
+        let backups: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("config.toml.corrupt."))
+            .collect();
+        assert_eq!(backups.len(), 1, "expected one .corrupt backup, got {backups:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_config_migrates_schema_and_sanitizes_out_of_range_values() {
+        let dir = temp_dir("migrate");
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            "[audio]\nvolume = 9.0\n[hud]\nopacity = 0.01\nscale = 99.0\nstandby_p0_hold_secs = 250\n",
+        )
+        .unwrap();
+
+        let cfg = load_config(&path);
+        assert_eq!(cfg.schema_version, UserConfig::CURRENT_SCHEMA_VERSION);
+        assert_eq!(cfg.audio.volume, 1.0);
+        assert_eq!(cfg.hud.opacity, 0.35);
+        assert_eq!(cfg.hud.scale, 1.40);
+        assert_eq!(cfg.hud.standby_p0_hold_secs, 60);
+        // Missing sections fall back to defaults.
+        assert_eq!(cfg.hotkeys, tj_core::HotkeyConfig::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_config_atomic_round_trips() {
+        let dir = temp_dir("roundtrip");
+        let path = dir.join("nested").join("config.toml");
+        let mut cfg = UserConfig {
+            onboarding_completed: true,
+            ..UserConfig::default()
+        };
+        cfg.audio.volume = 0.42;
+        cfg.hotkeys.toggle_mute = "Ctrl+Alt+Shift+M".into();
+
+        write_config_atomic(&path, &cfg);
+        assert!(path.is_file());
+        assert!(!path.with_extension("toml.tmp").exists());
+        assert_eq!(load_config(&path), cfg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_persists_latest_debounced_update_on_shutdown() {
+        let dir = temp_dir("saver");
+        let path = dir.join("config.toml");
+        let (engine_tx, _engine_rx) = crossbeam_channel::bounded::<AppCommand>(16);
+        let store = AppConfigStore::new(
+            path.clone(),
+            UserConfig::default(),
+            engine_tx,
+            Arc::new(tj_audio::NullVoiceOutput),
+            true,
+        );
+
+        // Rapid debounced slider updates: the latest write must win when the store shuts down.
+        for v in [0.10_f32, 0.25, 0.40, 0.55] {
+            store.mutate_config(true, false, |c| c.audio.volume = v);
+        }
+        store.mutate_config(false, false, |c| {
+            c.audio.muted = true;
+            c.audio.voice_pack = VoicePackId::MemeCopilot;
+        });
+        store.shutdown();
+
+        let saved = load_config(&path);
+        assert!((saved.audio.volume - 0.55).abs() < 1e-6, "{}", saved.audio.volume);
+        assert!(saved.audio.muted);
+        assert_eq!(saved.audio.voice_pack, VoicePackId::MemeCopilot);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_mode_store_never_writes_config() {
+        let dir = temp_dir("no_persist");
+        let path = dir.join("config.toml");
+        let (engine_tx, _engine_rx) = crossbeam_channel::bounded::<AppCommand>(16);
+        let store = AppConfigStore::new(
+            path.clone(),
+            UserConfig::default(),
+            engine_tx,
+            Arc::new(tj_audio::NullVoiceOutput),
+            false,
+        );
+        store.mutate_config(false, false, |c| c.audio.volume = 0.3);
+        store.shutdown();
+        assert!(!path.exists(), "persist_enabled=false must not write config.toml");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

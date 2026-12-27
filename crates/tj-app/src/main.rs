@@ -1,0 +1,489 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod cli;
+mod config_store;
+mod diagnostics;
+mod paths;
+mod shell;
+mod startup;
+mod ui;
+mod win32;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use clap::Parser;
+use crossbeam_channel::{bounded, Receiver, Sender};
+use tj_audio::{AudioCommand, NullVoiceOutput, RodioVoiceOutput, VoiceOutput};
+use tj_core::{
+    AppCommand, AttachStatus, ChecklistDots, CopilotEngine, EngineDiagnostics, FlightPhase,
+    NavViewModel, ReplayController, ReplaySpeed, RoleMode, SessionMode, SnapLogReplaySource,
+    SnapshotSource, SourceEvent, UiViewModel,
+};
+
+use crate::cli::{attach_parent_console_if_cli, CliArgs};
+use crate::config_store::{load_config, AppConfigStore};
+use crate::paths::AppPaths;
+use crate::shell::{ShellAction, ShellCommand, ShellHandle, SingleInstanceGuard};
+use crate::ui::{make_ui_notify_channel, AppUiWake, ApbuFirstOfficerApp};
+use crate::win32::{show_error_message_box, HudHwnd};
+
+fn initial_view_model(cfg: &tj_core::UserConfig) -> UiViewModel {
+    UiViewModel {
+        updated_at_ms: 0,
+        attach_status: AttachStatus::Searching,
+        replay: None,
+        role: RoleMode::Standby,
+        session: SessionMode::Solo,
+        crew_count: 1,
+        phase: FlightPhase::Lobby,
+        guidance_tier: cfg.audio.tier,
+        active_voice_pack: cfg.audio.voice_pack,
+        muted: cfg.audio.muted,
+        nav: NavViewModel::default(),
+        telemetry: None,
+        checklist: ChecklistDots::default(),
+        active_alerts: Vec::new(),
+        caption_pill: None,
+        standby_p0_wakeup: false,
+        diagnostics: EngineDiagnostics::default(),
+    }
+}
+
+fn main() {
+    attach_parent_console_if_cli();
+    let args = CliArgs::parse();
+    let is_replay = args.replay.is_some();
+
+    // 1. Single-instance guard (replay uses a separate mutex so QA can compare side-by-side).
+    let _instance_guard = match SingleInstanceGuard::acquire(is_replay) {
+        Some(g) => g,
+        None => return,
+    };
+
+    // 2. Resolve paths & initialize rolling daily logs (max 5 files) + panic hook.
+    let paths = AppPaths::resolve();
+    paths.ensure_dirs();
+    let _log_guard = diagnostics::init_logging(&paths.log_dir).ok();
+    if let Some(msg) = &paths.portable_fallback_warning {
+        tracing::warn!("{msg}");
+    }
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        portable = paths.portable,
+        replay = is_replay,
+        "APBU First Officer starting"
+    );
+
+    // 3. Load config (with corrupt backup & schema migration).
+    let mut initial_cfg = load_config(&paths.config_file);
+    if args.reset_hud {
+        initial_cfg.hud.anchor = tj_core::HudAnchor::TopCenter;
+        initial_cfg.hud.pos_x = 0;
+        initial_cfg.hud.pos_y = 0;
+        initial_cfg.hud.visible = true;
+    }
+    startup::sync_path_if_enabled(initial_cfg.general.launch_on_startup);
+
+    // 4. Shared shutdown flag & channels.
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (source_tx, source_rx) = bounded::<SourceEvent>(64);
+    let (engine_cmd_tx, engine_cmd_rx) = bounded::<AppCommand>(32);
+    let (shell_action_tx, shell_action_rx) = bounded::<ShellAction>(8);
+    let (notify_tx, notify_rx) = make_ui_notify_channel();
+
+    // 5. T3: Audio thread (or NullVoiceOutput when --no-audio).
+    let audio: Arc<dyn VoiceOutput> = if args.no_audio {
+        tracing::info!("--no-audio enabled; using NullVoiceOutput");
+        Arc::new(NullVoiceOutput)
+    } else {
+        let audio_cfg = tj_audio::AudioConfig {
+            assets_root: paths.assets_root.clone(),
+            initial_pack: initial_cfg.audio.voice_pack,
+            volume: initial_cfg.audio.volume,
+            muted: initial_cfg.audio.muted,
+            earcon_enabled: initial_cfg.audio.earcon_enabled,
+        };
+        Arc::new(RodioVoiceOutput::spawn(audio_cfg))
+    };
+
+    // 6. Single-writer AppConfigStore shared by T4 (UI) and T5 (Win32 Shell).
+    let store = AppConfigStore::new(
+        paths.config_file.clone(),
+        initial_cfg.clone(),
+        engine_cmd_tx.clone(),
+        Arc::clone(&audio),
+        !is_replay,
+    );
+
+    // 7. Shared UI wake state.
+    let settings_open = Arc::new(AtomicBool::new(
+        !is_replay && !args.silent && initial_cfg.onboarding_completed && initial_cfg.general.open_settings_on_start,
+    ));
+    let onboarding_open = Arc::new(AtomicBool::new(
+        !is_replay && !args.silent && !initial_cfg.onboarding_completed,
+    ));
+    let hwnd = Arc::new(HudHwnd::new());
+    let wake = AppUiWake::new(
+        Arc::clone(&hwnd),
+        notify_tx,
+        Arc::clone(&settings_open),
+        Arc::clone(&onboarding_open),
+    );
+    store.attach_ui_sink(Arc::new(wake.clone()));
+
+    // 8. T5: Win32 Shell thread (blocking GetMessageW pump owning tray-icon + global-hotkey).
+    // Skip global hotkey registration in --replay mode so side-by-side QA never steals live hotkeys.
+    let shell = ShellHandle::spawn(store.clone(), shell_action_tx, !is_replay);
+    store.attach_shell_sink(Arc::new(shell.clone()));
+
+    // 9. Shared UiViewModel.
+    let view_model = Arc::new(RwLock::new(initial_view_model(&initial_cfg)));
+
+    // 10. T1: Telemetry Source thread (SnapLogReplaySource or LiveMemorySource).
+    let clamped_speed = args
+        .speed
+        .clamp(tj_core::REPLAY_MIN_SPEED, tj_core::REPLAY_MAX_SPEED);
+    let replay_controller = if is_replay {
+        Some(Arc::new(ReplayController::new(clamped_speed)))
+    } else {
+        None
+    };
+
+    let t1_stop = Arc::clone(&stop_flag);
+    let t1_cache_dir = paths.cache_dir.clone();
+    let t1_replay_path = args.replay.clone();
+    let t1_start_sec = args.start_sec;
+    let t1_speed = clamped_speed;
+    let t1_role: tj_core::ReplayRoleOverride = args.role.into();
+    let t1_ctrl = replay_controller.clone();
+    let t1_handle = thread::Builder::new()
+        .name("tj-source".to_string())
+        .spawn(move || {
+            run_source_thread(
+                t1_replay_path,
+                t1_start_sec,
+                t1_speed,
+                t1_role,
+                t1_ctrl,
+                t1_cache_dir,
+                t1_stop,
+                source_tx,
+            );
+        })
+        .expect("failed to spawn T1 source thread");
+
+    // 11. T2: Copilot Engine thread.
+    let t2_vm = Arc::clone(&view_model);
+    let t2_audio = Arc::clone(&audio);
+    let t2_shell = shell.clone();
+    let t2_wake = wake.clone();
+    let t2_stop = Arc::clone(&stop_flag);
+    let t2_cfg = initial_cfg.clone();
+    let t2_ctrl = replay_controller;
+    let t2_handle = thread::Builder::new()
+        .name("tj-engine".to_string())
+        .spawn(move || {
+            run_engine_thread(
+                t2_cfg,
+                source_rx,
+                engine_cmd_rx,
+                t2_vm,
+                t2_audio,
+                t2_shell,
+                t2_wake,
+                t2_ctrl,
+                t2_stop,
+            );
+        })
+        .expect("failed to spawn T2 engine thread");
+
+    // Shared shutdown closure invoked strictly in order per cross_audit.md §4.5.
+    let shutdown_handles = Arc::new(std::sync::Mutex::new(Some((
+        t1_handle,
+        t2_handle,
+        store.clone(),
+        shell.clone(),
+        Arc::clone(&audio),
+        engine_cmd_tx.clone(),
+        Arc::clone(&stop_flag),
+    ))));
+    let on_shutdown = {
+        let holder = Arc::clone(&shutdown_handles);
+        Box::new(move || {
+            run_graceful_shutdown(&holder);
+        })
+    };
+
+    // 12. T4: eframe glow UI thread (Root HUD = ONLY transparent window).
+    let native_options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
+        hardware_acceleration: eframe::HardwareAcceleration::Preferred,
+        depth_buffer: 0,
+        stencil_buffer: 0,
+        viewport: egui::ViewportBuilder::default()
+            .with_title("APBU First Officer HUD")
+            .with_inner_size([ui::hud::HUD_CANVAS_W, ui::hud::HUD_CANVAS_H])
+            .with_transparent(true)
+            .with_decorations(false)
+            .with_has_shadow(false)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_active(false),
+        ..Default::default()
+    };
+
+    let app_result = eframe::run_native(
+        "APBU First Officer",
+        native_options,
+        Box::new(move |cc| {
+            Ok(Box::new(ApbuFirstOfficerApp::new(
+                cc,
+                store,
+                view_model,
+                audio,
+                shell,
+                engine_cmd_tx,
+                shell_action_rx,
+                notify_rx,
+                paths,
+                hwnd,
+                wake,
+                settings_open,
+                onboarding_open,
+                is_replay,
+                on_shutdown,
+            )))
+        }),
+    );
+
+    // Ensure shutdown runs even if eframe exited abnormally.
+    run_graceful_shutdown(&shutdown_handles);
+
+    if let Err(err) = app_result {
+        tracing::error!(%err, "eframe::run_native failed");
+        show_error_message_box(
+            "APBU First Officer 启动失败",
+            &format!("图形界面初始化失败（请确认显卡支持 OpenGL 2.0+ 并更新驱动）：\n\n{err}"),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_source_thread(
+    replay_path: Option<std::path::PathBuf>,
+    start_sec: f32,
+    speed: f32,
+    role_override: tj_core::ReplayRoleOverride,
+    replay_ctrl: Option<Arc<ReplayController>>,
+    cache_dir: std::path::PathBuf,
+    stop_flag: Arc<AtomicBool>,
+    source_tx: Sender<SourceEvent>,
+) {
+    let mut source: Box<dyn SnapshotSource> = if let Some(path) = replay_path {
+        let ctrl = replay_ctrl.unwrap_or_else(|| Arc::new(ReplayController::new(speed)));
+        match SnapLogReplaySource::new(
+            &path,
+            start_sec,
+            ReplaySpeed::Realtime(speed),
+            role_override,
+            ctrl,
+            Arc::clone(&stop_flag),
+        ) {
+            Ok(s) => Box::new(s),
+            Err(err) => {
+                tracing::error!(path = %path.display(), %err, "failed to open replay log");
+                let _ = source_tx.try_send(SourceEvent::AttachStatus(AttachStatus::Disconnected {
+                    reason: format!("回放文件打开失败：{err}"),
+                }));
+                return;
+            }
+        }
+    } else {
+        Box::new(tj_reader::LiveMemorySource::new(
+            cache_dir,
+            Arc::clone(&stop_flag),
+        ))
+    };
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        let Some(ev) = source.next_event() else {
+            break;
+        };
+        if source_tx.send(ev).is_err() {
+            break;
+        }
+    }
+    tracing::info!("T1 source thread exited");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_engine_thread(
+    mut cfg: tj_core::UserConfig,
+    source_rx: Receiver<SourceEvent>,
+    cmd_rx: Receiver<AppCommand>,
+    view_model: Arc<RwLock<UiViewModel>>,
+    audio: Arc<dyn VoiceOutput>,
+    shell: ShellHandle,
+    wake: AppUiWake,
+    replay_ctrl: Option<Arc<ReplayController>>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    let mut engine = CopilotEngine::new();
+    let mut last_tray_sync = Instant::now() - Duration::from_secs(10);
+    let mut prev_p0_wake = false;
+    let mut prev_role = RoleMode::Standby;
+    let mut source_done = false;
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        let mut dirty = false;
+
+        if source_done {
+            match cmd_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(AppCommand::ApplyConfig(new_cfg)) => {
+                    cfg = new_cfg;
+                    dirty = true;
+                }
+                Ok(AppCommand::ReplayControl(rc)) => {
+                    if let Some(ctrl) = &replay_ctrl {
+                        ctrl.apply_command(rc);
+                        engine.set_replay_status(Some(ctrl.view_status()));
+                        dirty = true;
+                    }
+                }
+                Ok(AppCommand::ResetFlightState) => {
+                    engine.reset_flight();
+                    audio.send_command(AudioCommand::ClearQueue { interrupt_current: false });
+                    dirty = true;
+                }
+                Ok(AppCommand::Shutdown) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            }
+        } else {
+            crossbeam_channel::select! {
+                recv(cmd_rx) -> msg => {
+                    match msg {
+                        Ok(AppCommand::ApplyConfig(new_cfg)) => {
+                            cfg = new_cfg;
+                            dirty = true;
+                        }
+                        Ok(AppCommand::ReplayControl(rc)) => {
+                            if let Some(ctrl) = &replay_ctrl {
+                                ctrl.apply_command(rc);
+                                engine.set_replay_status(Some(ctrl.view_status()));
+                                dirty = true;
+                            }
+                        }
+                        Ok(AppCommand::ResetFlightState) => {
+                            engine.reset_flight();
+                            audio.send_command(AudioCommand::ClearQueue { interrupt_current: false });
+                            dirty = true;
+                        }
+                        Ok(AppCommand::Shutdown) | Err(_) => break,
+                    }
+                }
+                recv(source_rx) -> msg => {
+                    match msg {
+                        Ok(ev) => {
+                            if let Some(ctrl) = &replay_ctrl {
+                                engine.set_replay_status(Some(ctrl.view_status()));
+                                engine.set_garbage_counts(
+                                    ctrl.garbage_hazards_filtered(),
+                                    ctrl.garbage_stations_filtered(),
+                                );
+                            }
+                            let step = engine.process_event(ev, &cfg);
+                            if let Some(interrupt) = step.clear_audio_queue {
+                                audio.send_command(AudioCommand::ClearQueue {
+                                    interrupt_current: interrupt,
+                                });
+                            }
+                            for voice_req in step.voices {
+                                tracing::info!(
+                                    clip = voice_req.clip_id.as_str(),
+                                    priority = ?voice_req.priority,
+                                    caption = %voice_req.caption,
+                                    "voice request emitted"
+                                );
+                                audio.enqueue(voice_req);
+                            }
+                            dirty = true;
+                        }
+                        Err(_) => {
+                            source_done = true;
+                        }
+                    }
+                }
+                default(Duration::from_millis(100)) => {}
+            }
+        }
+
+        if dirty {
+            let vm = engine.view_model();
+            let role_entered = vm.role != prev_role && vm.role != RoleMode::Standby;
+            let p0_wake_rising = vm.standby_p0_wakeup && !prev_p0_wake;
+            prev_role = vm.role;
+            prev_p0_wake = vm.standby_p0_wakeup;
+
+            *view_model.write().unwrap_or_else(|e| e.into_inner()) = vm.clone();
+
+            if last_tray_sync.elapsed() >= Duration::from_millis(250) || role_entered || p0_wake_rising {
+                last_tray_sync = Instant::now();
+                shell.send_command(ShellCommand::SyncStatus {
+                    attach: vm.attach_status.clone(),
+                    role: vm.role,
+                    session: vm.session,
+                    crew_count: vm.crew_count,
+                    phase: vm.phase,
+                    muted: vm.muted,
+                });
+            }
+
+            if p0_wake_rising || role_entered {
+                wake.wake_root_no_activate();
+            } else if wake.should_wake_for_engine() {
+                wake.request_repaint_root();
+            }
+        }
+    }
+    tracing::info!("T2 engine thread exited");
+}
+
+#[allow(clippy::type_complexity)]
+fn run_graceful_shutdown(
+    holder: &Arc<
+        std::sync::Mutex<
+            Option<(
+                JoinHandle<()>,
+                JoinHandle<()>,
+                AppConfigStore,
+                ShellHandle,
+                Arc<dyn VoiceOutput>,
+                Sender<AppCommand>,
+                Arc<AtomicBool>,
+            )>,
+        >,
+    >,
+) {
+    let taken = holder.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some((t1, t2, store, shell, audio, engine_tx, stop_flag)) = taken else {
+        return;
+    };
+    tracing::info!("beginning graceful 5-thread shutdown");
+
+    // 1. Signal stop_flag (< 25ms unblock of T1).
+    stop_flag.store(true, Ordering::SeqCst);
+    // 2. Post WM_QUIT to T5 & join BEFORE stopping config saver so T5 cannot mutate after shutdown.
+    shell.shutdown();
+    // 3. Flush pending config writes atomically & stop saver thread.
+    store.shutdown();
+    // 4. Send Shutdown to T2 & T3 (WASAPI COM cleanup).
+    let _ = engine_tx.try_send(AppCommand::Shutdown);
+    audio.shutdown();
+    // 5. Join T1 & T2 cleanly.
+    let _ = t1.join();
+    let _ = t2.join();
+    tracing::info!("graceful shutdown complete");
+}
