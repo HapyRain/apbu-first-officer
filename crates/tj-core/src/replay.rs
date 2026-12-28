@@ -444,7 +444,10 @@ fn parse_snap_log(text: &str) -> ParsedLog {
 
         let abs_ms = wall_ms + day_offset_ms;
         let base = *base_wall_ms.get_or_insert(abs_ms);
-        let captured_at_ms = abs_ms.saturating_sub(base) as u64;
+        let raw_ms = abs_ms.saturating_sub(base).max(0) as u64;
+        let captured_at_ms = snapshots
+            .last()
+            .map_or(raw_ms, |prev: &GameSnapshot| raw_ms.max(prev.captured_at_ms));
 
         let mut phase = FlightPhase::Lobby;
         let mut phase_start = 0.0f32;
@@ -558,19 +561,9 @@ fn parse_snap_log(text: &str) -> ParsedLog {
             prev_phase_start = Some(phase_start);
         }
 
-        let contract = flight
-            .filter(|f| f.dest_x > 0.0 && phase != FlightPhase::Lobby)
-            .map(|f| ContractInfo {
-                biome: 0,
-                distance_km: f.dest_x / 1000.0,
-                danger: 0,
-                seed: 0,
-                is_night: false,
-                ridge_x: None,
-                ridge_alt: None,
-                weather_cells: Vec::new(),
-                waypoints: Vec::new(),
-            });
+        // Replay logs carry no airport/danger/weather-cell contract fields; keep None so
+        // TakeoffStarted fires cleanly instead of fabricating a fake Coconut Strip briefing.
+        let contract: Option<ContractInfo> = None;
 
         snapshots.push(GameSnapshot {
             seq: line_idx as u64,
@@ -813,7 +806,7 @@ fn parse_vec3_paren(s: &str) -> Option<[f64; 3]> {
 }
 
 fn parse_hex_vec3(hex: &str) -> Option<[f64; 3]> {
-    if hex == "-" || hex.len() != 48 {
+    if hex == "-" || hex.len() != 48 || !hex.is_ascii() {
         return None;
     }
     let mut bytes = [0u8; 24];

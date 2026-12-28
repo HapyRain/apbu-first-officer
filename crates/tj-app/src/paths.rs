@@ -71,6 +71,8 @@ fn detect_portable_mode(exe_dir: &Path) -> (bool, Option<String>) {
     if exe_dir.join("portable.flag").exists() {
         let writable = if local_data.is_dir() {
             is_dir_writable(&local_data)
+        } else if local_data.exists() {
+            false
         } else {
             is_dir_writable(exe_dir)
         };
@@ -89,15 +91,16 @@ fn detect_portable_mode(exe_dir: &Path) -> (bool, Option<String>) {
 }
 
 fn is_dir_writable(dir: &Path) -> bool {
-    let probe = dir.join(".apbu_write_probe");
+    let probe = dir.join(format!(".apbu_write_probe_{}", std::process::id()));
     match fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .open(&probe)
     {
-        Ok(_) => {
-            let _ = fs::remove_file(probe);
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
             true
         }
         Err(_) => false,

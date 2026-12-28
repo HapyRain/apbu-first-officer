@@ -184,6 +184,7 @@ enum TickPhase {
     Stay,
     StartVoice { priority: Priority, clip_id: ClipId },
     FinishVoice,
+    WatchdogTimeout,
 }
 
 /// Decides what [`AudioEngine::on_tick`] should do for the current playback state, isolated from
@@ -212,10 +213,13 @@ fn classify_tick(
             }
         }
         // No post-voice tail cue: as soon as the voice sink drains (or the backend vanished)
-        // playback is done and the queue may dispatch the next line.
-        PlaybackState::Speaking { .. } => {
+        // playback is done and the queue may dispatch the next line. If the WASAPI stream stalls
+        // past `deadline`, trigger recovery instead of freezing playback forever.
+        PlaybackState::Speaking { deadline, .. } => {
             if !backend_present || voice_sink_empty {
                 TickPhase::FinishVoice
+            } else if now >= *deadline {
+                TickPhase::WatchdogTimeout
             } else {
                 TickPhase::Stay
             }
@@ -236,6 +240,7 @@ enum PlaybackState {
     Speaking {
         priority: Priority,
         clip_id: ClipId,
+        deadline: Instant,
     },
 }
 
@@ -440,13 +445,23 @@ impl AudioEngine {
                     let duration = pending_voice.duration;
                     if self.play_prepared_voice(pending_voice) {
                         self.begin_now_playing(clip_id, priority, caption, duration, now);
-                        self.playback = PlaybackState::Speaking { priority, clip_id };
+                        self.playback = PlaybackState::Speaking {
+                            priority,
+                            clip_id,
+                            deadline: now + duration + Duration::from_secs(3),
+                        };
                     }
                 }
             }
             TickPhase::FinishVoice => {
                 self.playback = PlaybackState::Idle;
                 self.now_playing = None;
+            }
+            TickPhase::WatchdogTimeout => {
+                tracing::warn!("voice playback watchdog timed out; rebuilding audio backend");
+                self.playback = PlaybackState::Idle;
+                self.now_playing = None;
+                self.rebuild_output_backend();
             }
         }
 
@@ -456,6 +471,11 @@ impl AudioEngine {
     }
 
     fn drain_idle_queue(&mut self, now: Instant) {
+        // Never dispatch queued requests while the initial pack is absent or a cross-language
+        // switch is still loading (prevents playing old-language audio or dropping cold-start alerts).
+        if self.active_pack.is_none() || self.has_cross_lang_load_pending() {
+            return;
+        }
         // Loop so a missing/corrupt clip at the head never stalls subsequent valid requests.
         let mut attempts = 0usize;
         while matches!(self.playback, PlaybackState::Idle) && !self.muted && attempts < 16 {
@@ -616,6 +636,10 @@ impl AudioEngine {
                 }
             }
             AudioCommand::SwitchPack(pack) => {
+                // Deduplicate repeated SwitchPack requests while the same pack is already loading.
+                if self.pack_loading && self.target_pack == Some(pack) {
+                    return;
+                }
                 // Switching back to the already-active pack cancels any pending load without
                 // interrupting playback or triggering a redundant reload.
                 if self.active_pack.as_ref().is_some_and(|p| p.pack_id == pack) {
@@ -742,7 +766,7 @@ impl AudioEngine {
             PlaybackState::EarconLeadIn {
                 priority, clip_id, ..
             }
-            | PlaybackState::Speaking { priority, clip_id } => Some((*priority, *clip_id)),
+            | PlaybackState::Speaking { priority, clip_id, .. } => Some((*priority, *clip_id)),
         };
 
         match should_preempt(playing, &req) {
@@ -864,7 +888,11 @@ impl AudioEngine {
         let duration = prepared.duration;
         if self.play_prepared_voice(prepared) {
             self.begin_now_playing(clip_id, priority, caption, duration, now);
-            self.playback = PlaybackState::Speaking { priority, clip_id };
+            self.playback = PlaybackState::Speaking {
+                priority,
+                clip_id,
+                deadline: now + duration + Duration::from_secs(3),
+            };
         }
     }
 
@@ -1031,6 +1059,7 @@ mod tests {
         engine.playback = PlaybackState::Speaking {
             priority: Priority::P2Normal,
             clip_id: ClipId::PostTakeoffGearUp,
+            deadline: Instant::now() + Duration::from_secs(5),
         };
 
         // Missing clip must not preempt.
@@ -1039,7 +1068,8 @@ mod tests {
             engine.playback,
             PlaybackState::Speaking {
                 priority: Priority::P2Normal,
-                clip_id: ClipId::PostTakeoffGearUp
+                clip_id: ClipId::PostTakeoffGearUp,
+                ..
             }
         ));
         assert_eq!(engine.preempted_total, 0);
@@ -1050,7 +1080,8 @@ mod tests {
             engine.playback,
             PlaybackState::Speaking {
                 priority: Priority::P2Normal,
-                clip_id: ClipId::PostTakeoffGearUp
+                clip_id: ClipId::PostTakeoffGearUp,
+                ..
             }
         ));
         assert_eq!(engine.preempted_total, 0);
@@ -1153,14 +1184,20 @@ mod tests {
             }
         );
 
-        // Speaking: stays while the voice sink has audio, finishes once it drains or backend dies.
+        // Speaking: stays while the voice sink has audio, finishes once it drains or backend dies,
+        // and fires WatchdogTimeout if the stream hangs past the deadline.
         let speaking = PlaybackState::Speaking {
             priority: Priority::P1High,
             clip_id: ClipId::GpwsPullUp,
+            deadline: now + Duration::from_secs(5),
         };
         assert_eq!(
             classify_tick(&speaking, now, true, false),
             TickPhase::Stay
+        );
+        assert_eq!(
+            classify_tick(&speaking, now + Duration::from_secs(5), true, false),
+            TickPhase::WatchdogTimeout
         );
         assert_eq!(
             classify_tick(&speaking, now, true, true),
@@ -1187,6 +1224,7 @@ mod tests {
         eng.playback = PlaybackState::Speaking {
             priority: Priority::P0Critical,
             clip_id: ClipId::GpwsPullUp,
+            deadline: now + Duration::from_secs(12),
         };
         eng.begin_now_playing(
             ClipId::GpwsPullUp,
@@ -1234,6 +1272,7 @@ mod tests {
         eng.playback = PlaybackState::Speaking {
             priority: Priority::P1High,
             clip_id: ClipId::GpwsPullUp,
+            deadline: now + Duration::from_secs(5),
         };
         eng.begin_now_playing(
             ClipId::GpwsPullUp,
@@ -1261,13 +1300,14 @@ mod tests {
         assert!(eng.has_cross_lang_load_pending());
         assert_eq!(eng.queue.len(), 0, "cross-language switch must clear stale queue");
 
-        // Stale old-language request is dropped; target-language P0 is queued for the new pack.
+        // Stale old-language request is dropped; target-language P0 is queued and MUST survive on_tick.
         eng.handle_voice_request(req(ClipId::NavRem40km, Priority::P2Normal));
         assert_eq!(eng.queue.len(), 0);
         let mut en_p0 = req(ClipId::GpwsPullUp, Priority::P0Critical);
         en_p0.language = tj_core::UiLanguage::EnUs;
         eng.handle_voice_request(en_p0);
-        assert_eq!(eng.queue.len(), 1);
+        eng.on_tick(Instant::now());
+        assert_eq!(eng.queue.len(), 1, "drain_idle_queue must not pop during cross-lang load");
         assert!(eng.now_playing.is_none());
 
         // Failure reverts target_pack to resident pack and discards mismatched target-lang items.
@@ -1305,6 +1345,12 @@ mod tests {
 
     #[test]
     fn drain_idle_queue_advances_past_unplayable_head_and_ram_includes_token_cache() {
+        // Cold-start (active_pack == None) requests must survive on_tick until initial load completes.
+        let mut cold = test_engine(None, true);
+        cold.handle_voice_request(req(ClipId::GpwsPullUp, Priority::P0Critical));
+        cold.on_tick(Instant::now());
+        assert_eq!(cold.queue.len(), 1);
+        // Once active_pack is loaded, drain_idle_queue advances past unplayable head clips.
         let pack = dummy_pack(VoicePackId::ProNav, HashMap::new());
         let base_ram = pack.total_ram_bytes();
         pack.token_cache

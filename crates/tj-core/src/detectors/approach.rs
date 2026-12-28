@@ -123,8 +123,9 @@ impl ApproachCoach {
             });
         }
 
-        // Full stop detection
-        if snap.phase == FlightPhase::Landed
+        // Full stop detection (require prior phase so mid-flight attach on ramp never fires)
+        if self.prev_phase.is_some()
+            && snap.phase == FlightPhase::Landed
             && self.prev_phase != Some(FlightPhase::Landed)
             && !self.landed_latched
         {

@@ -6,8 +6,9 @@ use anyhow::{Context, Result};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
+    REG_SZ, REG_VALUE_TYPE,
 };
 
 const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -99,15 +100,33 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
     let mut hkey = HKEY::default();
 
     unsafe {
-        let status = RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            Some(0),
-            KEY_SET_VALUE,
-            &mut hkey,
-        );
+        let status = if enabled {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                Some(0),
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            )
+        } else {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                Some(0),
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if !enabled && status.0 == 2 {
+            tracing::info!("launch-on-startup Run key absent; nothing to remove");
+            return Ok(());
+        }
         if status != ERROR_SUCCESS {
-            anyhow::bail!("RegOpenKeyExW failed with Win32 error {}", status.0);
+            anyhow::bail!("registry open/create failed with Win32 error {}", status.0);
         }
 
         let res = if enabled {

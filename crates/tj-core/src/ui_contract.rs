@@ -218,10 +218,10 @@ impl UserConfig {
         if self.audio.last_zh_pack == Some(VoicePackId::ProNavEn) {
             self.audio.last_zh_pack = None;
         }
-        if self.general.language == UiLanguage::ZhCn
-            && self.audio.voice_pack != VoicePackId::ProNavEn
-        {
+        if self.audio.voice_pack != VoicePackId::ProNavEn {
             self.audio.last_zh_pack = Some(self.audio.voice_pack);
+        } else if self.general.language == UiLanguage::ZhCn {
+            self.audio.voice_pack = self.audio.last_zh_pack.unwrap_or(VoicePackId::ProNav);
         }
         self.audio.voice_pack =
             VoicePackId::effective_for_language(self.general.language, self.audio.voice_pack);

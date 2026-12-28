@@ -48,6 +48,9 @@ pub struct AppUiWake {
     settings_open: Arc<AtomicBool>,
     onboarding_open: Arc<AtomicBool>,
     hud_visible_state: Arc<AtomicBool>,
+    /// Tracks Win32 Root HWND visibility across async `ShowWindowAsync` wakes so `hide_hud` runs
+    /// reliably and restores DWM Independent Flip.
+    hud_hwnd_shown: Arc<AtomicBool>,
     /// Coalesces repeated `UiNotify::ConfigChanged` (slider drags) so they cannot fill the
     /// bounded notify channel and crowd out one-shot events like `OpenSettings`.
     config_dirty: Arc<AtomicBool>,
@@ -67,6 +70,7 @@ impl AppUiWake {
             settings_open,
             onboarding_open,
             hud_visible_state: Arc::new(AtomicBool::new(false)),
+            hud_hwnd_shown: Arc::new(AtomicBool::new(false)),
             config_dirty: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -84,6 +88,12 @@ impl AppUiWake {
     pub fn request_repaint_root(&self) {
         if let Some(ctx) = self.ctx.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             ctx.request_repaint_of(ViewportId::ROOT);
+            if self.settings_open.load(Ordering::Relaxed) {
+                ctx.request_repaint_of(ViewportId::from_hash_of("tj_settings_viewport"));
+            }
+            if self.onboarding_open.load(Ordering::Relaxed) {
+                ctx.request_repaint_of(ViewportId::from_hash_of("tj_onboarding_viewport"));
+            }
         }
     }
 
@@ -92,6 +102,7 @@ impl AppUiWake {
     pub fn wake_root_no_activate(&self) {
         if let Some(hwnd) = self.hwnd.get() {
             show_no_activate_async(hwnd);
+            self.hud_hwnd_shown.store(true, Ordering::Release);
         }
         self.request_repaint_root();
     }
@@ -211,6 +222,10 @@ fn resolve_caption_pill(
     }
 
     // 3. Muted / silent fallback: T2's estimated pill lifetime on the extrapolated T2 clock.
+    // Never revive an old-language T2 caption while T2 is still catching up to a language switch.
+    if (vm.active_voice_pack == tj_core::VoicePackId::ProNavEn) != lang.is_en() {
+        return None;
+    }
     let (base_ms, base_at) = match st.vm_clock {
         Some((ms, at)) if ms == vm.updated_at_ms => (ms, at),
         _ => {
@@ -489,7 +504,10 @@ impl ApbuFirstOfficerApp {
                                     });
                                 }
                                 Err(err) => {
-                                    tracing::error!(%err, "failed to export diagnostics zip from tray");
+                                    tracing::error!(
+                                        err = %crate::diagnostics::sanitize_text(&err.to_string()),
+                                        "failed to export diagnostics zip from tray"
+                                    );
                                     store.notify_ui(UiNotify::Toast {
                                         message: i18n::tr(
                                             lang,
@@ -614,6 +632,23 @@ impl eframe::App for ApbuFirstOfficerApp {
         self.sync_physical_size_if_needed(ctx, &cfg);
 
         let mut vm = self.view_model.read().unwrap_or_else(|e| e.into_inner()).clone();
+        // Keep alert-lamp text aligned with the active UI language during transient T2 lag.
+        let is_en = cfg.general.language.is_en();
+        for lamp in &mut vm.active_alerts {
+            let translated = match lamp.key.as_str() {
+                "gpws" => Some(if is_en { "GPWS" } else { "近地" }),
+                "stall" => Some(if is_en { "STALL" } else { "失速" }),
+                "fire" => Some(if is_en { "FIRE" } else { "火情" }),
+                "kitchen_fire" => Some(if is_en { "KITCH FIRE" } else { "厨房火" }),
+                "breach" => Some(if is_en { "BRCH" } else { "失压" }),
+                "power" => Some(if is_en { "PWR" } else { "跳闸" }),
+                "ice" => Some(if is_en { "ICE" } else { "结冰" }),
+                _ => None,
+            };
+            if let Some(txt) = translated {
+                lamp.label = txt.to_owned();
+            }
+        }
         let audio_status = self.audio.status();
         // B1: caption pill follows the real audio playback (falls back to T2's estimate when muted).
         vm.caption_pill = resolve_caption_pill(
@@ -668,6 +703,9 @@ impl eframe::App for ApbuFirstOfficerApp {
             !standby_grace_elapsed
         };
 
+        if !want_hud && self.drag.is_dragging() {
+            self.drag.cancel();
+        }
         self.wake.set_hud_visible_state(want_hud);
 
         let fade_rate = if vm.standby_p0_wakeup {
@@ -691,10 +729,11 @@ impl eframe::App for ApbuFirstOfficerApp {
 
         // Render Root HUD (draws transparent empty frame when suppressed while child window is open).
         if self.hud_alpha > 0.005 {
-            if !self.hud_hwnd_shown {
+            if !self.wake.hud_hwnd_shown.load(Ordering::Acquire) {
                 if let Some(h) = self.hwnd.get() {
                     show_no_activate(h);
                     self.hud_hwnd_shown = true;
+                    self.wake.hud_hwnd_shown.store(true, Ordering::Release);
                 }
             }
             egui::CentralPanel::default()
@@ -746,10 +785,11 @@ impl eframe::App for ApbuFirstOfficerApp {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ctx, |_ui| {});
-            if !child_open && self.hud_hwnd_shown {
+            if !child_open && (self.hud_hwnd_shown || self.wake.hud_hwnd_shown.load(Ordering::Acquire)) {
                 if let Some(h) = self.hwnd.get() {
                     hide_hud(h);
                     self.hud_hwnd_shown = false;
+                    self.wake.hud_hwnd_shown.store(false, Ordering::Release);
                 }
             }
         }
@@ -792,6 +832,7 @@ impl eframe::App for ApbuFirstOfficerApp {
                 .with_taskbar(true)
                 .with_active(true);
 
+            let is_replay = self.is_replay;
             ctx.show_viewport_deferred(self.settings_id, settings_builder, move |child_ctx, class| {
                 if matches!(class, ViewportClass::Embedded) {
                     return;
@@ -821,12 +862,15 @@ impl eframe::App for ApbuFirstOfficerApp {
                     hotkey_statuses: &hotkey_statuses,
                     on_reopen_onboarding: &mut reopen_onboarding,
                     settings_state: &state_arc,
+                    is_replay,
                 };
                 render_settings(child_ctx, &mut st, &mut sc);
                 if reopen_onboarding {
                     let mut onb = onb_state_arc.lock().unwrap_or_else(|e| e.into_inner());
                     onb.step = 0;
-                    onb.launch_on_startup = store.snapshot().general.launch_on_startup;
+                    onb.launch_on_startup =
+                        store.snapshot().general.launch_on_startup
+                            || crate::startup::read_entry().is_some();
                     onb.error_msg = None;
                     drop(onb);
                     onboarding_flag.store(true, Ordering::Release);
@@ -856,6 +900,7 @@ impl eframe::App for ApbuFirstOfficerApp {
                 .with_taskbar(true)
                 .with_active(true);
 
+            let is_replay = self.is_replay;
             ctx.show_viewport_deferred(
                 self.onboarding_id,
                 onboarding_builder,
@@ -869,7 +914,7 @@ impl eframe::App for ApbuFirstOfficerApp {
                         return;
                     }
                     let mut st = state_arc.lock().unwrap_or_else(|e| e.into_inner());
-                    match render_onboarding(child_ctx, &mut st, &store) {
+                    match render_onboarding(child_ctx, &mut st, &store, is_replay) {
                         OnboardingOutcome::StayOpen => {}
                         OnboardingOutcome::Completed => {
                             open_flag.store(false, Ordering::Release);

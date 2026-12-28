@@ -955,7 +955,7 @@ variants = [
 
 [[clips]]
 id = "takeoff_map_briefing"
-priority = "p2"
+priority = "p3"
 variants = [
   "本班已进入起飞阶段，请留意航线天气与地形变化。",
 ]

@@ -82,7 +82,8 @@ impl ChecklistTracker {
         if self.prev_phase == Some(FlightPhase::Boarding) && snap.phase == FlightPhase::Takeoff {
             out.push(DomainEvent::TakeoffStarted);
         }
-        if !self.prev_airborne
+        if self.prev_phase.is_some()
+            && !self.prev_airborne
             && airborne
             && matches!(snap.phase, FlightPhase::Takeoff | FlightPhase::Cruise)
         {

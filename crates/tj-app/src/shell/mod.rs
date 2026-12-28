@@ -107,20 +107,18 @@ impl ShellHandle {
                 cmd,
                 ShellCommand::ApplyHotkeys(_) | ShellCommand::ResumeAllHotkeys
             );
-        match self.cmd_tx.try_send(cmd) {
-            Ok(()) => {
-                if clears_hotkey_statuses {
-                    // Clear stale registration statuses only once T5 actually receives the command.
-                    self.shared
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .hotkey_statuses
-                        .clear();
+        if clears_hotkey_statuses {
+            // Hold `shared` across the non-blocking `try_send` so T5 cannot finish registering
+            // and populate new statuses before T4 clears the map.
+            let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            match self.cmd_tx.try_send(cmd) {
+                Ok(()) => shared.hotkey_statuses.clear(),
+                Err(err) => {
+                    tracing::warn!(%err, "dropped ShellCommand (T5 command channel full or closed)");
                 }
             }
-            Err(err) => {
-                tracing::warn!(%err, "dropped ShellCommand (T5 command channel full or closed)");
-            }
+        } else if let Err(err) = self.cmd_tx.try_send(cmd) {
+            tracing::warn!(%err, "dropped ShellCommand (T5 command channel full or closed)");
         }
         let tid = *self.thread_id.lock().unwrap_or_else(|e| e.into_inner());
         if tid != 0 {

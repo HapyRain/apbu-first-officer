@@ -81,6 +81,8 @@ Copy-Item $exe $stage
 Copy-Item (Join-Path $root 'assets') (Join-Path $stage 'assets') -Recurse
 Get-ChildItem (Join-Path $stage 'assets') -Recurse -File -Filter 'build_lock.json' | Remove-Item -Force
 Copy-Item (Join-Path $root 'README.md') (Join-Path $stage 'README.txt')
+$readmeEn = Join-Path $root 'README_EN.md'
+if (Test-Path $readmeEn) { Copy-Item $readmeEn (Join-Path $stage 'README_EN.txt') }
 Get-ChildItem $root -Filter 'LICENSE*' | ForEach-Object { Copy-Item $_.FullName $stage }
 $thirdParty = Join-Path $root 'THIRD_PARTY_LICENSES.md'
 if (Test-Path $thirdParty) { Copy-Item $thirdParty $stage }
@@ -109,16 +111,28 @@ if (Test-Path $iscc) {
     Write-Warning "Inno Setup 6.5+ not found; skipping installer (install via: winget install JRSoftware.InnoSetup)"
 }
 
+function Get-Sha256Lower([string]$FilePath) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $fs = [System.IO.File]::OpenRead($FilePath)
+    try {
+        $bytes = $sha.ComputeHash($fs)
+        return ([System.BitConverter]::ToString($bytes).Replace('-', '')).ToLower()
+    } finally {
+        $fs.Dispose()
+        $sha.Dispose()
+    }
+}
+
 $sums = Join-Path $dist 'SHA256SUMS.txt'
 $sumLines = [System.Collections.Generic.List[string]]::new()
 foreach ($artifact in $builtArtifacts) {
     $item = Get-Item $artifact
-    $h = (Get-FileHash $item.FullName -Algorithm SHA256).Hash.ToLower()
+    $h = Get-Sha256Lower $item.FullName
     $sumLines.Add("$h  $($item.Name)")
 }
 # Also publish the SHA-256 of the exact `apbu-first-officer.exe` shipped inside the zip/setup, so
 # users can compare it against the fingerprint shown on Settings -> About.
-$exeHash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+$exeHash = Get-Sha256Lower $exe
 $sumLines.Add("$exeHash  apbu-first-officer.exe")
 $sumLines | Set-Content $sums -Encoding ascii
 Write-Host "==> wrote $sums"

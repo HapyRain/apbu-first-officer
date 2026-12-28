@@ -347,7 +347,7 @@ const CLIP_POLICIES: [ClipPolicy; ClipId::COUNT] = [
     p("approach_pre_descend", P2Normal, Standard, false, false, 15_000, 40_000, EconomyControl, true, "即将进近 · 请提前规划下降"),
     p("approach_brief_night", P2Normal, Standard, false, false, 20_000, 60_000, Navigation, true, "前方夜间进近 · 请提前控速对准"),
     p("approach_brief_high_danger", P2Normal, Standard, false, false, 25_000, 60_000, Navigation, true, "高危航段进近 · 提前放轮减速"),
-    p("takeoff_map_briefing", P2Normal, Standard, false, false, 12_000, 0, Navigation, true, "本班已进入起飞阶段，请保持稳定"),
+    p("takeoff_map_briefing", P3Low, Standard, false, false, 12_000, 0, Navigation, true, "本班已进入起飞阶段，请保持稳定"),
 ];
 
 impl ClipId {

@@ -212,8 +212,10 @@ impl HazardTracker {
         }
 
         // 3. Breach & WinBroken (active flight phases Takeoff..Approach)
-        let new_win_bits = snap.window_broken & !self.prev_win_broken;
-        self.prev_win_broken = snap.window_broken;
+        // Mask out already-patched windows so mid-flight attaches never trigger false P0 breach.
+        let unpatched_win = snap.window_broken & !snap.window_patched;
+        let new_win_bits = unpatched_win & !self.prev_win_broken;
+        self.prev_win_broken = unpatched_win;
         if snap.phase.is_active_flight() {
             if new_win_bits != 0 || breach_hazard_slot.is_some() {
                 self.breach_absent_since_ms = None;
@@ -221,7 +223,7 @@ impl HazardTracker {
                     self.breach_active = true;
                     out.push(DomainEvent::BreachDetected {
                         slot: breach_hazard_slot,
-                        win_broken_mask: snap.window_broken,
+                        win_broken_mask: unpatched_win,
                     });
                 }
             } else if self.breach_active {

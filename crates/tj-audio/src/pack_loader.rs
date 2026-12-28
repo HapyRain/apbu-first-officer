@@ -78,6 +78,9 @@ impl LoadedEarcons {
 
 /// Upper bound on cached token-splice PCM buffers per loaded voicepack (FIFO eviction).
 pub const MAX_TOKEN_CONCAT_CACHE: usize = 16;
+const MAX_TOKEN_CACHE_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound on decoded PCM samples (~30 s stereo @ 48 kHz ≈ 11.5 MB) to block OGG bombs.
+const MAX_DECODED_SAMPLES: usize = 30 * 2 * 48_000;
 
 /// Fully loaded single voicepack ready for atomic swap on the audio thread.
 #[derive(Debug)]
@@ -147,10 +150,18 @@ impl LoadedVoicePack {
         {
             let mut cache = self.token_cache.lock().unwrap_or_else(|e| e.into_inner());
             if !cache.iter().any(|(key, _)| key.as_slice() == seq) {
-                if cache.len() >= MAX_TOKEN_CONCAT_CACHE {
-                    cache.remove(0);
+                let new_bytes = spliced.byte_len();
+                let mut cur_bytes: usize = cache.iter().map(|(_, p)| p.byte_len()).sum();
+                while !cache.is_empty()
+                    && (cache.len() >= MAX_TOKEN_CONCAT_CACHE
+                        || cur_bytes.saturating_add(new_bytes) > MAX_TOKEN_CACHE_BYTES)
+                {
+                    let (_, removed) = cache.remove(0);
+                    cur_bytes = cur_bytes.saturating_sub(removed.byte_len());
                 }
-                cache.push((seq.to_vec(), spliced.clone()));
+                if new_bytes <= MAX_TOKEN_CACHE_BYTES {
+                    cache.push((seq.to_vec(), spliced.clone()));
+                }
             }
         }
         Some(spliced)
@@ -229,9 +240,20 @@ pub fn decode_audio_bytes_to_pcm(bytes: &[u8]) -> Result<PcmClip, String> {
     let decoder = Decoder::new(cursor).map_err(|e| format!("decode failed: {e}"))?;
     let channels = decoder.channels();
     let sample_rate = decoder.sample_rate();
-    let samples: Vec<f32> = decoder.collect();
+    if channels == 0 || sample_rate == 0 {
+        return Err(format!(
+            "invalid audio format: channels={channels}, sample_rate={sample_rate}"
+        ));
+    }
+    let samples: Vec<f32> = decoder.take(MAX_DECODED_SAMPLES + 1).collect();
     if samples.is_empty() {
         return Err("decoded audio buffer is empty".to_string());
+    }
+    if samples.len() > MAX_DECODED_SAMPLES {
+        return Err("decoded audio exceeded safety sample limit".to_string());
+    }
+    if !samples.len().is_multiple_of(channels as usize) {
+        return Err("decoded audio sample count not aligned to channel count".to_string());
     }
     Ok(PcmClip {
         channels,

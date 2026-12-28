@@ -229,6 +229,12 @@ impl GObjects {
             }
             let cbase = u64::from_le_bytes(tbl[ci * 8..ci * 8 + 8].try_into().unwrap());
             if !is_canonical_ptr(cbase) {
+                if !allow_partial || ci == 0 {
+                    return Err(ReaderError::MemoryReadFailed {
+                        addr: cbase,
+                        len: 8,
+                    });
+                }
                 continue;
             }
             let items_in_chunk =

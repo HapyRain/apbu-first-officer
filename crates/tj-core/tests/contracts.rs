@@ -58,8 +58,8 @@ fn clip_id_catalog_counts_and_round_trips() {
 
     assert_eq!(p0, 17);
     assert_eq!(p1, 21);
-    assert_eq!(p2, 47);
-    assert_eq!(p3, 37);
+    assert_eq!(p2, 46);
+    assert_eq!(p3, 38);
     assert_eq!(standby, 27);
     assert_eq!(crash_gated, vec![ClipId::Crashed, ClipId::DitchedWater]);
     assert!(ClipId::from_str("not_a_real_clip").is_err());

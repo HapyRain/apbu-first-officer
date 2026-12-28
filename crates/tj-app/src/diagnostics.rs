@@ -131,32 +131,42 @@ pub fn sanitize_text(input: &str) -> String {
         }
     }
 
-    // 2. Replace %USERPROFILE% with <USER>
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        if !profile.is_empty() {
-            out = replace_path_variants(&out, &profile, "<USER>");
+    // 2. Replace %USERPROFILE%, %LOCALAPPDATA%, %APPDATA%, %TEMP% with placeholders
+    for (var, placeholder) in [
+        ("USERPROFILE", "<USER>"),
+        ("LOCALAPPDATA", "<LOCALAPPDATA>"),
+        ("APPDATA", "<APPDATA>"),
+        ("TEMP", "<TEMP>"),
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            if !val.is_empty() {
+                out = replace_path_variants(&out, &val, placeholder);
+            }
         }
     }
 
-    // 3. Replace USERNAME and COMPUTERNAME using ASCII-alphanumeric word boundaries.
-    if let Ok(username) = std::env::var("USERNAME") {
-        if username.len() >= 2 {
-            out = replace_identifier_case_insensitive(&out, &username, "<USERNAME>");
-        }
-    }
-    if let Ok(computer) = std::env::var("COMPUTERNAME") {
-        if computer.len() >= 2 {
-            out = replace_identifier_case_insensitive(&out, &computer, "<HOST>");
+    // 3. Replace USERNAME, USERDOMAIN, and COMPUTERNAME using ASCII-alphanumeric word boundaries.
+    for (var, placeholder) in [
+        ("USERNAME", "<USERNAME>"),
+        ("USERDOMAIN", "<DOMAIN>"),
+        ("COMPUTERNAME", "<HOST>"),
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            if val.len() >= 2 {
+                out = replace_identifier_case_insensitive(&out, &val, placeholder);
+            }
         }
     }
 
-    // 4. Scrub remaining drive-letter prefixes, UNC shares (`\\host\share`), process/thread/
-    //    memory identifiers (`pid=`, `tid=`, `base=0x…`, `process 1234`), IPv4 addresses, and
-    //    unkeyed hex pointers/addresses (e.g. panic backtraces or `at 0x...`).
+    // 4. Scrub remaining drive-letter prefixes, `\Users\<name>` segments, UNC shares (including
+    //    escaped `\\host\share`, `\\?\UNC\host\share`, `//host/share`), process/thread/memory
+    //    identifiers, IPv4/IPv6 addresses, and unkeyed hex pointers/addresses.
+    let out = scrub_users_dir_segment(&out);
     let out = scrub_drive_prefixes(&out);
     let out = scrub_unc_prefixes(&out);
     let out = scrub_keyed_ids(&out);
     let out = scrub_ipv4(&out);
+    let out = scrub_ipv6(&out);
     scrub_bare_hex(&out)
 }
 
@@ -362,38 +372,124 @@ fn scrub_drive_prefixes(input: &str) -> String {
     out
 }
 
+fn scrub_users_dir_segment(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        let matched = if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(br"\users\") {
+            Some((7, b'\\'))
+        } else if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(br"/users/") {
+            Some((7, b'/'))
+        } else {
+            None
+        };
+        if let Some((prefix_len, sep)) = matched {
+            let mut j = i + prefix_len;
+            while j < bytes.len()
+                && !matches!(bytes[j], b'\\' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'')
+            {
+                j += 1;
+            }
+            if j > i + prefix_len {
+                out.push_str(&input[i..i + prefix_len]);
+                out.push_str("<USER>");
+                if j < bytes.len() && bytes[j] == sep {
+                    i = j;
+                    continue;
+                }
+                i = j;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn scrub_unc_prefixes(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
     while i < bytes.len() {
         let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-        if prev_ok
-            && i + 3 < bytes.len()
-            && bytes[i] == b'\\'
-            && bytes[i + 1] == b'\\'
-            && bytes[i + 2] != b'?'
-            && bytes[i + 2] != b'.'
-            && bytes[i + 2] != b'\\'
+        let host_start = if prev_ok && bytes[i..].len() >= 8 && bytes[i..i + 8].eq_ignore_ascii_case(br"\\?\UNC\") {
+            Some(i + 8)
+        } else if prev_ok && bytes[i..].starts_with(br"\\\\") {
+            Some(i + 4)
+        } else if prev_ok
+            && ((i + 3 < bytes.len()
+                && bytes[i] == b'\\'
+                && bytes[i + 1] == b'\\'
+                && !matches!(bytes[i + 2], b'?' | b'.' | b'\\'))
+                || (i + 3 < bytes.len()
+                    && bytes[i] == b'/'
+                    && bytes[i + 1] == b'/'
+                    && bytes[i + 2] != b'/'
+                    && !(i > 0 && bytes[i - 1] == b':')))
         {
-            let mut j = i + 2;
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(hs) = host_start {
+            let mut j = hs;
             while j < bytes.len()
                 && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'-' | b'.' | b'_'))
             {
                 j += 1;
             }
-            if j > i + 2 && j < bytes.len() && bytes[j] == b'\\' {
-                let mut k = j + 1;
+            let sep_len = if j + 1 < bytes.len() && bytes[j] == b'\\' && bytes[j + 1] == b'\\' {
+                2
+            } else if j < bytes.len() && matches!(bytes[j], b'\\' | b'/') {
+                1
+            } else {
+                0
+            };
+            if j > hs && sep_len > 0 {
+                let mut k = j + sep_len;
                 while k < bytes.len()
                     && !matches!(bytes[k], b'\\' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'')
                 {
                     k += 1;
                 }
-                if k > j + 1 {
+                if k > j + sep_len {
                     out.push_str("<UNC>");
                     i = k;
                     continue;
                 }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn scrub_ipv6(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b':');
+        if prev_ok && (bytes[i].is_ascii_hexdigit() || bytes[i] == b':') {
+            let mut j = i;
+            let mut colons = 0usize;
+            while j < bytes.len() && (bytes[j].is_ascii_hexdigit() || bytes[j] == b':') {
+                if bytes[j] == b':' {
+                    colons += 1;
+                }
+                j += 1;
+            }
+            let tok = &input[i..j];
+            if colons >= 2 && tok.parse::<std::net::Ipv6Addr>().is_ok() {
+                out.push_str("<IP>");
+                i = j;
+                continue;
             }
         }
         let ch = input[i..].chars().next().unwrap();

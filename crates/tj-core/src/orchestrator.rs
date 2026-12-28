@@ -197,6 +197,7 @@ impl CopilotEngine {
         self.last_telemetry = None;
         self.last_checklist = ChecklistDots::default();
         self.role = RoleMode::Standby;
+        self.now_ms = 0;
     }
 
     /// Applies an updated [`UserConfig`] immediately (e.g. while paused in replay or between
@@ -271,6 +272,7 @@ impl CopilotEngine {
                     self.reset_world(self.world_epoch);
                     self.phase = FlightPhase::Lobby;
                     self.crew_count = 0;
+                    self.session = SessionMode::Solo;
                     if had_live_state {
                         step.clear_audio_queue = Some(true);
                     }
@@ -356,7 +358,7 @@ impl CopilotEngine {
         step: &mut EngineStepOutput,
     ) {
         self.snapshots_processed = self.snapshots_processed.saturating_add(1);
-        let now_ms = snap.captured_at_ms;
+        let now_ms = snap.captured_at_ms.max(self.now_ms);
         self.now_ms = now_ms;
 
         // 1. Detect World Reset vs Flight Reset
@@ -448,7 +450,7 @@ impl CopilotEngine {
         }
 
         // 3. Run all sub-detectors
-        let mut nav_out = self.nav.update(snap, dt_ms);
+        let mut nav_out = self.nav.update_with_role(snap, dt_ms, role.is_cockpit());
         let in_off_route_phase = matches!(snap.phase, FlightPhase::Cruise | FlightPhase::Approach);
         let in_final_mute = snap
             .flight
@@ -820,21 +822,32 @@ impl CopilotEngine {
                 recommended_alt_m,
                 ..
             } => {
-                let target = round_100_m(*recommended_alt_m).clamp(500, 2000);
-                let cur = round_100_m(*current_alt_m).clamp(200, 1800);
+                if !recommended_alt_m.is_finite() || !current_alt_m.is_finite() {
+                    return;
+                }
+                let target_raw = round_100_m(*recommended_alt_m);
+                let cur_raw = round_100_m(*current_alt_m);
+                let tokens = if (500..=2000).contains(&target_raw) && (200..=1800).contains(&cur_raw)
+                {
+                    tokens_upcoming_ridge(target_raw, cur_raw)
+                } else {
+                    Vec::new()
+                };
                 let is_en = config.general.language == UiLanguage::EnUs;
                 self.try_emit_clip_dynamic(
                     ClipId::NavUpcomingRidgeClimb,
                     "nav_upcoming_ridge",
                     || {
                         let caption = if is_en {
-                            format!("Ridge {dist_km:.1} km · Climb to {target}m (cur ~{cur}m)")
+                            format!(
+                                "Ridge {dist_km:.1} km · Climb to {target_raw}m (cur ~{cur_raw}m)"
+                            )
                         } else {
                             format!(
-                                "前方 {dist_km:.1} km 山脊 · 建议拉升至 {target}m（当前约 {cur}m）"
+                                "前方 {dist_km:.1} km 山脊 · 建议拉升至 {target_raw}m（当前约 {cur_raw}m）"
                             )
                         };
-                        (caption, tokens_upcoming_ridge(target, cur))
+                        (caption, tokens)
                     },
                     config,
                     now_ms,
@@ -906,8 +919,12 @@ impl CopilotEngine {
                         );
                     }
                     SpeedAdvisoryKind::TooFast => {
-                        let (cur, sug) =
-                            ((*current_kmh as u32).clamp(500, 600), *suggested_kmh as u32);
+                        let (cur, sug) = (*current_kmh as u32, *suggested_kmh as u32);
+                        let tokens = if (500..=600).contains(&cur) {
+                            tokens_cruise_speed_too_fast(cur)
+                        } else {
+                            Vec::new()
+                        };
                         self.try_emit_clip_dynamic(
                             ClipId::CruiseSpeedTooFast,
                             "cruise_speed_too_fast",
@@ -917,7 +934,7 @@ impl CopilotEngine {
                                 } else {
                                     format!("当前时速约 {cur} km/h 偏快 · 建议巡航 {sug} km/h")
                                 };
-                                (caption, tokens_cruise_speed_too_fast(cur))
+                                (caption, tokens)
                             },
                             config,
                             now_ms,
@@ -925,8 +942,12 @@ impl CopilotEngine {
                         );
                     }
                     SpeedAdvisoryKind::TooSlow => {
-                        let (cur, sug) =
-                            ((*current_kmh as u32).clamp(180, 240), *suggested_kmh as u32);
+                        let (cur, sug) = (*current_kmh as u32, *suggested_kmh as u32);
+                        let tokens = if (180..=240).contains(&cur) {
+                            tokens_cruise_speed_too_slow(cur)
+                        } else {
+                            Vec::new()
+                        };
                         self.try_emit_clip_dynamic(
                             ClipId::CruiseSpeedTooSlow,
                             "cruise_speed_too_slow",
@@ -936,7 +957,7 @@ impl CopilotEngine {
                                 } else {
                                     format!("当前时速约 {cur} km/h 偏低 · 建议提速至 {sug} km/h")
                                 };
-                                (caption, tokens_cruise_speed_too_slow(cur))
+                                (caption, tokens)
                             },
                             config,
                             now_ms,
@@ -954,8 +975,12 @@ impl CopilotEngine {
                 let is_en = config.general.language == UiLanguage::EnUs;
                 match kind {
                     ApproachPlanKind::PreSlowDown => {
-                        let (cur, target) =
-                            ((*current_kmh as u32).clamp(370, 600), *target_kmh as u32);
+                        let (cur, target) = (*current_kmh as u32, *target_kmh as u32);
+                        let tokens = if (370..=600).contains(&cur) {
+                            tokens_pre_approach_slow_down(cur)
+                        } else {
+                            Vec::new()
+                        };
                         self.try_emit_clip_dynamic(
                             ClipId::ApproachPreSlowDown,
                             "approach_pre_slow_down",
@@ -967,7 +992,7 @@ impl CopilotEngine {
                                         "即将进近 · 时速约 {cur} km/h 偏快，建议减速至 {target} km/h"
                                     )
                                 };
-                                (caption, tokens_pre_approach_slow_down(cur))
+                                (caption, tokens)
                             },
                             config,
                             now_ms,
@@ -975,7 +1000,12 @@ impl CopilotEngine {
                         );
                     }
                     ApproachPlanKind::PreDescend => {
-                        let alt = round_100_m(*current_alt_m as f32).clamp(1100, 2500);
+                        let alt = round_100_m(*current_alt_m as f32);
+                        let tokens = if (1100..=2500).contains(&alt) {
+                            tokens_pre_approach_descend(alt)
+                        } else {
+                            Vec::new()
+                        };
                         self.try_emit_clip_dynamic(
                             ClipId::ApproachPreDescend,
                             "approach_pre_descend",
@@ -985,7 +1015,7 @@ impl CopilotEngine {
                                 } else {
                                     format!("即将进近 · 高度约 {alt}m，请提前规划下降")
                                 };
-                                (caption, tokens_pre_approach_descend(alt))
+                                (caption, tokens)
                             },
                             config,
                             now_ms,

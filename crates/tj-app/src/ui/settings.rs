@@ -69,6 +69,7 @@ pub struct SettingsContext<'a> {
     /// Shared settings state (the same lock as the `state` argument). Handed to background
     /// tasks so they can replace inline feedback (`status_feedback`) when they finish.
     pub settings_state: &'a Arc<Mutex<SettingsState>>,
+    pub is_replay: bool,
 }
 
 pub fn render_settings(ctx: &egui::Context, state: &mut SettingsState, sc: &mut SettingsContext<'_>) {
@@ -701,7 +702,13 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
     }
 
     let dev_desc = match &sc.audio_status.device_state {
-        AudioDeviceState::Ready { device_name } => device_name.to_string(),
+        AudioDeviceState::Ready { device_name } => {
+            if device_name.as_ref() == "Windows 默认音频设备" {
+                tr(lang, "Windows 默认音频设备", "Default Windows Audio Device").to_string()
+            } else {
+                device_name.to_string()
+            }
+        }
         AudioDeviceState::Reconnecting => tr(lang, "正在重新连接默认输出设备…", "Reconnecting default output device…").to_string(),
         AudioDeviceState::Unavailable { reason } => {
             if lang.is_en() {
@@ -1574,7 +1581,7 @@ fn render_tab_hotkeys(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsC
     ui.add_space(20.0);
 
     let now_secs = ui.ctx().input(|i| i.time);
-    let is_replay = matches!(sc.vm.attach_status, AttachStatus::Replay { .. });
+    let is_replay = sc.is_replay;
     if matches!(state.capture, HotkeyCaptureState::Listening { .. }) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
     }

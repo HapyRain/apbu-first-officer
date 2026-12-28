@@ -123,6 +123,16 @@ impl NavTracker {
 
     /// Updates navigation state and returns derived HUD values plus any emitted [`DomainEvent`]s.
     pub fn update(&mut self, snap: &GameSnapshot, dt_ms: u64) -> NavOutput {
+        self.update_with_role(snap, dt_ms, true)
+    }
+
+    /// Role-aware variant that avoids burning lookahead/pre-approach latches while Standby.
+    pub fn update_with_role(
+        &mut self,
+        snap: &GameSnapshot,
+        dt_ms: u64,
+        is_cockpit: bool,
+    ) -> NavOutput {
         let mut out = NavOutput::default();
         let Some(f) = snap.flight else {
             self.active_threat = None;
@@ -244,7 +254,12 @@ impl NavTracker {
         self.update_threat(snap, now_ms, f.x, f.y, f.alt, f.heading, f.speed, airborne && !crashed && snap.phase.is_active_flight(), &mut out);
 
         // 5. Lookahead navigation (upcoming turns, ridge, weather cells) & cruise/approach planning
-        self.update_lookahead_and_planning(snap, now_ms, f, rem_m, waypoints, airborne && !crashed, &mut out);
+        if is_cockpit {
+            self.update_lookahead_and_planning(snap, now_ms, f, rem_m, waypoints, airborne && !crashed, &mut out);
+        } else {
+            self.fast_since_ms = None;
+            self.slow_since_ms = None;
+        }
 
         out
     }
@@ -636,6 +651,15 @@ impl NavTracker {
                             let p0 = waypoints[k - 1];
                             let p1 = waypoints[k];
                             let p2 = waypoints[k + 1];
+                            let in_len = (p1.x - p0.x).hypot(p1.y - p0.y);
+                            let out_len = (p2.x - p1.x).hypot(p2.y - p1.y);
+                            if !in_len.is_finite()
+                                || !out_len.is_finite()
+                                || in_len < 1.0
+                                || out_len < 1.0
+                            {
+                                break;
+                            }
                             let h_in = (p1.y - p0.y).atan2(p1.x - p0.x).to_degrees();
                             let h_out = (p2.y - p1.y).atan2(p2.x - p1.x).to_degrees();
                             let delta = wrap_deg_180(h_out - h_in);
@@ -673,7 +697,7 @@ impl NavTracker {
         {
             if let (Some(px), Some(contract)) = (f.x, snap.contract.as_ref()) {
                 if let (Some(rx), Some(ralt)) = (contract.ridge_x, contract.ridge_alt) {
-                    if rx > 500.0 && ralt > 80.0 {
+                    if rx.is_finite() && ralt.is_finite() && rx > 500.0 && ralt > 80.0 {
                         let dist_m = rx - px;
                         if (1_500.0..=5_500.0).contains(&dist_m) && f.alt < ralt + 120.0 {
                             self.ridge_announced = true;
@@ -898,7 +922,7 @@ fn active_segment_tangent(waypoints: &[Waypoint], px: f32, py: f32) -> Option<(f
 
 /// Finds the active waypoint segment index and projection parameter `t in [0, 1]`.
 pub fn find_active_segment(waypoints: &[Waypoint], px: f32, py: f32) -> Option<(usize, f32)> {
-    if waypoints.len() < 2 {
+    if waypoints.len() < 2 || !px.is_finite() || !py.is_finite() {
         return None;
     }
 
@@ -908,9 +932,15 @@ pub fn find_active_segment(waypoints: &[Waypoint], px: f32, py: f32) -> Option<(
     for i in 0..(waypoints.len() - 1) {
         let a = waypoints[i];
         let b = waypoints[i + 1];
+        if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+            continue;
+        }
         let dx = b.x - a.x;
         let dy = b.y - a.y;
         let len_sq = dx * dx + dy * dy;
+        if !len_sq.is_finite() {
+            continue;
+        }
         let t = if len_sq < 1e-4 {
             0.0
         } else {
@@ -919,6 +949,9 @@ pub fn find_active_segment(waypoints: &[Waypoint], px: f32, py: f32) -> Option<(
         let fx = a.x + t * dx;
         let fy = a.y + t * dy;
         let dist_sq = (px - fx) * (px - fx) + (py - fy) * (py - fy);
+        if !dist_sq.is_finite() {
+            continue;
+        }
 
         if best_any.is_none_or(|(_, _, d)| dist_sq < d) {
             best_any = Some((i, t, dist_sq));

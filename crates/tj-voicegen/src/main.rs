@@ -444,6 +444,9 @@ async fn cmd_build(
     // API credentials or spending any calls so `--pack all` never fails halfway through.
     let packs = selection.resolve();
     for &pack_id in &packs {
+        if matches!(provider_kind, ProviderKind::DoubaoV1) {
+            bail!("doubao-v1 is legacy/deprecated; use `--provider doubao-3` for Chinese packs or `--pack pro-nav-en --provider doubao-v3` for English");
+        }
         if pack_id == VoicePackId::ProNavEn && matches!(provider_kind, ProviderKind::Doubao3) {
             bail!("pro_nav_en uses Seed-TTS 2.0; run Chinese packs with `--provider doubao-3` and English with `--pack pro-nav-en --provider doubao-v3`");
         }

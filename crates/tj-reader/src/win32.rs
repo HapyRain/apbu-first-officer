@@ -218,10 +218,10 @@ impl MemoryAccess for Win32Process {
     }
 }
 
-/// Checks whether `pid` is still present in the system process snapshot and, when both
-/// creation times are non-zero, still refers to the same process instance (prevents PID reuse).
-pub fn is_pid_same_process(pid: u32, expected_creation_time: u64) -> bool {
-    if !is_pid_running(pid) {
+/// Checks whether `pid` is still present in the system process snapshot, matches `target_exe`,
+/// and (when creation time is non-zero) still refers to the same process instance.
+pub fn is_pid_same_process(pid: u32, expected_creation_time: u64, target_exe: &str) -> bool {
+    if !is_pid_running(pid, target_exe) {
         return false;
     }
     if expected_creation_time != 0 {
@@ -236,9 +236,12 @@ pub fn is_pid_same_process(pid: u32, expected_creation_time: u64) -> bool {
     true
 }
 
-/// Checks whether a PID is still present in the system process snapshot.
-/// Safe even when `OpenProcess` returned `ERROR_ACCESS_DENIED`.
-fn is_pid_running(pid: u32) -> bool {
+/// Checks whether a PID matching `target_exe` is still present in the system process snapshot.
+/// Safe even when `OpenProcess` returned `ERROR_ACCESS_DENIED`, and guards against PID reuse
+/// by unrelated processes after an elevated game exits.
+fn is_pid_running(pid: u32, target_exe: &str) -> bool {
+    let target_lower = target_exe.to_ascii_lowercase();
+    let target_stem = target_lower.strip_suffix(".exe").unwrap_or(&target_lower);
     let Ok(snap_raw) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
         return false;
     };
@@ -252,7 +255,8 @@ fn is_pid_running(pid: u32) -> bool {
     let mut ok = unsafe { Process32FirstW(snap.raw(), &mut entry) }.is_ok();
     while ok {
         if entry.th32ProcessID == pid {
-            return true;
+            let name_lower = utf16_z_to_string(&entry.szExeFile).to_ascii_lowercase();
+            return exe_name_matches(&name_lower, &target_lower, target_stem);
         }
         ok = unsafe { Process32NextW(snap.raw(), &mut entry) }.is_ok();
     }

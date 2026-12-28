@@ -34,6 +34,7 @@ pub fn render_onboarding(
     ctx: &egui::Context,
     state: &mut OnboardingState,
     store: &AppConfigStore,
+    is_replay: bool,
 ) -> OnboardingOutcome {
     apply_settings_visuals(ctx);
     let mut outcome = OnboardingOutcome::StayOpen;
@@ -110,26 +111,35 @@ pub fn render_onboarding(
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if accent_button(ui, tr(lang, "开始飞行", "Start Flying"), vec2(126.0, 36.0)) {
-                                match startup::set_enabled(state.launch_on_startup) {
-                                    Ok(()) => {
-                                        state.error_msg = None;
-                                        store.mutate_config(false, false, |c| {
-                                            c.onboarding_completed = true;
-                                            c.general.launch_on_startup = state.launch_on_startup;
-                                        });
-                                        outcome = OnboardingOutcome::Completed;
-                                    }
-                                    Err(err) => {
-                                        tracing::error!(
-                                            %err,
-                                            enabled = state.launch_on_startup,
-                                            "failed to update launch-on-startup during onboarding"
-                                        );
-                                        state.error_msg = Some(if lang.is_en() {
-                                            format!("Failed to update startup setting: {err}")
-                                        } else {
-                                            format!("更新开机自启失败：{err}")
-                                        });
+                                if is_replay {
+                                    // Replay mode is strictly side-effect free: never touch HKCU Run.
+                                    state.error_msg = None;
+                                    store.mutate_config(false, false, |c| {
+                                        c.onboarding_completed = true;
+                                    });
+                                    outcome = OnboardingOutcome::Completed;
+                                } else {
+                                    match startup::set_enabled(state.launch_on_startup) {
+                                        Ok(()) => {
+                                            state.error_msg = None;
+                                            store.mutate_config(false, false, |c| {
+                                                c.onboarding_completed = true;
+                                                c.general.launch_on_startup = state.launch_on_startup;
+                                            });
+                                            outcome = OnboardingOutcome::Completed;
+                                        }
+                                        Err(err) => {
+                                            tracing::error!(
+                                                %err,
+                                                enabled = state.launch_on_startup,
+                                                "failed to update launch-on-startup during onboarding"
+                                            );
+                                            state.error_msg = Some(if lang.is_en() {
+                                                format!("Failed to update startup setting: {err}")
+                                            } else {
+                                                format!("更新开机自启失败：{err}")
+                                            });
+                                        }
                                     }
                                 }
                             }

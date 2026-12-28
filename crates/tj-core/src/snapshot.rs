@@ -191,7 +191,8 @@ pub struct FlightTelemetry {
 impl FlightTelemetry {
     /// Remaining longitudinal distance to destination threshold in meters (clamped `>= 0`).
     pub fn rem_m(&self) -> Option<f32> {
-        self.x.map(|x| (self.dest_x - x).max(0.0))
+        let rem = self.dest_x - self.x?;
+        rem.is_finite().then(|| rem.max(0.0))
     }
 }
 

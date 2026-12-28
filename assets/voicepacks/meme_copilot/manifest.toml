@@ -1028,7 +1028,7 @@ variants = [
 
 [[clips]]
 id = "takeoff_map_briefing"
-priority = "p2"
+priority = "p3"
 variants = [
   "起飞滑跑啦！航线天气和地形自己瞅紧点，咱随时给你喊麦！",
   "准备离地起飞！本班天气地形我帮你盯着，稳住油门别漂移！",

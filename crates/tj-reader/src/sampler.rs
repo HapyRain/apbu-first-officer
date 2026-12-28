@@ -600,8 +600,7 @@ impl<M: MemoryAccess> LayeredSampler<M> {
         self.last_tier_c_ms = Some(now_ms);
         if !self.gobjects.refresh_header(&self.mem, self.pe.module_base) {
             self.gobj_fail_streak += 1;
-            if self.gobj_fail_streak >= MAX_CONSECUTIVE_RPM_FAILURES || self.active_gs.is_none()
-            {
+            if self.gobj_fail_streak >= MAX_CONSECUTIVE_RPM_FAILURES {
                 return Err("GUObjectArray header unreadable".into());
             }
             return Ok(None);
@@ -627,8 +626,7 @@ impl<M: MemoryAccess> LayeredSampler<M> {
                 error = %e,
                 "incomplete Tier-C GUObjectArray scan; preserving previous world tables"
             );
-            if self.gobj_fail_streak >= MAX_CONSECUTIVE_RPM_FAILURES || self.active_gs.is_none()
-            {
+            if self.gobj_fail_streak >= MAX_CONSECUTIVE_RPM_FAILURES {
                 return Err(e.to_string());
             }
             return Ok(None);
@@ -961,7 +959,7 @@ impl SnapshotSource for LiveMemorySource {
                             // Keep the boot-grace retry loop instead of emitting a premature
                             // "Disconnected" to the UI; only report failure when the process is
                             // gone or the boot grace has elapsed.
-                            if !crate::win32::is_pid_same_process(pid, creation_time) {
+                            if !crate::win32::is_pid_same_process(pid, creation_time, &self.config.target_exe) {
                                 self.state = ReaderState::Disconnected {
                                     reason: format!("process {pid} exited during attach"),
                                 };
@@ -1171,7 +1169,7 @@ impl SnapshotSource for LiveMemorySource {
                 }
 
                 ReaderState::AccessDenied { pid, creation_time } => {
-                    if !crate::win32::is_pid_same_process(pid, creation_time) {
+                    if !crate::win32::is_pid_same_process(pid, creation_time, &self.config.target_exe) {
                         self.state = ReaderState::Disconnected {
                             reason: format!("elevated process {pid} exited or was reused"),
                         };
@@ -1184,7 +1182,7 @@ impl SnapshotSource for LiveMemorySource {
                 }
 
                 ReaderState::UnsupportedVersion { pid, creation_time } => {
-                    if !crate::win32::is_pid_same_process(pid, creation_time) {
+                    if !crate::win32::is_pid_same_process(pid, creation_time, &self.config.target_exe) {
                         self.state = ReaderState::Disconnected {
                             reason: format!("unsupported process {pid} exited or was reused"),
                         };

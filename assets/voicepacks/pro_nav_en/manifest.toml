@@ -893,7 +893,7 @@ variants = [
 
 [[clips]]
 id = "takeoff_map_briefing"
-priority = "p2"
+priority = "p3"
 variants = [
   "Takeoff active. Monitor route weather and terrain.",
 ]

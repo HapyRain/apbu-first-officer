@@ -600,14 +600,14 @@ fn draw_zone_b(
         }
         FlightPhase::Lobby => {
             let msg = match vm.attach_status {
-                AttachStatus::Searching => tr(
-                    lang,
-                    "等待 ALL PASSENGERS BUCKLE UP 启动…",
-                    "WAIT FOR GAME…",
-                ),
+                AttachStatus::Searching => tr(lang, "等待游戏启动…", "WAIT FOR GAME…"),
                 _ => tr(lang, "等待入座驾驶舱", "SEAT IN COCKPIT"),
             };
-            painter.text(
+            let clip = Rect::from_min_max(
+                pos2(x0, rect.top()),
+                pos2((badge_rect.left() - s(4.0)).max(x0), rect.bottom()),
+            );
+            painter.with_clip_rect(clip).text(
                 pos2(x0, top_y),
                 Align2::LEFT_CENTER,
                 msg,
