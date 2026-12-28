@@ -6,12 +6,13 @@ use egui::{
     Stroke, Ui,
 };
 use tj_core::{
-    AlertIconKind, AttachStatus, ChecklistDotStatus, FlightPhase, GuidanceTier, OffRouteSeverity,
-    Priority, RoleMode, SessionMode, ThreatKind, TurnDirection, UiViewModel, UserConfig,
+    AlertIconKind, AttachStatus, ChecklistDotStatus, FlightPhase, OffRouteSeverity, Priority,
+    RoleMode, SessionMode, ThreatKind, TurnDirection, UiLanguage, UiViewModel, UserConfig,
     WeatherKind,
 };
 
 use crate::ui::fonts::{bold_family, digits_family};
+use crate::ui::i18n::{phase_label, role_label, tier_short, tr};
 use crate::ui::icons::{
     draw_alert_icon, draw_crosshair_icon, draw_dashed_rect, draw_lock_icon, draw_speaker_icon,
 };
@@ -260,9 +261,10 @@ pub fn render_hud(
     }
 
     // 5. Render Zones A / B / C
-    draw_zone_a(painter, zone_a_rect, vm, scale, a, base_op, now_secs);
-    draw_zone_b(painter, zone_b_rect, vm, scale, a, now_secs);
-    draw_zone_c(painter, zone_c_rect, vm, scale, a, now_secs);
+    let lang = cfg.general.language;
+    draw_zone_a(painter, zone_a_rect, vm, lang, scale, a, base_op, now_secs);
+    draw_zone_b(painter, zone_b_rect, vm, lang, scale, a, now_secs);
+    draw_zone_c(painter, zone_c_rect, vm, lang, scale, a, now_secs);
 
     // 6. Render Zone D (unlocked drag toolbar OR animated capsule pill)
     if !hud_locked {
@@ -274,7 +276,7 @@ pub fn render_hud(
         } else if drag_resp.drag_stopped() {
             action = HudAction::DragEnded;
         }
-        let bar_act = draw_unlock_toolbar(ui, pill_rect, scale, a);
+        let bar_act = draw_unlock_toolbar(ui, pill_rect, lang, scale, a);
         if bar_act != HudAction::None {
             action = bar_act;
         }
@@ -285,7 +287,11 @@ pub fn render_hud(
             (0x3D, 0x0E, 0x13, 0xF0),
             AlertIconKind::Info,
             HUD_CRIMSON,
-            "当前游戏版本暂未适配，请等待更新或导出诊断包反馈",
+            tr(
+                lang,
+                "当前游戏版本暂未适配，请等待更新或导出诊断包反馈",
+                "Game build unsupported — update or export diagnostics",
+            ),
             0,
             false,
             false,
@@ -302,10 +308,12 @@ pub fn render_hud(
     action
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_zone_a(
     painter: &Painter,
     rect: Rect,
     vm: &UiViewModel,
+    lang: UiLanguage,
     scale: f32,
     alpha: f32,
     base_op: f32,
@@ -315,24 +323,20 @@ fn draw_zone_a(
     let inner = rect.shrink2(vec2(s(8.0), s(9.0)));
 
     let (dot_color, role_text) = match &vm.attach_status {
-        AttachStatus::Searching => (HUD_SLATE_DIM, "等待游戏"),
-        AttachStatus::Attaching { .. } => (HUD_AMBER, "连接中"),
-        AttachStatus::AccessDenied { .. } => (HUD_CRIMSON, "权限不足"),
-        AttachStatus::UnsupportedVersion { .. } => (HUD_CRIMSON, "未适配"),
-        AttachStatus::Disconnected { .. } => (HUD_AMBER, "已断开"),
-        AttachStatus::Replay { .. } => (
-            HUD_REPLAY,
+        AttachStatus::Searching => (HUD_SLATE_DIM, tr(lang, "等待游戏", "WAIT")),
+        AttachStatus::Attaching { .. } => (HUD_AMBER, tr(lang, "连接中", "SYNC")),
+        AttachStatus::AccessDenied { .. } => (HUD_CRIMSON, tr(lang, "权限不足", "ADMIN")),
+        AttachStatus::UnsupportedVersion { .. } => (HUD_CRIMSON, tr(lang, "未适配", "VER?")),
+        AttachStatus::Disconnected { .. } => (HUD_AMBER, tr(lang, "已断开", "DISC")),
+        AttachStatus::Replay { .. } => (HUD_REPLAY, role_label(vm.role, lang)),
+        AttachStatus::Ready { .. } => (
             match vm.role {
-                RoleMode::Pilot => "主驾",
-                RoleMode::Copilot => "副驾",
-                RoleMode::Standby => "待机",
+                RoleMode::Pilot => HUD_EMERALD,
+                RoleMode::Copilot => HUD_VIOLET,
+                RoleMode::Standby => HUD_SLATE_DIM,
             },
+            role_label(vm.role, lang),
         ),
-        AttachStatus::Ready { .. } => match vm.role {
-            RoleMode::Pilot => (HUD_EMERALD, "主驾"),
-            RoleMode::Copilot => (HUD_VIOLET, "副驾"),
-            RoleMode::Standby => (HUD_SLATE_DIM, "待机"),
-        },
     };
 
     painter.rect_filled(
@@ -394,16 +398,15 @@ fn draw_zone_a(
 
     // Bottom sub-line: session + tier or replay readout
     let sub_text = if let Some(rep) = &vm.replay {
-        format!("回放 {:.1}x{}", rep.speed, if rep.paused { " ‖" } else { "" })
+        let pfx = tr(lang, "回放", "RPL");
+        format!("{pfx} {:.1}x{}", rep.speed, if rep.paused { " ‖" } else { "" })
     } else {
-        let tier_cn = match vm.guidance_tier {
-            GuidanceTier::Minimal => "极简",
-            GuidanceTier::Standard => "标准",
-            GuidanceTier::Detailed => "详细",
-        };
-        match vm.session {
-            SessionMode::Solo => format!("单人 · {tier_cn}"),
-            SessionMode::Multi => format!("多人{} · {tier_cn}", vm.crew_count),
+        let tier_txt = tier_short(vm.guidance_tier, lang);
+        match (vm.session, lang) {
+            (SessionMode::Solo, UiLanguage::ZhCn) => format!("单人 · {tier_txt}"),
+            (SessionMode::Multi, UiLanguage::ZhCn) => format!("多人{} · {tier_txt}", vm.crew_count),
+            (SessionMode::Solo, UiLanguage::EnUs) => format!("SOLO · {tier_txt}"),
+            (SessionMode::Multi, UiLanguage::EnUs) => format!("MULTI {} · {tier_txt}", vm.crew_count),
         }
     };
     let sub_color = if vm.replay.is_some() {
@@ -428,6 +431,7 @@ fn draw_zone_b(
     painter: &Painter,
     rect: Rect,
     vm: &UiViewModel,
+    lang: UiLanguage,
     scale: f32,
     alpha: f32,
     now_secs: f64,
@@ -438,19 +442,21 @@ fn draw_zone_b(
     let bot_y = rect.bottom() - s(15.0);
 
     // Phase badge pinned cleanly at top-right of Zone B
-    let (phase_cn, phase_color) = match vm.phase {
-        FlightPhase::Lobby => ("大厅", HUD_SLATE_DIM),
-        FlightPhase::Boarding => ("登机", HUD_AMBER),
-        FlightPhase::Takeoff => ("起飞", HUD_CYAN),
-        FlightPhase::Cruise => ("巡航", HUD_EMERALD),
-        FlightPhase::Approach => ("进近", HUD_AMBER),
-        FlightPhase::Landed => ("着陆", HUD_EMERALD),
-        FlightPhase::Results => ("结算", HUD_VIOLET),
-        FlightPhase::GameOver => ("结束", HUD_CRIMSON),
+    let phase_color = match vm.phase {
+        FlightPhase::Lobby => HUD_SLATE_DIM,
+        FlightPhase::Boarding => HUD_AMBER,
+        FlightPhase::Takeoff => HUD_CYAN,
+        FlightPhase::Cruise => HUD_EMERALD,
+        FlightPhase::Approach => HUD_AMBER,
+        FlightPhase::Landed => HUD_EMERALD,
+        FlightPhase::Results => HUD_VIOLET,
+        FlightPhase::GameOver => HUD_CRIMSON,
     };
+    let phase_txt = phase_label(vm.phase, lang);
+    let badge_w = if lang.is_en() { s(40.0) } else { s(32.0) };
     let badge_rect = Rect::from_min_size(
-        pos2(rect.right() - s(41.0), top_y - s(8.5)),
-        vec2(s(32.0), s(17.0)),
+        pos2(rect.right() - badge_w - s(9.0), top_y - s(8.5)),
+        vec2(badge_w, s(17.0)),
     );
     painter.rect_filled(
         badge_rect,
@@ -466,8 +472,8 @@ fn draw_zone_b(
     painter.text(
         badge_rect.center(),
         Align2::CENTER_CENTER,
-        phase_cn,
-        FontId::proportional(s(9.5)),
+        phase_txt,
+        FontId::proportional(if lang.is_en() { s(8.6) } else { s(9.5) }),
         color_with_alpha(phase_color, alpha),
     );
 
@@ -498,13 +504,18 @@ fn draw_zone_b(
                 color_with_alpha(HUD_SLATE_DIM, alpha),
             );
 
-            // Compact ETA + optional HDG tag cleanly left of phase badge
+            // Compact ETA + optional HDG tag clipped cleanly left of the phase badge
             let eta_x = (x0 + dist_w + s(24.0)).max(x0 + s(72.0));
+            let eta_clip = Rect::from_min_max(
+                pos2(eta_x, rect.top()),
+                pos2((rect.right() - s(52.0)).max(eta_x), rect.bottom()),
+            );
+            let eta_painter = painter.with_clip_rect(eta_clip);
             let eta_text = match vm.nav.eta_sec {
                 Some(sec) => format!("{:02}:{:02}", sec / 60, sec % 60),
                 None => "--:--".to_string(),
             };
-            painter.text(
+            eta_painter.text(
                 pos2(eta_x, top_y - s(3.5)),
                 Align2::LEFT_CENTER,
                 format!("ETA {eta_text}"),
@@ -513,7 +524,7 @@ fn draw_zone_b(
             );
             if let Some(hdg) = vm.nav.heading_deg {
                 let hdg_norm = ((hdg.round() as i32) % 360 + 360) % 360;
-                painter.text(
+                eta_painter.text(
                     pos2(eta_x, top_y + s(8.5)),
                     Align2::LEFT_CENTER,
                     format!("HDG {hdg_norm:03}°"),
@@ -526,8 +537,14 @@ fn draw_zone_b(
             let pax_seated = vm.telemetry.and_then(|t| t.pax_seated);
             let pax_unb = vm.telemetry.and_then(|t| t.pax_unbuckled).unwrap_or(0);
             let pax_label = pax_seated
-                .map(|n| format!("登机 {n} 人"))
-                .unwrap_or_else(|| "登机准备中".to_string());
+                .map(|n| {
+                    if lang.is_en() {
+                        format!("PAX {n}")
+                    } else {
+                        format!("登机 {n} 人")
+                    }
+                })
+                .unwrap_or_else(|| tr(lang, "登机准备中", "BOARDING").to_string());
             let pg = painter.layout_no_wrap(
                 pax_label,
                 FontId::new(s(15.0), bold_family()),
@@ -545,21 +562,30 @@ fn draw_zone_b(
                     pos2(unb_x, rect.top()),
                     pos2((badge_rect.left() - s(4.0)).max(unb_x), rect.bottom()),
                 );
+                let unb_txt = if lang.is_en() {
+                    format!("UNBELT {pax_unb}")
+                } else {
+                    format!("未系带 {pax_unb}")
+                };
                 painter.with_clip_rect(unb_clip).text(
                     pos2(unb_x, top_y + s(1.0)),
                     Align2::LEFT_CENTER,
-                    format!("未系带 {pax_unb}"),
-                    FontId::proportional(s(10.5)),
+                    unb_txt,
+                    FontId::proportional(s(10.0)),
                     color_with_alpha(HUD_AMBER, alpha),
                 );
             }
         }
         FlightPhase::Landed | FlightPhase::Results => {
-            painter.text(
+            let clip = Rect::from_min_max(
+                pos2(x0, rect.top()),
+                pos2((badge_rect.left() - s(4.0)).max(x0), rect.bottom()),
+            );
+            painter.with_clip_rect(clip).text(
                 pos2(x0, top_y),
                 Align2::LEFT_CENTER,
-                "已到达 · 本航段完成",
-                FontId::new(s(13.5), bold_family()),
+                tr(lang, "已到达 · 本航段完成", "ARRIVED"),
+                FontId::new(s(13.0), bold_family()),
                 color_with_alpha(HUD_EMERALD, alpha),
             );
         }
@@ -567,21 +593,25 @@ fn draw_zone_b(
             painter.text(
                 pos2(x0, top_y),
                 Align2::LEFT_CENTER,
-                "本航段已终止",
-                FontId::new(s(13.5), bold_family()),
+                tr(lang, "本航段已终止", "FLIGHT ENDED"),
+                FontId::new(s(13.0), bold_family()),
                 color_with_alpha(HUD_CRIMSON, alpha),
             );
         }
         FlightPhase::Lobby => {
             let msg = match vm.attach_status {
-                AttachStatus::Searching => "等待 ALL PASSENGERS BUCKLE UP 启动…",
-                _ => "等待入座驾驶舱",
+                AttachStatus::Searching => tr(
+                    lang,
+                    "等待 ALL PASSENGERS BUCKLE UP 启动…",
+                    "WAIT FOR GAME…",
+                ),
+                _ => tr(lang, "等待入座驾驶舱", "SEAT IN COCKPIT"),
             };
             painter.text(
                 pos2(x0, top_y),
                 Align2::LEFT_CENTER,
                 msg,
-                FontId::new(s(13.0), bold_family()),
+                FontId::new(s(12.2), bold_family()),
                 color_with_alpha(ui_palette::TEXT_SECONDARY, alpha),
             );
         }
@@ -590,16 +620,24 @@ fn draw_zone_b(
     // Lower guidance ribbon: Threat radar > Off-route wave chevrons > Weather / On-course
     if let Some(threat) = vm.nav.threat {
         let dir_str = if threat.rel_bearing_deg < -10.0 {
-            format!("左 {:.0}°", -threat.rel_bearing_deg)
+            if lang.is_en() {
+                format!("L {:.0}°", -threat.rel_bearing_deg)
+            } else {
+                format!("左 {:.0}°", -threat.rel_bearing_deg)
+            }
         } else if threat.rel_bearing_deg > 10.0 {
-            format!("右 {:.0}°", threat.rel_bearing_deg)
+            if lang.is_en() {
+                format!("R {:.0}°", threat.rel_bearing_deg)
+            } else {
+                format!("右 {:.0}°", threat.rel_bearing_deg)
+            }
         } else {
-            "正前".to_string()
+            tr(lang, "正前", "AHD").to_string()
         };
         let kind_str = if matches!(threat.kind, ThreatKind::Birds) {
-            "鸟群"
+            tr(lang, "鸟群", "BIRD")
         } else {
-            "威胁"
+            tr(lang, "威胁", "THRT")
         };
         let threat_col = if threat.dist_m < 220.0 { HUD_CRIMSON } else { HUD_AMBER };
         let pulse = 0.5 + 0.5 * (((now_secs * 3.0 * std::f64::consts::TAU).sin() as f32) * 0.5 + 0.5);
@@ -652,11 +690,16 @@ fn draw_zone_b(
                 pos2(x0 + s(30.0), rect.top()),
                 pos2((dev_center.x - s(18.0)).max(x0 + s(30.0)), rect.bottom()),
             );
+            let txt = if lang.is_en() {
+                format!("TURN L · R {:.0}m", vm.nav.off_route_m)
+            } else {
+                format!("左转 · 偏右 {:.0}m", vm.nav.off_route_m)
+            };
             painter.with_clip_rect(txt_clip).text(
                 pos2(x0 + s(30.0), bot_y),
                 Align2::LEFT_CENTER,
-                format!("左转 · 偏右 {:.0}m", vm.nav.off_route_m),
-                FontId::proportional(s(10.8)),
+                txt,
+                FontId::proportional(s(10.2)),
                 color_with_alpha(color, alpha),
             );
             draw_dev_bar(painter, dev_center, s(28.0), -1.0, vm.nav.off_route_m, color, scale, alpha);
@@ -673,11 +716,16 @@ fn draw_zone_b(
                 pos2(x0 + s(30.0), rect.top()),
                 pos2((dev_center.x - s(18.0)).max(x0 + s(30.0)), rect.bottom()),
             );
+            let txt = if lang.is_en() {
+                format!("TURN R · L {:.0}m", vm.nav.off_route_m)
+            } else {
+                format!("右转 · 偏左 {:.0}m", vm.nav.off_route_m)
+            };
             painter.with_clip_rect(txt_clip).text(
                 pos2(x0 + s(30.0), bot_y),
                 Align2::LEFT_CENTER,
-                format!("右转 · 偏左 {:.0}m", vm.nav.off_route_m),
-                FontId::proportional(s(10.8)),
+                txt,
+                FontId::proportional(s(10.2)),
                 color_with_alpha(color, alpha),
             );
             draw_dev_bar(painter, dev_center, s(28.0), 1.0, vm.nav.off_route_m, color, scale, alpha);
@@ -689,11 +737,16 @@ fn draw_zone_b(
                 HUD_AMBER
             };
             painter.circle_filled(pos2(x0 + s(5.0), bot_y), s(3.2), color_with_alpha(color, alpha));
+            let txt = if lang.is_en() {
+                format!("OFF CRS {:.0}m", vm.nav.off_route_m)
+            } else {
+                format!("偏离航线 {:.0}m", vm.nav.off_route_m)
+            };
             painter.text(
                 pos2(x0 + s(14.0), bot_y),
                 Align2::LEFT_CENTER,
-                format!("偏离航线 {:.0}m", vm.nav.off_route_m),
-                FontId::proportional(s(10.8)),
+                txt,
+                FontId::proportional(s(10.4)),
                 color_with_alpha(color, alpha),
             );
         }
@@ -703,11 +756,16 @@ fn draw_zone_b(
                 CornerRadius::same(1),
                 color_with_alpha(HUD_CYAN, alpha),
             );
+            let txt = if lang.is_en() {
+                format!("SLIGHT {:.0}m", vm.nav.off_route_m)
+            } else {
+                format!("轻微偏距 {:.0}m", vm.nav.off_route_m)
+            };
             painter.text(
                 pos2(x0 + s(14.0), bot_y),
                 Align2::LEFT_CENTER,
-                format!("轻微偏距 {:.0}m", vm.nav.off_route_m),
-                FontId::proportional(s(10.4)),
+                txt,
+                FontId::proportional(s(10.2)),
                 color_with_alpha(ui_palette::TEXT_SECONDARY, alpha),
             );
         }
@@ -718,15 +776,19 @@ fn draw_zone_b(
                 color_with_alpha(HUD_EMERALD, alpha),
             );
             let txt = if vm.nav.off_route_m > 30.0 {
-                format!("航向稳定 · 偏距 {:.0}m", vm.nav.off_route_m)
+                if lang.is_en() {
+                    format!("ON CRS · {:.0}m", vm.nav.off_route_m)
+                } else {
+                    format!("航向稳定 · 偏距 {:.0}m", vm.nav.off_route_m)
+                }
             } else {
-                "航向稳定".to_string()
+                tr(lang, "航向稳定", "ON CRS").to_string()
             };
             painter.text(
                 pos2(x0 + s(14.0), bot_y),
                 Align2::LEFT_CENTER,
                 txt,
-                FontId::proportional(s(10.6)),
+                FontId::proportional(s(10.4)),
                 color_with_alpha(HUD_EMERALD, 0.92 * alpha),
             );
         }
@@ -737,19 +799,19 @@ fn draw_zone_b(
         if let Some(w) = vm.nav.weather {
             let w_info = match w {
                 WeatherKind::Clear => None,
-                WeatherKind::Turbulence => Some(("湍流", HUD_AMBER)),
-                WeatherKind::Storm => Some(("雷暴", HUD_CRIMSON)),
-                WeatherKind::Ice => Some(("结冰", HUD_CYAN)),
-                WeatherKind::AirPockets => Some(("气穴", HUD_VIOLET)),
+                WeatherKind::Turbulence => Some((tr(lang, "湍流", "TURB"), HUD_AMBER)),
+                WeatherKind::Storm => Some((tr(lang, "雷暴", "STRM"), HUD_CRIMSON)),
+                WeatherKind::Ice => Some((tr(lang, "结冰", "ICE"), HUD_CYAN)),
+                WeatherKind::AirPockets => Some((tr(lang, "气穴", "AIR"), HUD_VIOLET)),
             };
             if let Some((wl, wc)) = w_info {
                 let wr = Rect::from_min_size(
-                    pos2(rect.right() - s(41.0), bot_y - s(7.5)),
-                    vec2(s(32.0), s(15.0)),
+                    pos2(rect.right() - badge_w - s(9.0), bot_y - s(7.5)),
+                    vec2(badge_w, s(15.0)),
                 );
                 painter.rect_filled(wr, CornerRadius::same(s(3.5).round() as u8), color_with_alpha(wc, 0.16 * alpha));
                 painter.rect_stroke(wr, CornerRadius::same(s(3.5).round() as u8), Stroke::new(s(0.8), color_with_alpha(wc, 0.45 * alpha)), egui::StrokeKind::Inside);
-                painter.text(wr.center(), Align2::CENTER_CENTER, wl, FontId::proportional(s(8.8)), color_with_alpha(wc, alpha));
+                painter.text(wr.center(), Align2::CENTER_CENTER, wl, FontId::proportional(s(8.6)), color_with_alpha(wc, alpha));
             }
         }
     }
@@ -759,6 +821,7 @@ fn draw_zone_c(
     painter: &Painter,
     rect: Rect,
     vm: &UiViewModel,
+    lang: UiLanguage,
     scale: f32,
     alpha: f32,
     now_secs: f64,
@@ -767,16 +830,21 @@ fn draw_zone_c(
     let x0 = rect.left() + s(9.0);
     let top_y = rect.top() + s(20.5);
     let bot_y = rect.bottom() - s(16.5);
-    let dot_w = s(16.5);
-    let dot_gap = s(2.0);
-    let dots_start_x = rect.right() - s(8.0) - (dot_w * 5.0 + dot_gap * 4.0);
+    let dot_gap = if lang.is_en() { s(1.8) } else { s(2.0) };
+    let dot_widths: [f32; 5] = if lang.is_en() {
+        [s(24.5), s(23.0), s(24.5), s(24.0), s(17.0)]
+    } else {
+        [s(16.5); 5]
+    };
+    let dots_total_w = dot_widths.iter().sum::<f32>() + dot_gap * 4.0;
+    let dots_start_x = rect.right() - s(8.0) - dots_total_w;
 
     if let Some(tel) = vm.telemetry {
         let lbl_font = FontId::new(s(8.6), digits_family());
         let val_font = FontId::new(s(11.2), digits_family());
 
         draw_tel_pair(painter, pos2(x0, top_y), "H", &format!("{:.0}", tel.alt_m), &lbl_font, &val_font, ui_palette::TEXT_PRIMARY, s, alpha);
-        draw_tel_pair(painter, pos2(x0 + s(54.0), top_y), "S", &format!("{:.0}", tel.speed_mps), &lbl_font, &val_font, ui_palette::TEXT_PRIMARY, s, alpha);
+        draw_tel_pair(painter, pos2(x0 + s(54.0), top_y), "S", &format!("{:.0}", tel.speed_mps * tj_core::MPS_TO_KMH), &lbl_font, &val_font, ui_palette::TEXT_PRIMARY, s, alpha);
 
         let vs_color = if vm.phase == FlightPhase::Approach {
             if tel.vs_mps < -6.5 {
@@ -802,7 +870,7 @@ fn draw_zone_c(
         );
 
         // Lower left: compact Fuel bar + Hull readout (with red strobe on active hull bleed)
-        let small_df = FontId::new(s(8.8), digits_family());
+        let small_df = FontId::new(if lang.is_en() { s(7.6) } else { s(8.8) }, digits_family());
         let fuel_col = if tel.fuel_pct < 15 {
             HUD_CRIMSON
         } else if tel.fuel_pct < 25 {
@@ -810,7 +878,12 @@ fn draw_zone_c(
         } else {
             HUD_EMERALD
         };
-        let fg = painter.layout_no_wrap(format!("油{}%", tel.fuel_pct), small_df.clone(), color_with_alpha(fuel_col, alpha));
+        let fuel_txt = if lang.is_en() {
+            format!("FU{}%", tel.fuel_pct)
+        } else {
+            format!("油{}%", tel.fuel_pct)
+        };
+        let fg = painter.layout_no_wrap(fuel_txt, small_df.clone(), color_with_alpha(fuel_col, alpha));
         let fw = fg.size().x;
         let fh = fg.size().y;
         painter.galley(pos2(x0, bot_y - fh * 0.5 - s(3.0)), fg, color_with_alpha(fuel_col, alpha));
@@ -823,16 +896,21 @@ fn draw_zone_c(
         } else {
             ui_palette::TEXT_SECONDARY
         };
-        let hg = painter.layout_no_wrap(format!("机{}%", tel.hull_pct), small_df, color_with_alpha(hull_col, alpha));
+        let hull_txt = if lang.is_en() {
+            format!("HL{}%", tel.hull_pct)
+        } else {
+            format!("机{}%", tel.hull_pct)
+        };
+        let hg = painter.layout_no_wrap(hull_txt, small_df, color_with_alpha(hull_col, alpha));
         let hw = hg.size().x;
         let hh = hg.size().y;
-        let hull_x = (x0 + fw + s(7.0)).min(dots_start_x - s(4.0) - hw);
+        let hull_x = (x0 + fw + s(if lang.is_en() { 4.5 } else { 7.0 })).min(dots_start_x - s(3.5) - hw);
         painter.galley(pos2(hull_x, bot_y - hh * 0.5 - s(3.0)), hg, color_with_alpha(hull_col, alpha));
 
         // Dual thin avionics micro-bars underneath fuel and hull labels
-        let fbar_r = Rect::from_min_size(pos2(x0, bot_y + s(4.0)), vec2(fw.clamp(s(22.0), s(36.0)), s(2.6)));
+        let fbar_r = Rect::from_min_size(pos2(x0, bot_y + s(4.0)), vec2(fw.clamp(s(20.0), s(36.0)), s(2.6)));
         draw_mini_bar(painter, fbar_r, tel.fuel_pct as f32 / 100.0, fuel_col, alpha);
-        let hbar_r = Rect::from_min_size(pos2(hull_x, bot_y + s(4.0)), vec2(hw.clamp(s(22.0), s(36.0)), s(2.6)));
+        let hbar_r = Rect::from_min_size(pos2(hull_x, bot_y + s(4.0)), vec2(hw.clamp(s(20.0), s(36.0)), s(2.6)));
         draw_mini_bar(painter, hbar_r, tel.hull_pct as f32 / 100.0, hull_col, alpha);
     } else {
         painter.text(
@@ -845,25 +923,35 @@ fn draw_zone_c(
         painter.text(
             pos2(x0, bot_y),
             Align2::LEFT_CENTER,
-            "油--%   机--%",
-            FontId::new(s(9.0), digits_family()),
+            tr(lang, "油--%   机--%", "FU--%  HL--%"),
+            FontId::new(s(8.4), digits_family()),
             color_with_alpha(HUD_SLATE_DIM, alpha),
         );
     }
 
-    // Lower right: sleek glass 5-pill checklist strip (门 带 轮 襟 AP)
-    let dots: [(&str, ChecklistDotStatus); 5] = [
-        ("门", vm.checklist.doors),
-        ("带", vm.checklist.belts),
-        ("轮", vm.checklist.gear),
-        ("襟", vm.checklist.flaps),
-        ("AP", vm.checklist.ap),
-    ];
+    // Lower right: sleek glass 5-pill checklist strip (ZH: 门 带 轮 襟 AP / EN: DOOR BELT GEAR FLAP AP)
+    let dots: [(&str, ChecklistDotStatus); 5] = if lang.is_en() {
+        [
+            ("DOOR", vm.checklist.doors),
+            ("BELT", vm.checklist.belts),
+            ("GEAR", vm.checklist.gear),
+            ("FLAP", vm.checklist.flaps),
+            ("AP", vm.checklist.ap),
+        ]
+    } else {
+        [
+            ("门", vm.checklist.doors),
+            ("带", vm.checklist.belts),
+            ("轮", vm.checklist.gear),
+            ("襟", vm.checklist.flaps),
+            ("AP", vm.checklist.ap),
+        ]
+    };
+    let mut cur_x = dots_start_x;
     for (i, (label, status)) in dots.iter().enumerate() {
-        let dr = Rect::from_min_size(
-            pos2(dots_start_x + i as f32 * (dot_w + dot_gap), bot_y - s(8.0)),
-            vec2(dot_w, s(16.0)),
-        );
+        let dw = dot_widths[i];
+        let dr = Rect::from_min_size(pos2(cur_x, bot_y - s(8.0)), vec2(dw, s(16.0)));
+        cur_x += dw + dot_gap;
         let (bg, border, fg) = match status {
             ChecklistDotStatus::Ok => (
                 color_with_alpha(HUD_EMERALD, 0.14 * alpha),
@@ -895,7 +983,12 @@ fn draw_zone_c(
         let cr = CornerRadius::same(s(4.0).round() as u8);
         painter.rect_filled(dr, cr, bg);
         painter.rect_stroke(dr, cr, Stroke::new(s(0.8), border), egui::StrokeKind::Inside);
-        painter.text(dr.center(), Align2::CENTER_CENTER, *label, FontId::proportional(s(8.8)), fg);
+        let font = if lang.is_en() {
+            FontId::new(s(7.0), digits_family())
+        } else {
+            FontId::proportional(s(8.8))
+        };
+        painter.text(dr.center(), Align2::CENTER_CENTER, *label, font, fg);
     }
 }
 
@@ -1403,7 +1496,13 @@ fn compute_truncated_with_ellipsis(
     out
 }
 
-fn draw_unlock_toolbar(ui: &mut Ui, rect: Rect, scale: f32, alpha: f32) -> HudAction {
+fn draw_unlock_toolbar(
+    ui: &mut Ui,
+    rect: Rect,
+    lang: UiLanguage,
+    scale: f32,
+    alpha: f32,
+) -> HudAction {
     let s = |v: f32| v * scale;
     let painter = ui.painter();
     painter.rect_filled(
@@ -1435,7 +1534,7 @@ fn draw_unlock_toolbar(ui: &mut Ui, rect: Rect, scale: f32, alpha: f32) -> HudAc
     painter.text(
         pos2(rect.left() + s(24.0), rect.center().y),
         Align2::LEFT_CENTER,
-        "拖动主条调整悬浮条位置",
+        tr(lang, "拖动主条调整悬浮条位置", "Drag bar to move HUD"),
         FontId::proportional(s(10.8)),
         color_with_alpha(HUD_CYAN, alpha),
     );
@@ -1468,7 +1567,7 @@ fn draw_unlock_toolbar(ui: &mut Ui, rect: Rect, scale: f32, alpha: f32) -> HudAc
     painter.text(
         pos2(reset_rect.left() + s(22.0), reset_rect.center().y),
         Align2::LEFT_CENTER,
-        "居中复位",
+        tr(lang, "居中复位", "Center"),
         FontId::proportional(s(10.0)),
         ui_palette::TEXT_PRIMARY,
     );
@@ -1493,7 +1592,7 @@ fn draw_unlock_toolbar(ui: &mut Ui, rect: Rect, scale: f32, alpha: f32) -> HudAc
     painter.text(
         pos2(lock_rect.left() + s(22.0), lock_rect.center().y),
         Align2::LEFT_CENTER,
-        "完成锁定",
+        tr(lang, "完成锁定", "Lock"),
         FontId::proportional(s(10.0)),
         ui_palette::TEXT_PRIMARY,
     );

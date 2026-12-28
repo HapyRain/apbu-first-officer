@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config_store::{AppConfigStore, ShellSyncSink, UiNotify};
 
-pub use hotkeys::{HotkeyAction, HotkeyRegStatus, HotkeyRegistry};
+pub use hotkeys::{HotkeyAction, HotkeyConflict, HotkeyRegStatus, HotkeyRegistry};
 pub use single_instance::{register_activate_message, SingleInstanceGuard};
 pub use tray::{TrayAction, TrayController};
 
@@ -102,21 +102,25 @@ impl ShellHandle {
     }
 
     pub fn send_command(&self, cmd: ShellCommand) {
-        if self.enable_hotkeys
+        let clears_hotkey_statuses = self.enable_hotkeys
             && matches!(
                 cmd,
                 ShellCommand::ApplyHotkeys(_) | ShellCommand::ResumeAllHotkeys
-            )
-        {
-            // Clear stale registration statuses so Settings shows "正在注册…" until T5 completes.
-            self.shared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .hotkey_statuses
-                .clear();
-        }
-        if let Err(err) = self.cmd_tx.try_send(cmd) {
-            tracing::warn!(%err, "dropped ShellCommand (T5 command channel full or closed)");
+            );
+        match self.cmd_tx.try_send(cmd) {
+            Ok(()) => {
+                if clears_hotkey_statuses {
+                    // Clear stale registration statuses only once T5 actually receives the command.
+                    self.shared
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .hotkey_statuses
+                        .clear();
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, "dropped ShellCommand (T5 command channel full or closed)");
+            }
         }
         let tid = *self.thread_id.lock().unwrap_or_else(|e| e.into_inner());
         if tid != 0 {

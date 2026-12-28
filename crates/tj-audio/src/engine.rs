@@ -29,6 +29,10 @@ const EARCON_GAIN_RATIO: f32 = 0.42;
 
 type PackLoadResult = (u64, Result<Arc<LoadedVoicePack>, String>);
 
+fn is_en_pack(pack: VoicePackId) -> bool {
+    pack == VoicePackId::ProNavEn
+}
+
 fn sanitize_volume(volume: f32) -> f32 {
     if volume.is_finite() {
         volume.clamp(0.0, 1.0)
@@ -249,6 +253,7 @@ struct AudioEngine {
     muted: bool,
     earcon_enabled: bool,
     pack_loading: bool,
+    target_pack: Option<VoicePackId>,
     pack_error: Option<Arc<str>>,
     pack_load_gen: u64,
     preempted_total: u64,
@@ -298,6 +303,7 @@ impl AudioEngine {
             muted: config.muted,
             earcon_enabled: config.earcon_enabled,
             pack_loading: true,
+            target_pack: Some(config.initial_pack),
             pack_error: None,
             pack_load_gen: 1,
             preempted_total: 0,
@@ -444,13 +450,21 @@ impl AudioEngine {
             }
         }
 
-        if matches!(self.playback, PlaybackState::Idle) && !self.muted {
-            if let Some(next_req) = self.queue.pop_next_valid(now) {
-                self.dispatch_play_now(next_req, now);
-            }
-        }
+        self.drain_idle_queue(now);
 
         self.publish_status();
+    }
+
+    fn drain_idle_queue(&mut self, now: Instant) {
+        // Loop so a missing/corrupt clip at the head never stalls subsequent valid requests.
+        let mut attempts = 0usize;
+        while matches!(self.playback, PlaybackState::Idle) && !self.muted && attempts < 16 {
+            let Some(next_req) = self.queue.pop_next_valid(now) else {
+                break;
+            };
+            attempts += 1;
+            self.dispatch_play_now(next_req, now);
+        }
     }
 
     fn schedule_device_rebuild(&mut self) {
@@ -552,14 +566,33 @@ impl AudioEngine {
             return;
         }
         self.pack_loading = false;
+        let now = Instant::now();
         match res {
             Ok(pack) => {
+                if self
+                    .active_pack
+                    .as_ref()
+                    .is_some_and(|old| is_en_pack(old.pack_id) != is_en_pack(pack.pack_id))
+                {
+                    // Stop old-language audio, keep only target-language items queued during load,
+                    // and refresh their TTL so P0/P1 alerts survive the pack load window.
+                    self.clear_sinks();
+                    self.queue
+                        .retain_language_and_refresh(is_en_pack(pack.pack_id), now);
+                }
+                self.target_pack = Some(pack.pack_id);
                 self.active_pack = Some(pack);
                 self.variants.reset();
                 self.pack_error = None;
+                self.drain_idle_queue(now);
             }
             Err(err) => {
                 tracing::error!(%err, "failed to load voicepack; keeping previous pack");
+                let fallback_pack = self.active_pack.as_ref().map(|p| p.pack_id);
+                self.target_pack = fallback_pack;
+                if let Some(fb) = fallback_pack {
+                    self.queue.retain_language_and_refresh(is_en_pack(fb), now);
+                }
                 self.pack_error = Some(Arc::from(err));
             }
         }
@@ -583,6 +616,32 @@ impl AudioEngine {
                 }
             }
             AudioCommand::SwitchPack(pack) => {
+                // Switching back to the already-active pack cancels any pending load without
+                // interrupting playback or triggering a redundant reload.
+                if self.active_pack.as_ref().is_some_and(|p| p.pack_id == pack) {
+                    if self.pack_loading {
+                        self.pack_load_gen = self.pack_load_gen.wrapping_add(1);
+                        self.pack_loading = false;
+                        self.target_pack = Some(pack);
+                        self.pack_error = None;
+                        self.queue
+                            .retain_language_and_refresh(is_en_pack(pack), Instant::now());
+                    }
+                    return;
+                }
+                let prev_mismatch = self
+                    .active_pack
+                    .as_ref()
+                    .is_some_and(|p| is_en_pack(p.pack_id) != is_en_pack(pack));
+                let target_mismatch = self
+                    .target_pack
+                    .is_some_and(|t| is_en_pack(t) != is_en_pack(pack));
+                if prev_mismatch || target_mismatch {
+                    // Never mix old-language captions/audio with the newly selected language pack.
+                    self.queue.clear_all();
+                    self.clear_sinks();
+                }
+                self.target_pack = Some(pack);
                 self.pack_load_gen = self.pack_load_gen.wrapping_add(1);
                 self.pack_loading = true;
                 self.pack_error = None;
@@ -640,10 +699,15 @@ impl AudioEngine {
         self.queue.clear_all();
         self.clear_sinks();
         let policy = clip.policy();
+        let caption = if pack == VoicePackId::ProNavEn {
+            clip.caption_en()
+        } else {
+            policy.default_caption
+        };
         self.start_playback(
             policy.priority,
             clip,
-            Arc::from(policy.default_caption),
+            Arc::from(caption),
             prepared,
             Instant::now(),
         );
@@ -659,9 +723,16 @@ impl AudioEngine {
             self.queue.clear_all();
         }
 
-        // Queue early startup requests arriving before the initial voicepack finishes loading.
-        if self.pack_loading && self.active_pack.is_none() {
-            self.queue.push(req, now);
+        // During initial load or a cross-language switch, never decode against a mismatched pack.
+        // Queue requests matching the target language (preserving P0/P1 alerts); drop stale ones.
+        if self.has_cross_lang_load_pending() {
+            let matches_target = self.active_pack.is_none()
+                || self
+                    .target_pack
+                    .is_some_and(|t| is_en_pack(t) == req.language.is_en());
+            if matches_target {
+                self.queue.push(req, now);
+            }
             self.publish_status();
             return;
         }
@@ -696,6 +767,15 @@ impl AudioEngine {
             PreemptAction::DropDuplicate => {}
         }
         self.publish_status();
+    }
+
+    fn has_cross_lang_load_pending(&self) -> bool {
+        self.pack_loading
+            && match (&self.active_pack, self.target_pack) {
+                (None, _) => true,
+                (Some(active), Some(target)) => is_en_pack(active.pack_id) != is_en_pack(target),
+                (Some(_), None) => false,
+            }
     }
 
     fn ensure_backend_for_important_audio(&mut self) {
@@ -809,7 +889,7 @@ impl AudioEngine {
         let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pack) = &self.active_pack {
             st.active_pack = pack.pack_id;
-            st.cache_ram_bytes = pack.ram_bytes + self.earcons.ram_bytes();
+            st.cache_ram_bytes = pack.total_ram_bytes() + self.earcons.ram_bytes();
             st.missing_clips_count = pack.missing_clips_count;
             st.missing_tokens_count = pack.missing_tokens_count;
         } else {
@@ -888,6 +968,7 @@ mod tests {
         let (_, cmd_rx) = bounded(4);
         let (_, shutdown_rx) = bounded(1);
         let (pack_tx, pack_rx) = bounded(4);
+        let target_pack = active_pack.as_ref().map(|p| p.pack_id);
         AudioEngine {
             loader: VoicePackLoader::new("."),
             earcons: LoadedEarcons {
@@ -905,6 +986,7 @@ mod tests {
             muted: false,
             earcon_enabled: true,
             pack_loading,
+            target_pack,
             pack_error: None,
             pack_load_gen: 1,
             preempted_total: 0,
@@ -933,6 +1015,7 @@ mod tests {
             event_key: Cow::Borrowed(clip_id.as_str()),
             created_at_ms: 0,
             spoken_tokens: Vec::new(),
+            language: tj_core::UiLanguage::ZhCn,
         }
     }
 
@@ -1165,5 +1248,81 @@ mod tests {
             interrupt_current: true,
         });
         assert!(eng.status.lock().unwrap().now_playing.is_none());
+    }
+
+    #[test]
+    fn cross_language_pack_switch_keeps_target_lang_alerts_and_reverts_on_err() {
+        let mut eng = test_engine(Some(dummy_pack(VoicePackId::ProNav, HashMap::new())), false);
+        eng.queue
+            .push(req(ClipId::NavRem50km, Priority::P2Normal), Instant::now());
+        eng.handle_command(AudioCommand::SwitchPack(VoicePackId::ProNavEn));
+        assert!(eng.pack_loading);
+        assert_eq!(eng.target_pack, Some(VoicePackId::ProNavEn));
+        assert!(eng.has_cross_lang_load_pending());
+        assert_eq!(eng.queue.len(), 0, "cross-language switch must clear stale queue");
+
+        // Stale old-language request is dropped; target-language P0 is queued for the new pack.
+        eng.handle_voice_request(req(ClipId::NavRem40km, Priority::P2Normal));
+        assert_eq!(eng.queue.len(), 0);
+        let mut en_p0 = req(ClipId::GpwsPullUp, Priority::P0Critical);
+        en_p0.language = tj_core::UiLanguage::EnUs;
+        eng.handle_voice_request(en_p0);
+        assert_eq!(eng.queue.len(), 1);
+        assert!(eng.now_playing.is_none());
+
+        // Failure reverts target_pack to resident pack and discards mismatched target-lang items.
+        let fail_gen = eng.pack_load_gen;
+        eng.handle_pack_loaded(fail_gen, Err("missing en manifest".into()));
+        assert!(!eng.pack_loading);
+        assert_eq!(eng.target_pack, Some(VoicePackId::ProNav));
+        assert!(!eng.has_cross_lang_load_pending());
+        assert_eq!(eng.queue.len(), 0);
+
+        // Switching back to the already-active pack during an in-flight load cancels without clearing.
+        eng.handle_command(AudioCommand::SwitchPack(VoicePackId::ProNavEn));
+        eng.queue
+            .push(req(ClipId::NavRem30km, Priority::P2Normal), Instant::now());
+        let mut en_p1 = req(ClipId::NavUpcomingRidgeClimb, Priority::P1High);
+        en_p1.language = tj_core::UiLanguage::EnUs;
+        eng.handle_voice_request(en_p1);
+        eng.handle_command(AudioCommand::SwitchPack(VoicePackId::ProNav));
+        assert!(!eng.pack_loading);
+        assert_eq!(eng.target_pack, Some(VoicePackId::ProNav));
+        assert_eq!(eng.queue.len(), 1);
+
+        // Successful cross-language swap keeps target-language requests and clears old-language ones.
+        eng.handle_command(AudioCommand::SwitchPack(VoicePackId::ProNavEn));
+        let mut en_p0_ok = req(ClipId::GpwsPullUp, Priority::P0Critical);
+        en_p0_ok.language = tj_core::UiLanguage::EnUs;
+        eng.handle_voice_request(en_p0_ok);
+        let ok_gen = eng.pack_load_gen;
+        eng.handle_pack_loaded(ok_gen, Ok(dummy_pack(VoicePackId::ProNavEn, HashMap::new())));
+        assert_eq!(eng.active_pack.as_ref().unwrap().pack_id, VoicePackId::ProNavEn);
+        assert_eq!(eng.target_pack, Some(VoicePackId::ProNavEn));
+        // drain_idle_queue popped en_p0_ok immediately (no backend/clip in dummy_pack).
+        assert_eq!(eng.queue.len(), 0);
+    }
+
+    #[test]
+    fn drain_idle_queue_advances_past_unplayable_head_and_ram_includes_token_cache() {
+        let pack = dummy_pack(VoicePackId::ProNav, HashMap::new());
+        let base_ram = pack.total_ram_bytes();
+        pack.token_cache
+            .lock()
+            .unwrap()
+            .push((vec![tj_core::SpeechToken::new("spd_300")], dummy_pcm()));
+        assert!(pack.total_ram_bytes() > base_ram);
+
+        let mut eng = test_engine(Some(pack), false);
+        eng.queue
+            .push(req(ClipId::NavRem50km, Priority::P2Normal), Instant::now());
+        eng.queue
+            .push(req(ClipId::NavRem40km, Priority::P2Normal), Instant::now());
+        eng.drain_idle_queue(Instant::now());
+        assert_eq!(
+            eng.queue.len(),
+            0,
+            "missing/corrupt head clip must not stall remaining queued requests"
+        );
     }
 }

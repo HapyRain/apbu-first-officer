@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::clip_id::ClipId;
 use crate::model::{
     GuidanceCategory, GuidanceTier, NavAlgoSource, Priority, RoleMode, SessionMode, TurnDirection,
-    VoicePackId,
+    UiLanguage, VoicePackId,
 };
 use crate::snapshot::{FlightPhase, ThreatKind, WeatherKind};
 use crate::source::AttachStatus;
@@ -215,6 +215,16 @@ impl UserConfig {
         } else {
             HudConfig::default().scale
         };
+        if self.audio.last_zh_pack == Some(VoicePackId::ProNavEn) {
+            self.audio.last_zh_pack = None;
+        }
+        if self.general.language == UiLanguage::ZhCn
+            && self.audio.voice_pack != VoicePackId::ProNavEn
+        {
+            self.audio.last_zh_pack = Some(self.audio.voice_pack);
+        }
+        self.audio.voice_pack =
+            VoicePackId::effective_for_language(self.general.language, self.audio.voice_pack);
         self.hud.standby_p0_hold_secs = self.hud.standby_p0_hold_secs.min(60);
         self
     }
@@ -226,6 +236,7 @@ impl UserConfig {
 pub struct GeneralConfig {
     pub launch_on_startup: bool,
     pub open_settings_on_start: bool,
+    pub language: UiLanguage,
 }
 
 /// `[audio]` configuration section.
@@ -233,6 +244,9 @@ pub struct GeneralConfig {
 #[serde(default)]
 pub struct AudioConfig {
     pub voice_pack: VoicePackId,
+    /// Remembers the user's preferred Chinese voice pack across `ZhCn -> EnUs -> ZhCn` switches.
+    #[serde(default)]
+    pub last_zh_pack: Option<VoicePackId>,
     pub tier: GuidanceTier,
     /// Master volume `0.0..=1.0`.
     pub volume: f32,
@@ -322,6 +336,7 @@ impl Default for AudioConfig {
     fn default() -> Self {
         Self {
             voice_pack: VoicePackId::ProNav,
+            last_zh_pack: Some(VoicePackId::ProNav),
             tier: GuidanceTier::Standard,
             volume: 0.85,
             muted: false,

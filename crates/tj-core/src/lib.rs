@@ -25,7 +25,7 @@ pub use detectors::{
 pub use model::{
     ApproachPlanKind, DoorId, DomainEvent, EarconKind, EngineSide, EngineStepOutput,
     GuidanceCategory, GuidanceTier, NavAlgoSource, OffRouteSeverity, Priority, RoleMode,
-    SessionMode, SpeedAdvisoryKind, TurnDirection, VoicePackId, VoiceRequest,
+    SessionMode, SpeedAdvisoryKind, TurnDirection, UiLanguage, VoicePackId, VoiceRequest,
 };
 pub use nav::{find_active_segment, polyline_lookahead, propagate_threat, wrap_deg_180, NavOutput, NavTracker, MILESTONES_M};
 pub use orchestrator::{icon_for_clip, CopilotEngine};
@@ -39,10 +39,13 @@ pub use snapshot::{
     StationState, ThreatInfo, ThreatKind, Waypoint, WeatherCell, WeatherKind,
 };
 pub use speech_tokens::{
-    chinese_int_tokens, chinese_km_tokens, round_half_km, tokens_cruise_speed_periodic,
-    tokens_cruise_speed_too_fast, tokens_cruise_speed_too_slow, tokens_pre_approach_descend,
-    tokens_pre_approach_slow_down, tokens_upcoming_ridge, tokens_upcoming_turn,
-    tokens_upcoming_weather, ParseSpeechTokenError, SpeechToken,
+    airport_name_en, airport_name_zh, chinese_int_text, chinese_km_text, mps_to_kmh_rounded_10,
+    pro_nav_en_token_catalog, pro_nav_token_catalog, pro_nav_token_ids, round_100_m,
+    round_half_km, takeoff_difficulty_code, takeoff_difficulty_label_en,
+    tokens_cruise_speed_periodic, tokens_cruise_speed_too_fast, tokens_cruise_speed_too_slow,
+    tokens_pre_approach_descend, tokens_pre_approach_slow_down, tokens_takeoff_briefing,
+    tokens_upcoming_ridge, tokens_upcoming_turn, tokens_upcoming_weather, MPS_TO_KMH,
+    ParseSpeechTokenError, SpeechToken,
 };
 pub use source::{
     AttachStatus, ReplayCommand, ReplayFormatVersion, ReplayRoleOverride, ReplayViewStatus,

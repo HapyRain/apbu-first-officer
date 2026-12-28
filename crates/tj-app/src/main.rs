@@ -81,6 +81,7 @@ fn main() {
 
     // 3. Load config (with corrupt backup & schema migration).
     let mut initial_cfg = load_config(&paths.config_file);
+    let startup_lang = initial_cfg.general.language;
     // `--reset-hud` must survive restarts, not just this session: remember whether the loaded
     // config actually differed from the top-center default before overriding it in memory.
     let reset_hud_needs_persist = args.reset_hud
@@ -284,10 +285,18 @@ fn main() {
 
     if let Err(err) = app_result {
         tracing::error!(%err, "eframe::run_native failed");
-        show_error_message_box(
-            "APBU First Officer 启动失败",
-            &format!("图形界面初始化失败（请确认显卡支持 OpenGL 2.0+ 并更新驱动）：\n\n{err}"),
-        );
+        let (title, body) = if startup_lang.is_en() {
+            (
+                "APBU First Officer Failed to Start",
+                format!("Graphics init failed (OpenGL 2.0+ required — update GPU drivers):\n\n{err}"),
+            )
+        } else {
+            (
+                "APBU First Officer 启动失败",
+                format!("图形界面初始化失败（请确认显卡支持 OpenGL 2.0+ 并更新驱动）：\n\n{err}"),
+            )
+        };
+        show_error_message_box(title, &body);
     }
 }
 
@@ -328,12 +337,22 @@ fn run_source_thread(
         ))
     };
 
-    while !stop_flag.load(Ordering::Relaxed) {
+    'outer: while !stop_flag.load(Ordering::Relaxed) {
         let Some(ev) = source.next_event() else {
             break;
         };
-        if source_tx.send(ev).is_err() {
-            break;
+        let mut pending = ev;
+        loop {
+            match source_tx.send_timeout(pending, Duration::from_millis(25)) {
+                Ok(()) => break,
+                Err(crossbeam_channel::SendTimeoutError::Timeout(ev_back)) => {
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break 'outer;
+                    }
+                    pending = ev_back;
+                }
+                Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => break 'outer,
+            }
         }
     }
     tracing::info!("T1 source thread exited");
@@ -364,6 +383,7 @@ fn run_engine_thread(
 
     while !stop_flag.load(Ordering::Relaxed) {
         let mut dirty = false;
+        let mut force_tray_sync = false;
 
         // Config updates deferred by AppConfigStore when the bounded command channel was full.
         if let Some((revision, new_cfg)) = latest_cfg
@@ -372,7 +392,9 @@ fn run_engine_thread(
             .take()
         {
             if apply_engine_config(&mut applied_rev, revision, new_cfg, &mut cfg) {
+                engine.apply_config(&cfg);
                 dirty = true;
+                force_tray_sync = true;
             }
         }
 
@@ -391,7 +413,9 @@ fn run_engine_thread(
             match cmd_rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(AppCommand::ApplyConfig { config, revision }) => {
                     if apply_engine_config(&mut applied_rev, revision, config, &mut cfg) {
+                        engine.apply_config(&cfg);
                         dirty = true;
+                        force_tray_sync = true;
                     }
                 }
                 Ok(AppCommand::ReplayControl(rc)) => {
@@ -428,7 +452,9 @@ fn run_engine_thread(
                     match msg {
                         Ok(AppCommand::ApplyConfig { config, revision }) => {
                             if apply_engine_config(&mut applied_rev, revision, config, &mut cfg) {
+                                engine.apply_config(&cfg);
                                 dirty = true;
+                                force_tray_sync = true;
                             }
                         }
                         Ok(AppCommand::ReplayControl(rc)) => {
@@ -491,7 +517,11 @@ fn run_engine_thread(
 
             *view_model.write().unwrap_or_else(|e| e.into_inner()) = vm.clone();
 
-            if last_tray_sync.elapsed() >= Duration::from_millis(250) || role_entered || p0_wake_rising {
+            if force_tray_sync
+                || last_tray_sync.elapsed() >= Duration::from_millis(250)
+                || role_entered
+                || p0_wake_rising
+            {
                 last_tray_sync = Instant::now();
                 shell.send_command(ShellCommand::SyncStatus {
                     attach: vm.attach_status.clone(),

@@ -3,6 +3,7 @@ use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,6 +22,7 @@ use crate::win32::monitor::MonitorInfo;
 
 const MAX_LOG_FILES_IN_ZIP: usize = 3;
 const MAX_SINGLE_LOG_BYTES: usize = 5 * 1024 * 1024;
+static EXPORT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const APP_NAME: &str = "APBU First Officer";
 pub const APP_ID: &str = "APBUFirstOfficer.App";
@@ -149,11 +151,13 @@ pub fn sanitize_text(input: &str) -> String {
     }
 
     // 4. Scrub remaining drive-letter prefixes, UNC shares (`\\host\share`), process/thread/
-    //    memory identifiers (`pid=`, `tid=`, `base=0x…`, `process 1234`), and IPv4 addresses.
+    //    memory identifiers (`pid=`, `tid=`, `base=0x…`, `process 1234`), IPv4 addresses, and
+    //    unkeyed hex pointers/addresses (e.g. panic backtraces or `at 0x...`).
     let out = scrub_drive_prefixes(&out);
     let out = scrub_unc_prefixes(&out);
     let out = scrub_keyed_ids(&out);
-    scrub_ipv4(&out)
+    let out = scrub_ipv4(&out);
+    scrub_bare_hex(&out)
 }
 
 /// Structured identifier keys (`pid=41572`, `tid=23852`, `base=0x7ff6…`, `chosen_addr=0x…`,
@@ -443,7 +447,36 @@ fn scrub_ipv4(input: &str) -> String {
     }
     out
 }
-/// and process creation timestamps are never exported in diagnostics ZIPs.
+fn scrub_bare_hex(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'0' && matches!(bytes.get(i + 1), Some(b'x' | b'X')) {
+            let prev_ok =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            let hex_len = j - (i + 2);
+            let next_ok =
+                j == bytes.len() || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_');
+            if prev_ok && next_ok && hex_len >= 6 {
+                out.push_str("<HEX>");
+                i = j;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Strips the `by_pid` table from `scan_cache.json` so PIDs and process creation timestamps
+/// are never exported in diagnostics ZIPs.
 fn strip_by_pid_from_json(raw: &str) -> Option<String> {
     let bytes = raw.as_bytes();
     let mut i = skip_ws(bytes, 0);
@@ -683,12 +716,9 @@ pub fn export_diagnostics_zip(
         .filter(|d| d.is_dir())
         .unwrap_or_else(|| paths.local_data_dir.join("exports"));
     fs::create_dir_all(&export_dir)
-        .with_context(|| format!("failed to create export directory {}", export_dir.display()))?;
+        .map_err(|err| anyhow::anyhow!("failed to create export directory: {}", sanitize_text(&err.to_string())))?;
 
-    let stamp = timestamp_compact();
-    let zip_path = export_dir.join(format!("APBU-First-Officer_Diagnostics_{stamp}.zip"));
-    let file = File::create(&zip_path)
-        .with_context(|| format!("failed to create {}", zip_path.display()))?;
+    let (file, zip_path, file_name) = create_unique_export_file(&export_dir)?;
     let mut zip = zip::ZipWriter::new(file);
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
@@ -752,8 +782,34 @@ pub fn export_diagnostics_zip(
     }
 
     zip.finish().context("failed to finalize diagnostics zip")?;
-    tracing::info!(path = %zip_path.display(), "exported diagnostics zip");
+    tracing::info!(file = %file_name, "exported diagnostics zip");
     Ok(zip_path)
+}
+
+fn create_unique_export_file(export_dir: &Path) -> Result<(File, PathBuf, String)> {
+    let stamp = timestamp_compact_ms();
+    for attempt in 0..32u64 {
+        let file_name = if attempt == 0 {
+            format!("APBU-First-Officer_Diagnostics_{stamp}.zip")
+        } else {
+            let seq = EXPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+            format!("APBU-First-Officer_Diagnostics_{stamp}_{seq}.zip")
+        };
+        let path = export_dir.join(&file_name);
+        match File::create_new(&path) {
+            Ok(file) => return Ok((file, path, file_name)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(anyhow::anyhow!(
+                    "failed to create diagnostics archive: {}",
+                    sanitize_text(&err.to_string())
+                ));
+            }
+        }
+    }
+    Err(anyhow::anyhow!(
+        "failed to allocate unique diagnostics archive filename"
+    ))
 }
 
 /// Reveals a file in Windows Explorer (`explorer.exe /select,"<path>"`) preserving quotes
@@ -794,12 +850,13 @@ fn read_tail_utf8_lossy(path: &Path, max_bytes: usize) -> Result<String> {
     }
 }
 
-/// Pure-Rust UTC-like compact timestamp `YYYYMMDD_HHMMSS` without adding `chrono`.
-fn timestamp_compact() -> String {
-    let secs = SystemTime::now()
+/// Pure-Rust UTC-like compact timestamp `YYYYMMDD_HHMMSS_mmm` without adding `chrono`.
+fn timestamp_compact_ms() -> String {
+    let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .unwrap_or_default();
+    let secs = dur.as_secs();
+    let ms = dur.subsec_millis();
     // Howard Hinnant civil-from-days algorithm
     let days = (secs / 86_400) as i64;
     let sod = secs % 86_400;
@@ -817,7 +874,7 @@ fn timestamp_compact() -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}{m:02}{d:02}_{hh:02}{mm:02}{ss:02}")
+    format!("{year:04}{m:02}{d:02}_{hh:02}{mm:02}{ss:02}_{ms:03}")
 }
 
 #[cfg(test)]
@@ -879,6 +936,25 @@ mod tests {
             "<USERNAME>",
         );
         assert_eq!(out, "<USERNAME> alicex malice <USERNAME> (<USERNAME>)");
+    }
+
+    #[test]
+    fn sanitize_text_scrubs_bare_hex_addresses_and_unique_export_files_do_not_collide() {
+        let bt = "0: 0x00007ff61234abcd at 0x7FF600001000 (short 0x10 stays)";
+        let out = sanitize_text(bt);
+        assert!(!out.contains("7ff61234abcd"), "{out}");
+        assert!(!out.contains("7FF600001000"), "{out}");
+        assert!(out.contains("0: <HEX> at <HEX>"), "{out}");
+        assert!(out.contains("0x10"), "{out}");
+
+        let tmp = std::env::temp_dir().join(format!("apbu_diag_unique_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let (_, p1, n1) = create_unique_export_file(&tmp).expect("first file");
+        let (_, p2, n2) = create_unique_export_file(&tmp).expect("second file");
+        assert_ne!(p1, p2);
+        assert_ne!(n1, n2);
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

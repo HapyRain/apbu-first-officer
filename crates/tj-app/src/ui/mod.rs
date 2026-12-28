@@ -2,6 +2,7 @@ pub mod controls;
 pub mod fonts;
 pub mod hotkey_capture;
 pub mod hud;
+pub mod i18n;
 pub mod icons;
 pub mod onboarding;
 pub mod settings;
@@ -38,10 +39,6 @@ const UNSUPPORTED_BANNER_DURATION: Duration = Duration::from_secs(10);
 /// How long a caption pill lingers after its audio clip finished playing.
 const CAPTION_HOLD_TAIL: Duration = Duration::from_millis(700);
 
-/// Canonical user-facing guidance for `AttachStatus::AccessDenied` (Settings hero, tray, README).
-pub const ACCESS_DENIED_GUIDANCE: &str =
-    "游戏以管理员身份运行，而本程序以普通权限（asInvoker）启动。请优先以普通权限重启游戏/Steam；若无法重启，也可右键以管理员身份运行 APBU First Officer。";
-
 /// Shared wake handle used by `T2` and `T5` to wake the Root HUD safely via `SW_SHOWNOACTIVATE`.
 #[derive(Clone)]
 pub struct AppUiWake {
@@ -69,7 +66,7 @@ impl AppUiWake {
             notify_tx,
             settings_open,
             onboarding_open,
-            hud_visible_state: Arc::new(AtomicBool::new(true)),
+            hud_visible_state: Arc::new(AtomicBool::new(false)),
             config_dirty: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -169,11 +166,15 @@ struct CaptionFollow {
 fn resolve_caption_pill(
     vm: &UiViewModel,
     audio: &AudioStatus,
+    lang: tj_core::UiLanguage,
     now: Instant,
     st: &mut CaptionFollow,
 ) -> Option<CaptionPill> {
-    // 1. Follow the real audio playback state.
-    if !vm.muted {
+    let lang_matches_pack =
+        (audio.active_pack == tj_core::VoicePackId::ProNavEn) == lang.is_en();
+
+    // 1. Follow the real audio playback state (only when active pack matches HUD language).
+    if !vm.muted && lang_matches_pack {
         if let Some(np) = audio.now_playing.as_ref() {
             let pill = CaptionPill {
                 text: np.caption.to_string(),
@@ -200,7 +201,7 @@ fn resolve_caption_pill(
     }
 
     // 2. Tail grace after playback ended (refreshed every frame while the clip was playing).
-    if !vm.muted {
+    if !vm.muted && lang_matches_pack {
         if let Some((pill, until)) = st.hold.as_ref() {
             if now < *until {
                 return Some(pill.clone());
@@ -273,6 +274,7 @@ pub struct ApbuFirstOfficerApp {
     // P5/B1 caches
     cfg_cache: tj_core::UserConfig,
     cfg_rev: u64,
+    last_lang: tj_core::UiLanguage,
     caption_follow: CaptionFollow,
 }
 
@@ -403,6 +405,7 @@ impl ApbuFirstOfficerApp {
             drag: HudDragState::default(),
             is_replay,
             cfg_rev: store_rev,
+            last_lang: cfg.general.language,
             cfg_cache: cfg,
             caption_follow: CaptionFollow::default(),
         }
@@ -455,7 +458,12 @@ impl ApbuFirstOfficerApp {
                     let paths = self.paths.clone();
                     let gl_renderer = self.gl_renderer.clone();
                     let store = self.store.clone();
-                    self.toast = Some(make_toast("正在后台导出诊断包…"));
+                    let lang = self.cfg_cache.general.language;
+                    self.toast = Some(make_toast(i18n::tr(
+                        lang,
+                        "正在后台导出诊断包…",
+                        "Exporting diagnostics bundle…",
+                    )));
                     let spawn_res = std::thread::Builder::new()
                         .name("tj-diag-export".to_string())
                         .spawn(move || {
@@ -468,20 +476,37 @@ impl ApbuFirstOfficerApp {
                             ) {
                                 Ok(zip_path) => {
                                     reveal_in_explorer(&zip_path);
+                                    let file_name = zip_path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| "diagnostics.zip".to_string());
                                     store.notify_ui(UiNotify::Toast {
-                                        message: format!("已导出诊断包：{}", zip_path.display()),
+                                        message: if lang.is_en() {
+                                            format!("Diagnostics exported: {file_name}")
+                                        } else {
+                                            format!("已导出诊断包：{file_name}")
+                                        },
                                     });
                                 }
                                 Err(err) => {
                                     tracing::error!(%err, "failed to export diagnostics zip from tray");
                                     store.notify_ui(UiNotify::Toast {
-                                        message: "导出诊断包失败，请查看日志".to_string(),
+                                        message: i18n::tr(
+                                            lang,
+                                            "导出诊断包失败，请查看日志",
+                                            "Diagnostics export failed — check log",
+                                        )
+                                        .to_string(),
                                     });
                                 }
                             }
                         });
                     if spawn_res.is_err() {
-                        self.toast = Some(make_toast("导出诊断包失败，请查看日志"));
+                        self.toast = Some(make_toast(i18n::tr(
+                            lang,
+                            "导出诊断包失败，请查看日志",
+                            "Diagnostics export failed — check log",
+                        )));
                     }
                 }
                 ShellAction::RequestQuit => {
@@ -581,12 +606,23 @@ impl eframe::App for ApbuFirstOfficerApp {
             self.cfg_rev = rev;
         }
         let cfg = self.cfg_cache.clone();
+        if cfg.general.language != self.last_lang {
+            self.last_lang = cfg.general.language;
+            self.caption_follow.hold = None;
+            self.caption_follow.played_estimate = None;
+        }
         self.sync_physical_size_if_needed(ctx, &cfg);
 
         let mut vm = self.view_model.read().unwrap_or_else(|e| e.into_inner()).clone();
         let audio_status = self.audio.status();
         // B1: caption pill follows the real audio playback (falls back to T2's estimate when muted).
-        vm.caption_pill = resolve_caption_pill(&vm, &audio_status, now, &mut self.caption_follow);
+        vm.caption_pill = resolve_caption_pill(
+            &vm,
+            &audio_status,
+            cfg.general.language,
+            now,
+            &mut self.caption_follow,
+        );
 
         // Track UnsupportedVersion 10s HUD notice
         let unsupported_banner_active = if matches!(vm.attach_status, AttachStatus::UnsupportedVersion { .. }) {
@@ -698,7 +734,11 @@ impl eframe::App for ApbuFirstOfficerApp {
                         }
                         HudAction::LockNow => {
                             self.store.set_hud_locked(true);
-                            self.toast = Some(make_toast("已锁定点击穿透"));
+                            self.toast = Some(make_toast(i18n::tr(
+                                cfg.general.language,
+                                "已锁定点击穿透",
+                                "HUD locked (click-through)",
+                            )));
                         }
                     }
                 });
@@ -738,8 +778,13 @@ impl eframe::App for ApbuFirstOfficerApp {
             let state_arc = Arc::clone(&self.settings_state);
             let onb_state_arc = Arc::clone(&self.onboarding_state);
 
+            let settings_title = if cfg.general.language.is_en() {
+                format!("APBU First Officer Settings · v{}", env!("CARGO_PKG_VERSION"))
+            } else {
+                format!("APBU First Officer 设置 · v{}", env!("CARGO_PKG_VERSION"))
+            };
             let settings_builder = ViewportBuilder::default()
-                .with_title(format!("APBU First Officer 设置 · v{}", env!("CARGO_PKG_VERSION")))
+                .with_title(settings_title)
                 .with_inner_size([920.0, 660.0])
                 .with_min_inner_size([800.0, 560.0])
                 .with_transparent(false)
@@ -797,8 +842,13 @@ impl eframe::App for ApbuFirstOfficerApp {
             let quit_signal = Arc::clone(&self.pending_quit);
             let state_arc = Arc::clone(&self.onboarding_state);
 
+            let onboarding_title = i18n::tr(
+                cfg.general.language,
+                "欢迎使用 APBU First Officer · 首次运行引导",
+                "Welcome to APBU First Officer · Setup",
+            );
             let onboarding_builder = ViewportBuilder::default()
-                .with_title("欢迎使用 APBU First Officer · 首次运行引导")
+                .with_title(onboarding_title)
                 .with_inner_size([760.0, 560.0])
                 .with_resizable(false)
                 .with_transparent(false)
@@ -931,8 +981,9 @@ mod tests {
             ..AudioStatus::default()
         };
         let mut follow = CaptionFollow::default();
+        let zh = tj_core::UiLanguage::ZhCn;
 
-        let shown = resolve_caption_pill(&vm, &audio, now, &mut follow)
+        let shown = resolve_caption_pill(&vm, &audio, zh, now, &mut follow)
             .expect("the actually playing clip must show its caption");
         assert_eq!(shown.text, "近地警告 · 立即拉起！");
         assert_eq!(shown.priority, Priority::P0Critical);
@@ -941,13 +992,14 @@ mod tests {
 
         // Still playing 7.5 s later: caption stays (well past the 4 s estimate).
         let late = now + Duration::from_millis(7_500);
-        assert!(resolve_caption_pill(&vm, &audio, late, &mut follow).is_some());
+        assert!(resolve_caption_pill(&vm, &audio, zh, late, &mut follow).is_some());
 
         // Playback ended: held for the 700 ms fade tail, then gone.
         audio.now_playing = None;
         assert!(resolve_caption_pill(
             &vm,
             &audio,
+            zh,
             late + Duration::from_millis(500),
             &mut follow
         )
@@ -955,6 +1007,7 @@ mod tests {
         assert!(resolve_caption_pill(
             &vm,
             &audio,
+            zh,
             late + Duration::from_millis(701),
             &mut follow
         )
@@ -978,7 +1031,7 @@ mod tests {
             ..AudioStatus::default()
         };
         let mut follow = CaptionFollow::default();
-        let shown = resolve_caption_pill(&vm, &audio, now, &mut follow).unwrap();
+        let shown = resolve_caption_pill(&vm, &audio, tj_core::UiLanguage::ZhCn, now, &mut follow).unwrap();
         assert_eq!(shown.text, "近地警告 · 立即拉起！");
         assert_eq!(shown.clip_id, ClipId::GpwsPullUp);
     }
@@ -997,13 +1050,15 @@ mod tests {
             ..AudioStatus::default()
         };
         let mut follow = CaptionFollow::default();
+        let zh = tj_core::UiLanguage::ZhCn;
 
-        let shown = resolve_caption_pill(&vm, &audio, now, &mut follow).unwrap();
+        let shown = resolve_caption_pill(&vm, &audio, zh, now, &mut follow).unwrap();
         assert_eq!(shown.text, "静音字幕");
         // est clock = 10_000 + elapsed: 3.9 s later still valid, 4.1 s later expired.
         assert!(resolve_caption_pill(
             &vm,
             &audio,
+            zh,
             now + Duration::from_millis(3_900),
             &mut follow
         )
@@ -1011,6 +1066,7 @@ mod tests {
         assert!(resolve_caption_pill(
             &vm,
             &audio,
+            zh,
             now + Duration::from_millis(4_100),
             &mut follow
         )
@@ -1022,6 +1078,7 @@ mod tests {
         let shown = resolve_caption_pill(
             &vm,
             &audio,
+            zh,
             now + Duration::from_millis(4_200),
             &mut follow,
         )
@@ -1049,8 +1106,9 @@ mod tests {
             ..AudioStatus::default()
         };
         let mut follow = CaptionFollow::default();
+        let zh = tj_core::UiLanguage::ZhCn;
         assert_eq!(
-            resolve_caption_pill(&vm, &audio, now, &mut follow)
+            resolve_caption_pill(&vm, &audio, zh, now, &mut follow)
                 .unwrap()
                 .text,
             "前方约 1.5 km 准备右转"
@@ -1059,6 +1117,7 @@ mod tests {
         assert!(resolve_caption_pill(
             &vm,
             &audio,
+            zh,
             now + Duration::from_millis(1_900),
             &mut follow
         )
@@ -1069,6 +1128,7 @@ mod tests {
         assert!(resolve_caption_pill(
             &vm,
             &audio,
+            zh,
             now + Duration::from_millis(2_400),
             &mut follow
         )
@@ -1076,6 +1136,7 @@ mod tests {
         assert!(resolve_caption_pill(
             &vm,
             &audio,
+            zh,
             now + Duration::from_millis(2_601),
             &mut follow
         )
@@ -1085,6 +1146,7 @@ mod tests {
         assert!(resolve_caption_pill(
             &vm,
             &audio,
+            zh,
             now + Duration::from_millis(3_000),
             &mut follow
         )
@@ -1093,7 +1155,7 @@ mod tests {
         // A genuinely new caption still shows through the estimate fallback.
         vm.caption_pill = Some(pill("前方左转", ClipId::NavUpcomingTurnLeft, 7_000));
         assert_eq!(
-            resolve_caption_pill(&vm, &audio, now + Duration::from_millis(3_100), &mut follow)
+            resolve_caption_pill(&vm, &audio, zh, now + Duration::from_millis(3_100), &mut follow)
                 .unwrap()
                 .text,
             "前方左转"
@@ -1103,10 +1165,38 @@ mod tests {
         vm.muted = true;
         vm.caption_pill = Some(pill("静音字幕", ClipId::NavRem40km, 8_000));
         assert_eq!(
-            resolve_caption_pill(&vm, &audio, now + Duration::from_millis(3_200), &mut follow)
+            resolve_caption_pill(&vm, &audio, zh, now + Duration::from_millis(3_200), &mut follow)
                 .unwrap()
                 .text,
             "静音字幕"
+        );
+    }
+
+    #[test]
+    fn mismatched_pack_language_hides_stale_now_playing_caption() {
+        let now = Instant::now();
+        let vm = test_vm(false, 1_000, None);
+        let mut audio = AudioStatus {
+            active_pack: tj_core::VoicePackId::ProNav,
+            now_playing: Some(now_playing(ClipId::GpwsPullUp, "近地警告", 3_000)),
+            ..AudioStatus::default()
+        };
+        let mut follow = CaptionFollow::default();
+        assert!(resolve_caption_pill(
+            &vm,
+            &audio,
+            tj_core::UiLanguage::EnUs,
+            now,
+            &mut follow
+        )
+        .is_none());
+        audio.active_pack = tj_core::VoicePackId::ProNavEn;
+        audio.now_playing = Some(now_playing(ClipId::GpwsPullUp, "PULL UP", 3_000));
+        assert_eq!(
+            resolve_caption_pill(&vm, &audio, tj_core::UiLanguage::EnUs, now, &mut follow)
+                .unwrap()
+                .text,
+            "PULL UP"
         );
     }
 

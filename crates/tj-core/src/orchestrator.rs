@@ -9,15 +9,17 @@ use crate::detectors::{
 use crate::model::{
     ApproachPlanKind, DomainEvent, DoorId, EngineSide, EngineStepOutput, GuidanceTier,
     OffRouteSeverity, Priority, RoleMode, SessionMode, SpeedAdvisoryKind, TurnDirection,
-    VoiceRequest,
+    UiLanguage, VoiceRequest,
 };
 use crate::nav::{is_final_approach_mute, severity_rank, NavTracker};
 use crate::snapshot::{FlightFlags, FlightPhase, GameSnapshot, HazardKind, WeatherKind};
 use crate::source::{AttachStatus, ReplayViewStatus, SourceEvent};
 use crate::speech_tokens::{
-    round_half_km, tokens_cruise_speed_periodic, tokens_cruise_speed_too_fast,
+    airport_name_en, airport_name_zh, round_100_m, round_half_km, takeoff_difficulty_code,
+    takeoff_difficulty_label_en, tokens_cruise_speed_periodic, tokens_cruise_speed_too_fast,
     tokens_cruise_speed_too_slow, tokens_pre_approach_descend, tokens_pre_approach_slow_down,
-    tokens_upcoming_ridge, tokens_upcoming_turn, tokens_upcoming_weather, SpeechToken,
+    tokens_takeoff_briefing, tokens_upcoming_ridge, tokens_upcoming_turn, tokens_upcoming_weather,
+    SpeechToken,
 };
 use crate::ui_contract::{
     ActiveAlertLamp, AlertIconKind, CaptionPill, ChecklistDots, EngineDiagnostics, NavViewModel,
@@ -197,19 +199,82 @@ impl CopilotEngine {
         self.role = RoleMode::Standby;
     }
 
+    /// Applies an updated [`UserConfig`] immediately (e.g. while paused in replay or between
+    /// telemetry snapshots) so `view_model()` reflects new language/tier/pack/mute settings at once.
+    pub fn apply_config(&mut self, config: &UserConfig) {
+        if self.last_config != *config {
+            let lang_changed = self.last_config.general.language != config.general.language;
+            self.last_config = config.clone();
+            if lang_changed {
+                self.caption_pill = None;
+            }
+            let is_en = config.general.language == UiLanguage::EnUs;
+            for lamp in &mut self.active_alerts {
+                lamp.label = match lamp.key.as_str() {
+                    "gpws" => if is_en { "GPWS" } else { "近地" },
+                    "stall" => if is_en { "STALL" } else { "失速" },
+                    "fire" => if is_en { "FIRE" } else { "火情" },
+                    "kitchen_fire" => if is_en { "KITCH FIRE" } else { "厨房火" },
+                    "breach" => if is_en { "BRCH" } else { "失压" },
+                    "power" => if is_en { "PWR" } else { "跳闸" },
+                    "ice" => if is_en { "ICE" } else { "结冰" },
+                    "engine" => {
+                        let (eng0, eng1) = self.systems.failed_engines();
+                        match (eng0, eng1, is_en) {
+                            (true, true, true) => "ENG L+R",
+                            (true, true, false) => "双发",
+                            (true, false, true) => "ENG L",
+                            (true, false, false) => "左发",
+                            (_, _, true) => "ENG R",
+                            (_, _, false) => "右发",
+                        }
+                    }
+                    "threat" => {
+                        let is_birds = lamp.icon == AlertIconKind::BirdThreat;
+                        match (is_birds, is_en) {
+                            (true, true) => "BIRD",
+                            (true, false) => "鸟群",
+                            (false, true) => "THRT",
+                            (false, false) => "威胁",
+                        }
+                    }
+                    _ => continue,
+                }
+                .to_owned();
+            }
+        }
+    }
+
     /// Processes a single [`SourceEvent`] under the active [`UserConfig`].
     pub fn process_event(&mut self, event: SourceEvent, config: &UserConfig) -> EngineStepOutput {
-        // Snapshots arrive at 10 Hz with the same config most of the time: only clone when the
-        // config actually changed instead of allocating fresh Strings on every event.
-        if self.last_config != *config {
-            self.last_config = config.clone();
-        }
+        // Snapshots arrive at 10 Hz with the same config most of the time: delegate to
+        // `apply_config` so language flips also clear stale captions and retranslate alert lamps.
+        self.apply_config(config);
         self.last_domain_events.clear();
         let mut step = EngineStepOutput::default();
 
         match event {
             SourceEvent::AttachStatus(status) => {
                 self.is_replay = matches!(status, AttachStatus::Replay { .. });
+                let lost_connection = matches!(
+                    status,
+                    AttachStatus::Disconnected { .. }
+                        | AttachStatus::Searching
+                        | AttachStatus::AccessDenied { .. }
+                        | AttachStatus::UnsupportedVersion { .. }
+                );
+                if lost_connection {
+                    let had_live_state = !self.active_alerts.is_empty()
+                        || self.caption_pill.is_some()
+                        || self.last_telemetry.is_some()
+                        || self.role != RoleMode::Standby;
+                    self.reset_world(self.world_epoch);
+                    self.phase = FlightPhase::Lobby;
+                    self.crew_count = 0;
+                    if had_live_state {
+                        step.clear_audio_queue = Some(true);
+                    }
+                }
                 self.attach_status = status;
                 return step;
             }
@@ -557,7 +622,74 @@ impl CopilotEngine {
                 self.try_emit_clip(ClipId::PreTakeoffReady, "pre_takeoff_ready", config, now_ms, step);
             }
             DomainEvent::TakeoffStarted => {
-                self.try_emit_clip(ClipId::TakeoffStarted, "takeoff_started", config, now_ms, step);
+                // Emit the higher-priority briefing instead of TakeoffStarted when present so
+                // the HUD caption and spoken audio never start out of order.
+                let briefing_emitted = if let Some(contract) = snap.contract.as_ref() {
+                    let dominant_weather = dominant_contract_weather(&contract.weather_cells);
+                    let has_ridge = contract.ridge_x.is_some_and(|x| x > 500.0)
+                        && contract.ridge_alt.is_some_and(|a| a > 80.0);
+                    let (diff_code, diff_label) = takeoff_difficulty_code(
+                        dominant_weather,
+                        has_ridge,
+                        contract.is_night,
+                        contract.danger,
+                    );
+                    let biome = contract.biome;
+                    let dist_km = contract.distance_km;
+                    let danger = contract.danger;
+                    let is_night = contract.is_night;
+                    let is_en = config.general.language == UiLanguage::EnUs;
+                    self.try_emit_clip_dynamic(
+                        ClipId::TakeoffMapBriefing,
+                        "takeoff_map_briefing",
+                        || {
+                            let caption = if is_en {
+                                let diff_en = takeoff_difficulty_label_en(diff_code);
+                                match airport_name_en(biome) {
+                                    Some(name) => format!(
+                                        "TKOF · {name} · {dist_km:.0} km · {diff_en} · RSK {danger}"
+                                    ),
+                                    None => format!(
+                                        "TKOF · {dist_km:.0} km · {diff_en} · RSK {danger}"
+                                    ),
+                                }
+                            } else {
+                                match airport_name_zh(biome) {
+                                    Some(name) => format!(
+                                        "起飞简报 · {name} · {dist_km:.0} km · {diff_label} · 危险度 {danger}"
+                                    ),
+                                    None => format!(
+                                        "起飞简报 · {dist_km:.0} km · {diff_label} · 危险度 {danger}"
+                                    ),
+                                }
+                            };
+                            let tokens = tokens_takeoff_briefing(
+                                biome,
+                                dominant_weather,
+                                has_ridge,
+                                is_night,
+                                danger,
+                            );
+                            (caption, tokens)
+                        },
+                        config,
+                        now_ms,
+                        step,
+                    )
+                } else {
+                    false
+                };
+                if briefing_emitted {
+                    self.latched_keys.insert("takeoff_started".to_owned());
+                } else {
+                    self.try_emit_clip(
+                        ClipId::TakeoffStarted,
+                        "takeoff_started",
+                        config,
+                        now_ms,
+                        step,
+                    );
+                }
             }
             DomainEvent::Airborne { .. } => {
                 self.try_emit_clip(ClipId::TakeoffAirborne, "takeoff_airborne", config, now_ms, step);
@@ -659,17 +791,23 @@ impl CopilotEngine {
                 };
                 // Caption and speech use the same 0.5 km-rounded distance spoken by the tokens.
                 let shown_km = round_half_km(*dist_km);
+                let is_en = config.general.language == UiLanguage::EnUs;
                 self.try_emit_clip_dynamic(
                     clip,
                     "nav_upcoming_turn",
                     || {
-                        (
+                        let caption = if is_en {
+                            format!(
+                                "In {shown_km:.1} km · Turn {}",
+                                if left { "LEFT" } else { "RIGHT" }
+                            )
+                        } else {
                             format!(
                                 "前方约 {shown_km:.1} km 准备{}",
                                 if left { "左转" } else { "右转" }
-                            ),
-                            tokens_upcoming_turn(shown_km, left),
-                        )
+                            )
+                        };
+                        (caption, tokens_upcoming_turn(shown_km, left))
                     },
                     config,
                     now_ms,
@@ -682,18 +820,21 @@ impl CopilotEngine {
                 recommended_alt_m,
                 ..
             } => {
-                let target = recommended_alt_m.clamp(0.0, 9999.0).round() as u32;
-                let cur = current_alt_m.clamp(0.0, 9999.0).round() as u32;
+                let target = round_100_m(*recommended_alt_m).clamp(500, 2000);
+                let cur = round_100_m(*current_alt_m).clamp(200, 1800);
+                let is_en = config.general.language == UiLanguage::EnUs;
                 self.try_emit_clip_dynamic(
                     ClipId::NavUpcomingRidgeClimb,
                     "nav_upcoming_ridge",
                     || {
-                        (
+                        let caption = if is_en {
+                            format!("Ridge {dist_km:.1} km · Climb to {target}m (cur ~{cur}m)")
+                        } else {
                             format!(
-                                "前方 {dist_km:.1} km 山脊 · 建议拉升至 {target}m（当前 {cur}m）"
-                            ),
-                            tokens_upcoming_ridge(target, cur),
-                        )
+                                "前方 {dist_km:.1} km 山脊 · 建议拉升至 {target}m（当前约 {cur}m）"
+                            )
+                        };
+                        (caption, tokens_upcoming_ridge(target, cur))
                     },
                     config,
                     now_ms,
@@ -701,21 +842,31 @@ impl CopilotEngine {
                 );
             }
             DomainEvent::UpcomingWeatherCellAhead { dist_km, kind, .. } => {
-                let (clip, label) = match kind {
-                    WeatherKind::Storm => (ClipId::NavUpcomingWeatherStorm, "雷暴区"),
-                    WeatherKind::Ice => (ClipId::NavUpcomingWeatherIce, "结冰区"),
-                    WeatherKind::Turbulence => (ClipId::NavUpcomingWeatherTurbulence, "强湍流区"),
-                    WeatherKind::AirPockets => (ClipId::NavUpcomingWeatherAirPockets, "气穴区"),
+                let (clip, label, label_en) = match kind {
+                    WeatherKind::Storm => (ClipId::NavUpcomingWeatherStorm, "雷暴区", "STRM"),
+                    WeatherKind::Ice => (ClipId::NavUpcomingWeatherIce, "结冰区", "ICE"),
+                    WeatherKind::Turbulence => {
+                        (ClipId::NavUpcomingWeatherTurbulence, "强湍流区", "TURB")
+                    }
+                    WeatherKind::AirPockets => {
+                        (ClipId::NavUpcomingWeatherAirPockets, "气穴区", "AIR PKT")
+                    }
                     WeatherKind::Clear => return,
                 };
                 let shown_km = round_half_km(*dist_km);
                 let kind = *kind;
+                let is_en = config.general.language == UiLanguage::EnUs;
                 self.try_emit_clip_dynamic(
                     clip,
                     "nav_upcoming_weather",
                     || {
+                        let caption = if is_en {
+                            format!("{shown_km:.1} km · {label_en} ahead")
+                        } else {
+                            format!("前方 {shown_km:.1} km {label} · 请提前规划")
+                        };
                         (
-                            format!("前方 {shown_km:.1} km {label} · 请提前规划"),
+                            caption,
                             tokens_upcoming_weather(shown_km, kind).unwrap_or_default(),
                         )
                     },
@@ -725,104 +876,122 @@ impl CopilotEngine {
                 );
             }
             DomainEvent::CruiseSpeedAdvisory {
-                current_mps,
-                suggested_mps,
+                current_kmh,
+                suggested_kmh,
                 alt_m,
                 kind,
-            } => match kind {
-                SpeedAdvisoryKind::PeriodicNormal => {
-                    // Never interrupt active cabin/flight emergencies with routine cruise chatter.
-                    if !self.active_alerts.is_empty() {
-                        return;
+            } => {
+                let is_en = config.general.language == UiLanguage::EnUs;
+                match kind {
+                    SpeedAdvisoryKind::PeriodicNormal => {
+                        // Never interrupt active cabin/flight emergencies with routine cruise chatter.
+                        if !self.active_alerts.is_empty() {
+                            return;
+                        }
+                        let (cur, alt) = ((*current_kmh as u32).clamp(250, 500), *alt_m);
+                        self.try_emit_clip_dynamic(
+                            ClipId::CruiseSpeedPeriodic,
+                            "cruise_speed_periodic",
+                            || {
+                                let caption = if is_en {
+                                    format!("Cruise OK · ~{cur} km/h · ALT {alt}m")
+                                } else {
+                                    format!("巡航正常 · 当前时速约 {cur} km/h · 高度 {alt}m")
+                                };
+                                (caption, tokens_cruise_speed_periodic(cur))
+                            },
+                            config,
+                            now_ms,
+                            step,
+                        );
                     }
-                    let (cur, alt) = (*current_mps as u32, *alt_m);
-                    self.try_emit_clip_dynamic(
-                        ClipId::CruiseSpeedPeriodic,
-                        "cruise_speed_periodic",
-                        || {
-                            (
-                                format!("巡航正常 · 当前空速 {cur} m/s · 高度 {alt}m"),
-                                tokens_cruise_speed_periodic(cur),
-                            )
-                        },
-                        config,
-                        now_ms,
-                        step,
-                    );
+                    SpeedAdvisoryKind::TooFast => {
+                        let (cur, sug) =
+                            ((*current_kmh as u32).clamp(500, 600), *suggested_kmh as u32);
+                        self.try_emit_clip_dynamic(
+                            ClipId::CruiseSpeedTooFast,
+                            "cruise_speed_too_fast",
+                            || {
+                                let caption = if is_en {
+                                    format!("Too fast ~{cur} km/h · Cruise {sug} km/h")
+                                } else {
+                                    format!("当前时速约 {cur} km/h 偏快 · 建议巡航 {sug} km/h")
+                                };
+                                (caption, tokens_cruise_speed_too_fast(cur))
+                            },
+                            config,
+                            now_ms,
+                            step,
+                        );
+                    }
+                    SpeedAdvisoryKind::TooSlow => {
+                        let (cur, sug) =
+                            ((*current_kmh as u32).clamp(180, 240), *suggested_kmh as u32);
+                        self.try_emit_clip_dynamic(
+                            ClipId::CruiseSpeedTooSlow,
+                            "cruise_speed_too_slow",
+                            || {
+                                let caption = if is_en {
+                                    format!("Too slow ~{cur} km/h · Target {sug} km/h")
+                                } else {
+                                    format!("当前时速约 {cur} km/h 偏低 · 建议提速至 {sug} km/h")
+                                };
+                                (caption, tokens_cruise_speed_too_slow(cur))
+                            },
+                            config,
+                            now_ms,
+                            step,
+                        );
+                    }
                 }
-                SpeedAdvisoryKind::TooFast => {
-                    let (cur, sug) = (*current_mps as u32, *suggested_mps as u32);
-                    self.try_emit_clip_dynamic(
-                        ClipId::CruiseSpeedTooFast,
-                        "cruise_speed_too_fast",
-                        || {
-                            (
-                                format!("当前空速 {cur} m/s 偏快 · 建议巡航 {sug} m/s"),
-                                tokens_cruise_speed_too_fast(cur, sug),
-                            )
-                        },
-                        config,
-                        now_ms,
-                        step,
-                    );
-                }
-                SpeedAdvisoryKind::TooSlow => {
-                    let (cur, sug) = (*current_mps as u32, *suggested_mps as u32);
-                    self.try_emit_clip_dynamic(
-                        ClipId::CruiseSpeedTooSlow,
-                        "cruise_speed_too_slow",
-                        || {
-                            (
-                                format!("当前空速 {cur} m/s 偏低 · 建议提速至 {sug} m/s"),
-                                tokens_cruise_speed_too_slow(cur, sug),
-                            )
-                        },
-                        config,
-                        now_ms,
-                        step,
-                    );
-                }
-            },
+            }
             DomainEvent::ApproachPlanAdvisory {
                 kind,
-                current_mps,
-                target_mps,
+                current_kmh,
+                target_kmh,
                 current_alt_m,
-            } => match kind {
-                ApproachPlanKind::PreSlowDown => {
-                    let (cur, target) = (*current_mps as u32, *target_mps as u32);
-                    self.try_emit_clip_dynamic(
-                        ClipId::ApproachPreSlowDown,
-                        "approach_pre_slow_down",
-                        || {
-                            (
-                                format!(
-                                    "即将进近 · 空速 {cur} m/s 偏快，建议减速至 {target} m/s"
-                                ),
-                                tokens_pre_approach_slow_down(cur, target),
-                            )
-                        },
-                        config,
-                        now_ms,
-                        step,
-                    );
-                }
-                ApproachPlanKind::PreDescend => {
-                    let alt = *current_alt_m as u32;
-                    self.try_emit_clip_dynamic(
-                        ClipId::ApproachPreDescend,
-                        "approach_pre_descend",
-                        || {
-                            (
-                                format!("即将进近 · 高度 {alt}m 偏高，请提前规划下降"),
-                                tokens_pre_approach_descend(alt),
-                            )
-                        },
-                        config,
-                        now_ms,
-                        step,
-                    );
-                }
+            } => {
+                let is_en = config.general.language == UiLanguage::EnUs;
+                match kind {
+                    ApproachPlanKind::PreSlowDown => {
+                        let (cur, target) =
+                            ((*current_kmh as u32).clamp(370, 600), *target_kmh as u32);
+                        self.try_emit_clip_dynamic(
+                            ClipId::ApproachPreSlowDown,
+                            "approach_pre_slow_down",
+                            || {
+                                let caption = if is_en {
+                                    format!("APP soon · ~{cur} km/h, slow to {target} km/h")
+                                } else {
+                                    format!(
+                                        "即将进近 · 时速约 {cur} km/h 偏快，建议减速至 {target} km/h"
+                                    )
+                                };
+                                (caption, tokens_pre_approach_slow_down(cur))
+                            },
+                            config,
+                            now_ms,
+                            step,
+                        );
+                    }
+                    ApproachPlanKind::PreDescend => {
+                        let alt = round_100_m(*current_alt_m as f32).clamp(1100, 2500);
+                        self.try_emit_clip_dynamic(
+                            ClipId::ApproachPreDescend,
+                            "approach_pre_descend",
+                            || {
+                                let caption = if is_en {
+                                    format!("APP soon · ALT ~{alt}m, plan descent")
+                                } else {
+                                    format!("即将进近 · 高度约 {alt}m，请提前规划下降")
+                                };
+                                (caption, tokens_pre_approach_descend(alt))
+                            },
+                            config,
+                            now_ms,
+                            step,
+                        );
+                    }
                 ApproachPlanKind::NightApproach => {
                     self.try_emit_clip(
                         ClipId::ApproachBriefNight,
@@ -840,6 +1009,7 @@ impl CopilotEngine {
                         now_ms,
                         step,
                     );
+                }
                 }
             },
             DomainEvent::HighThrottleSustained { .. } => {
@@ -1172,11 +1342,16 @@ impl CopilotEngine {
         else {
             return false;
         };
+        let caption = if config.general.language == UiLanguage::EnUs {
+            clip_id.caption_en()
+        } else {
+            policy.default_caption
+        };
         self.push_voice(
             policy,
             clip_id,
             event_key,
-            policy.default_caption.to_owned(),
+            caption.to_owned(),
             Vec::new(),
             now_ms,
             step,
@@ -1256,6 +1431,7 @@ impl CopilotEngine {
             event_key: Cow::Borrowed(event_key),
             created_at_ms: now_ms,
             spoken_tokens,
+            language: self.last_config.general.language,
         });
     }
 
@@ -1304,11 +1480,12 @@ impl CopilotEngine {
         });
 
         // Rebuild active alert lamps sorted by priority
+        let is_en = self.last_config.general.language == UiLanguage::EnUs;
         let mut lamps = Vec::new();
         if self.systems.is_gpws_active() {
             lamps.push(ActiveAlertLamp {
                 key: "gpws".into(),
-                label: "近地".into(),
+                label: if is_en { "GPWS" } else { "近地" }.into(),
                 severity: Priority::P0Critical,
                 icon: AlertIconKind::Gpws,
             });
@@ -1316,7 +1493,7 @@ impl CopilotEngine {
         if self.systems.is_stall_active() {
             lamps.push(ActiveAlertLamp {
                 key: "stall".into(),
-                label: "失速".into(),
+                label: if is_en { "STALL" } else { "失速" }.into(),
                 severity: Priority::P0Critical,
                 icon: AlertIconKind::Stall,
             });
@@ -1324,7 +1501,7 @@ impl CopilotEngine {
         if self.hazards.active_fire_count() > 0 {
             lamps.push(ActiveAlertLamp {
                 key: "fire".into(),
-                label: "火情".into(),
+                label: if is_en { "FIRE" } else { "火情" }.into(),
                 severity: Priority::P0Critical,
                 icon: AlertIconKind::Fire,
             });
@@ -1332,7 +1509,7 @@ impl CopilotEngine {
         if self.kitchen_fire.is_active() {
             lamps.push(ActiveAlertLamp {
                 key: "kitchen_fire".into(),
-                label: "厨房火".into(),
+                label: if is_en { "KITCH FIRE" } else { "厨房火" }.into(),
                 severity: Priority::P0Critical,
                 icon: AlertIconKind::Fire,
             });
@@ -1340,7 +1517,7 @@ impl CopilotEngine {
         if self.hazards.is_breach_active() {
             lamps.push(ActiveAlertLamp {
                 key: "breach".into(),
-                label: "失压".into(),
+                label: if is_en { "BRCH" } else { "失压" }.into(),
                 severity: Priority::P0Critical,
                 icon: AlertIconKind::Breach,
             });
@@ -1349,12 +1526,13 @@ impl CopilotEngine {
         if eng0_fail || eng1_fail {
             lamps.push(ActiveAlertLamp {
                 key: "engine".into(),
-                label: if eng0_fail && eng1_fail {
-                    "双发"
-                } else if eng0_fail {
-                    "左发"
-                } else {
-                    "右发"
+                label: match (eng0_fail, eng1_fail, is_en) {
+                    (true, true, true) => "ENG L+R",
+                    (true, true, false) => "双发",
+                    (true, false, true) => "ENG L",
+                    (true, false, false) => "左发",
+                    (_, _, true) => "ENG R",
+                    (_, _, false) => "右发",
                 }
                 .into(),
                 severity: Priority::P0Critical,
@@ -1364,7 +1542,7 @@ impl CopilotEngine {
         if self.systems.is_power_failed() {
             lamps.push(ActiveAlertLamp {
                 key: "power".into(),
-                label: "跳闸".into(),
+                label: if is_en { "PWR" } else { "跳闸" }.into(),
                 severity: Priority::P1High,
                 icon: AlertIconKind::Power,
             });
@@ -1372,7 +1550,7 @@ impl CopilotEngine {
         if self.hazards.is_icing_active() {
             lamps.push(ActiveAlertLamp {
                 key: "ice".into(),
-                label: "结冰".into(),
+                label: if is_en { "ICE" } else { "结冰" }.into(),
                 severity: Priority::P1High,
                 icon: AlertIconKind::Ice,
             });
@@ -1380,7 +1558,13 @@ impl CopilotEngine {
         if let Some(t) = nav_out.threat {
             lamps.push(ActiveAlertLamp {
                 key: "threat".into(),
-                label: if t.kind.is_birds() { "鸟群" } else { "威胁" }.into(),
+                label: match (t.kind.is_birds(), is_en) {
+                    (true, true) => "BIRD",
+                    (true, false) => "鸟群",
+                    (false, true) => "THRT",
+                    (false, false) => "威胁",
+                }
+                .into(),
                 severity: Priority::P1High,
                 icon: if t.kind.is_birds() {
                     AlertIconKind::BirdThreat
@@ -1461,7 +1645,8 @@ pub fn icon_for_clip(clip: ClipId) -> AlertIconKind {
         | ClipId::NavUpcomingTurnRight
         | ClipId::NavUpcomingRidgeClimb
         | ClipId::ApproachBriefNight
-        | ClipId::ApproachBriefHighDanger => AlertIconKind::Nav,
+        | ClipId::ApproachBriefHighDanger
+        | ClipId::TakeoffMapBriefing => AlertIconKind::Nav,
         ClipId::WeatherTurbulence
         | ClipId::WeatherStorm
         | ClipId::WeatherAirPockets
@@ -1479,5 +1664,193 @@ pub fn icon_for_clip(clip: ClipId) -> AlertIconKind {
         | ClipId::LandingTouchdownSmooth
         | ClipId::LandingCompleteArrived => AlertIconKind::CheckOk,
         _ => AlertIconKind::Info,
+    }
+}
+
+/// Picks the highest-severity significant weather cell on the contract route
+/// (`Storm > Ice > AirPockets > Turbulence`, ignoring `Clear` or `power < 0.15`).
+fn dominant_contract_weather(cells: &[crate::snapshot::WeatherCell]) -> Option<WeatherKind> {
+    let rank = |k: WeatherKind| match k {
+        WeatherKind::Storm => 4,
+        WeatherKind::Ice => 3,
+        WeatherKind::AirPockets => 2,
+        WeatherKind::Turbulence => 1,
+        WeatherKind::Clear => 0,
+    };
+    cells
+        .iter()
+        .filter(|c| c.power >= 0.15 && c.kind != WeatherKind::Clear)
+        .max_by_key(|c| rank(c.kind))
+        .map(|c| c.kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::{ContractInfo, GameSnapshot, SeatRef};
+    use crate::VoicePackId;
+
+    fn make_snap(ts: u64, phase: FlightPhase, contract: Option<ContractInfo>) -> GameSnapshot {
+        GameSnapshot {
+            seq: ts / 100,
+            world_epoch: 1,
+            captured_at_ms: ts,
+            phase,
+            phase_start: 0.0,
+            money: None,
+            quota: None,
+            quota_earned: None,
+            flights_left: None,
+            seats_taken: None,
+            gate_open: None,
+            contract,
+            flight: Some(crate::snapshot::FlightTelemetry {
+                x: Some(0.0),
+                y: Some(0.0),
+                alt: 0.0,
+                heading: 0.0,
+                ap_heading: None,
+                ap_altitude: None,
+                pitch: 0.0,
+                roll: 0.0,
+                speed: 0.0,
+                vs: 0.0,
+                throttle: 0.5,
+                fuel: 1.0,
+                hull: 100.0,
+                turb: None,
+                g_load: None,
+                g_feel: None,
+                ice_l: 0.0,
+                ice_r: 0.0,
+                yoke_x: None,
+                yoke_y: None,
+                dest_x: 120_000.0,
+                weather: WeatherKind::Clear,
+                weather_power: 0.0,
+                off_route: 0.0,
+                ap_trip_at: None,
+                flags: crate::snapshot::FlightFlags::empty(),
+            }),
+            local_seat: SeatRef::PilotSeat,
+            crew_count: 1,
+            crews: Vec::new(),
+            pax_telemetry_available: false,
+            stations: crate::snapshot::StationMap::default(),
+            hazards: Vec::new(),
+            threat: None,
+            window_broken: 0,
+            window_patched: 0,
+            birds_vec: None,
+            passengers: Vec::new(),
+            extinguishers_active: None,
+            active_extinguisher_charges: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn takeoff_briefing_replaces_takeoff_started_and_lang_switch_clears_caption_pill() {
+        let mut eng = CopilotEngine::new();
+        let mut cfg = UserConfig::default();
+        let contract = ContractInfo {
+            biome: 4,
+            distance_km: 120.0,
+            danger: 2,
+            seed: 42,
+            is_night: false,
+            ridge_x: None,
+            ridge_alt: None,
+            weather_cells: Vec::new(),
+            waypoints: Vec::new(),
+        };
+
+        // Prime boarding -> takeoff transition.
+        let _ = eng.process_event(
+            SourceEvent::Snapshot(make_snap(1_000, FlightPhase::Boarding, Some(contract.clone()))),
+            &cfg,
+        );
+        let out = eng.process_event(
+            SourceEvent::Snapshot(make_snap(1_100, FlightPhase::Takeoff, Some(contract))),
+            &cfg,
+        );
+        assert!(
+            out.voices.iter().any(|v| v.clip_id == ClipId::TakeoffMapBriefing),
+            "expected TakeoffMapBriefing, got {:?}",
+            out.voices.iter().map(|v| v.clip_id).collect::<Vec<_>>()
+        );
+        assert!(
+            !out.voices.iter().any(|v| v.clip_id == ClipId::TakeoffStarted),
+            "TakeoffStarted should be suppressed when briefing emits"
+        );
+        assert!(eng.view_model().caption_pill.is_some());
+
+        // Switching language must immediately clear any stale old-language caption pill.
+        cfg.general.language = UiLanguage::EnUs;
+        eng.apply_config(&cfg);
+        assert!(eng.view_model().caption_pill.is_none());
+    }
+
+    #[test]
+    fn missing_flight_frame_preserves_phase_edge_and_disconnect_clears_live_state() {
+        let mut eng = CopilotEngine::new();
+        let cfg = UserConfig::default();
+        let contract = ContractInfo {
+            biome: 4,
+            distance_km: 120.0,
+            danger: 2,
+            seed: 9,
+            is_night: false,
+            ridge_x: None,
+            ridge_alt: None,
+            weather_cells: Vec::new(),
+            waypoints: Vec::new(),
+        };
+
+        // Prime Boarding, drop a flight=None Takeoff frame, then restore flight on next Takeoff frame.
+        let _ = eng.process_event(
+            SourceEvent::Snapshot(make_snap(1_000, FlightPhase::Boarding, Some(contract.clone()))),
+            &cfg,
+        );
+        let mut missing_flight = make_snap(1_100, FlightPhase::Takeoff, Some(contract.clone()));
+        missing_flight.flight = None;
+        let _ = eng.process_event(SourceEvent::Snapshot(missing_flight), &cfg);
+        let out = eng.process_event(
+            SourceEvent::Snapshot(make_snap(1_200, FlightPhase::Takeoff, Some(contract))),
+            &cfg,
+        );
+        assert!(
+            out.voices.iter().any(|v| v.clip_id == ClipId::TakeoffMapBriefing),
+            "Takeoff transition must survive a missing Plane frame"
+        );
+        assert!(eng.view_model().caption_pill.is_some());
+
+        // Disconnect clears transient live state and interrupts audio.
+        let disc = eng.process_event(
+            SourceEvent::AttachStatus(AttachStatus::Disconnected {
+                reason: "process exited".into(),
+            }),
+            &cfg,
+        );
+        assert_eq!(disc.clear_audio_queue, Some(true));
+        let vm = eng.view_model();
+        assert!(vm.active_alerts.is_empty());
+        assert!(vm.caption_pill.is_none());
+        assert!(vm.telemetry.is_none());
+        assert_eq!(vm.role, RoleMode::Standby);
+        assert!(!vm.standby_p0_wakeup);
+    }
+
+    #[test]
+    fn sanitized_preserves_last_zh_voice_pack_across_language_round_trip() {
+        let mut cfg = UserConfig::default();
+        cfg.audio.voice_pack = VoicePackId::MemeCopilot;
+        let cfg = cfg.sanitized();
+        assert_eq!(cfg.audio.last_zh_pack, Some(VoicePackId::MemeCopilot));
+
+        let mut en_cfg = cfg.clone();
+        en_cfg.general.language = UiLanguage::EnUs;
+        let en_cfg = en_cfg.sanitized();
+        assert_eq!(en_cfg.audio.voice_pack, VoicePackId::ProNavEn);
+        assert_eq!(en_cfg.audio.last_zh_pack, Some(VoicePackId::MemeCopilot));
     }
 }

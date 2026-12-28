@@ -1,0 +1,1593 @@
+schema_version = 1
+
+[pack]
+id = "pro_nav_en"
+name = "Pro Nav (English)"
+description = "Single authoritative Seed-TTS 2.0 English female aviation copilot voice pack."
+version = 1
+language = "en-GB"
+
+[doubao]
+api_version = "v3"
+resource_id = "seed-tts-2.0"
+cluster = "volcano_tts"
+voice_type = "en_female_authoritative-british_uranus_bigtts"
+sample_rate = 24000
+speed_ratio = 1.04
+loudness_rate = 0
+emotion = ""
+
+[dsp]
+target_lufs = -16.0
+true_peak_dbtp = -1.0
+trim_lead_threshold_db = -42.0
+trim_trail_threshold_db = -48.0
+lead_pad_ms = 8
+trail_pad_ms = 35
+codec = "ogg_vorbis"
+vorbis_quality = 3.0
+
+[[clips]]
+id = "seat_entered_pilot"
+priority = "p3"
+variants = [
+  "Pilot seat active. Navigation ready.",
+]
+
+[[clips]]
+id = "seat_entered_copilot"
+priority = "p3"
+variants = [
+  "Copilot seat active. Navigation ready.",
+]
+
+[[clips]]
+id = "seat_left_standby"
+priority = "p3"
+variants = [
+  "Left cockpit. Standby monitoring enabled.",
+]
+
+[[clips]]
+id = "audition_sample"
+priority = "p2"
+variants = [
+  "APBU First Officer ready. All flight callouts nominal.",
+]
+
+[[clips]]
+id = "pre_takeoff_door_main"
+priority = "p2"
+variants = [
+  "Pre-takeoff check. Main door open.",
+]
+
+[[clips]]
+id = "pre_takeoff_door_exit_l"
+priority = "p2"
+variants = [
+  "Pre-takeoff check. Left exit door open.",
+]
+
+[[clips]]
+id = "pre_takeoff_door_exit_r"
+priority = "p2"
+variants = [
+  "Pre-takeoff check. Right exit door open.",
+]
+
+[[clips]]
+id = "pre_takeoff_doors_multi"
+priority = "p2"
+variants = [
+  "Pre-takeoff check. Multiple doors open.",
+]
+
+[[clips]]
+id = "pre_takeoff_ramp_down"
+priority = "p2"
+variants = [
+  "Pre-takeoff check. Boarding ramp still down.",
+]
+
+[[clips]]
+id = "pre_takeoff_belt_sign"
+priority = "p2"
+variants = [
+  "Pre-takeoff check. Turn seatbelt sign on.",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_unbuckled_summary"
+priority = "p2"
+variants = [
+  "Passengers unbuckled. Check cabin.",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_1"
+priority = "p2"
+variants = [
+  "Seat 1 passenger unbuckled.",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_2"
+priority = "p2"
+variants = [
+  "Seat 2 passenger unbuckled.",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_3"
+priority = "p2"
+variants = [
+  "Seat 3 passenger unbuckled.",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_4"
+priority = "p2"
+variants = [
+  "Seat 4 passenger unbuckled.",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_5"
+priority = "p2"
+variants = [
+  "Seat 5 passenger unbuckled.",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_6"
+priority = "p2"
+variants = [
+  "Seat 6 passenger unbuckled.",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_7"
+priority = "p2"
+variants = [
+  "Seat 7 passenger unbuckled.",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_8"
+priority = "p2"
+variants = [
+  "Seat 8 passenger unbuckled.",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_9"
+priority = "p2"
+variants = [
+  "Seat 9 passenger unbuckled.",
+]
+
+[[clips]]
+id = "pre_takeoff_pax_seat_10"
+priority = "p2"
+variants = [
+  "Seat 10 passenger unbuckled.",
+]
+
+[[clips]]
+id = "pre_takeoff_ready"
+priority = "p3"
+variants = [
+  "Checklist complete. Ready for takeoff.",
+]
+
+[[clips]]
+id = "takeoff_started"
+priority = "p3"
+variants = [
+  "Takeoff roll started.",
+]
+
+[[clips]]
+id = "takeoff_airborne"
+priority = "p3"
+variants = [
+  "Airborne. Maintain steady climb.",
+]
+
+[[clips]]
+id = "post_takeoff_gear_up"
+priority = "p2"
+variants = [
+  "Positive climb. Gear up.",
+]
+
+[[clips]]
+id = "post_takeoff_flaps_up"
+priority = "p2"
+variants = [
+  "Retract flaps.",
+]
+
+[[clips]]
+id = "post_takeoff_gear_and_flaps_up"
+priority = "p2"
+variants = [
+  "Gear up, flaps up.",
+]
+
+[[clips]]
+id = "airborne_door_open_main"
+priority = "p1"
+variants = [
+  "Warning. Main door open in flight.",
+]
+
+[[clips]]
+id = "airborne_door_open_exit_l"
+priority = "p1"
+variants = [
+  "Warning. Left exit door open in flight.",
+]
+
+[[clips]]
+id = "airborne_door_open_exit_r"
+priority = "p1"
+variants = [
+  "Warning. Right exit door open in flight.",
+]
+
+[[clips]]
+id = "airborne_door_open_ramp"
+priority = "p1"
+variants = [
+  "Warning. Ramp door open in flight.",
+]
+
+[[clips]]
+id = "airborne_door_open_generic"
+priority = "p1"
+variants = [
+  "Warning. Cabin door open in flight.",
+]
+
+[[clips]]
+id = "nav_rem_60km"
+priority = "p3"
+variants = [
+  "60 kilometers to destination.",
+]
+
+[[clips]]
+id = "nav_rem_50km"
+priority = "p3"
+variants = [
+  "50 kilometers to destination.",
+]
+
+[[clips]]
+id = "nav_rem_40km"
+priority = "p3"
+variants = [
+  "40 kilometers to destination.",
+]
+
+[[clips]]
+id = "nav_rem_30km"
+priority = "p3"
+variants = [
+  "30 kilometers to destination.",
+]
+
+[[clips]]
+id = "nav_rem_20km"
+priority = "p3"
+variants = [
+  "20 kilometers to destination.",
+]
+
+[[clips]]
+id = "nav_rem_15km"
+priority = "p3"
+variants = [
+  "15 kilometers to destination.",
+]
+
+[[clips]]
+id = "nav_rem_10km"
+priority = "p3"
+variants = [
+  "10 kilometers to destination.",
+]
+
+[[clips]]
+id = "nav_rem_5km"
+priority = "p3"
+variants = [
+  "5 kilometers to destination.",
+]
+
+[[clips]]
+id = "nav_rem_2km"
+priority = "p3"
+variants = [
+  "2 kilometers remaining. Prepare for landing.",
+]
+
+[[clips]]
+id = "nav_off_route_turn_left"
+priority = "p2"
+variants = [
+  "Off course. Turn left.",
+]
+
+[[clips]]
+id = "nav_off_route_turn_right"
+priority = "p2"
+variants = [
+  "Off course. Turn right.",
+]
+
+[[clips]]
+id = "nav_off_route_slight_left"
+priority = "p2"
+variants = [
+  "Slightly right of route. Correct left.",
+]
+
+[[clips]]
+id = "nav_off_route_slight_right"
+priority = "p2"
+variants = [
+  "Slightly left of route. Correct right.",
+]
+
+[[clips]]
+id = "nav_off_route_generic"
+priority = "p2"
+variants = [
+  "Off course. Check heading.",
+]
+
+[[clips]]
+id = "nav_back_on_route"
+priority = "p3"
+variants = [
+  "Back on course.",
+]
+
+[[clips]]
+id = "cruise_high_throttle_tip"
+priority = "p2"
+variants = [
+  "High throttle. Reduce slightly to save fuel.",
+]
+
+[[clips]]
+id = "fuel_low_caution"
+priority = "p2"
+variants = [
+  "Caution. Fuel low.",
+]
+
+[[clips]]
+id = "fuel_low_critical"
+priority = "p1"
+variants = [
+  "Warning. Fuel critical.",
+]
+
+[[clips]]
+id = "ap_tripped_unexpected"
+priority = "p2"
+variants = [
+  "Autopilot disengaged. Take manual control.",
+]
+
+[[clips]]
+id = "approach_prepare"
+priority = "p2"
+variants = [
+  "Approaching destination. Reduce speed, gear and flaps down.",
+]
+
+[[clips]]
+id = "approach_gear_missing"
+priority = "p1"
+variants = [
+  "Warning. Landing gear not down.",
+]
+
+[[clips]]
+id = "approach_flaps_missing"
+priority = "p2"
+variants = [
+  "Approach check. Flaps not extended.",
+]
+
+[[clips]]
+id = "approach_belt_sign_off"
+priority = "p2"
+variants = [
+  "Approach check. Turn seatbelt sign on.",
+]
+
+[[clips]]
+id = "approach_descent_too_fast"
+priority = "p2"
+variants = [
+  "Sink rate high. Reduce speed and check descent.",
+]
+
+[[clips]]
+id = "approach_flare_now"
+priority = "p2"
+variants = [
+  "Flare now. Gently pitch up.",
+]
+
+[[clips]]
+id = "approach_bank_too_steep"
+priority = "p2"
+variants = [
+  "Bank angle steep. Level wings.",
+]
+
+[[clips]]
+id = "landing_touchdown_smooth"
+priority = "p3"
+variants = [
+  "Smooth touchdown.",
+]
+
+[[clips]]
+id = "landing_touchdown_hard"
+priority = "p3"
+variants = [
+  "Hard landing. Watch descent rate next time.",
+]
+
+[[clips]]
+id = "landing_complete_arrived"
+priority = "p3"
+variants = [
+  "Full stop. Welcome to your destination.",
+]
+
+[[clips]]
+id = "gpws_pull_up"
+priority = "p0"
+speed_ratio = 1.08
+variants = [
+  "Pull up! Terrain ahead!",
+]
+
+[[clips]]
+id = "stall_recover"
+priority = "p0"
+speed_ratio = 1.08
+variants = [
+  "Stall! Nose down, add throttle!",
+]
+
+[[clips]]
+id = "crashed"
+priority = "p0"
+speed_ratio = 1.08
+variants = [
+  "Aircraft crashed!",
+]
+
+[[clips]]
+id = "ditched_water"
+priority = "p0"
+speed_ratio = 1.08
+variants = [
+  "Water ditching!",
+]
+
+[[clips]]
+id = "hazard_fire_start_solo"
+priority = "p0"
+speed_ratio = 1.08
+variants = [
+  "Cabin fire! Autopilot on, extinguish!",
+]
+
+[[clips]]
+id = "hazard_fire_start_multi"
+priority = "p0"
+speed_ratio = 1.08
+variants = [
+  "Cabin fire! Alert crew immediately!",
+]
+
+[[clips]]
+id = "hazard_fire_escalate_solo"
+priority = "p0"
+speed_ratio = 1.08
+variants = [
+  "Fire spreading! Extinguish now!",
+]
+
+[[clips]]
+id = "hazard_fire_escalate_multi"
+priority = "p0"
+speed_ratio = 1.08
+variants = [
+  "Fire spreading! Crew respond now!",
+]
+
+[[clips]]
+id = "kitchen_fire_solo"
+priority = "p0"
+speed_ratio = 1.08
+variants = [
+  "Kitchen fire! Autopilot on, extinguish!",
+]
+
+[[clips]]
+id = "kitchen_fire_multi"
+priority = "p0"
+speed_ratio = 1.08
+variants = [
+  "Kitchen fire! Alert crew now!",
+]
+
+[[clips]]
+id = "cabin_breach_solo"
+priority = "p0"
+speed_ratio = 1.08
+variants = [
+  "Cabin breach! Autopilot on, patch!",
+]
+
+[[clips]]
+id = "cabin_breach_multi"
+priority = "p0"
+speed_ratio = 1.08
+variants = [
+  "Cabin breach! Crew patch window!",
+]
+
+[[clips]]
+id = "engine_fail_left_solo"
+priority = "p0"
+speed_ratio = 1.08
+variants = [
+  "Left engine failed! Hold level, restart!",
+]
+
+[[clips]]
+id = "engine_fail_left_multi"
+priority = "p0"
+speed_ratio = 1.08
+variants = [
+  "Left engine failed! Alert crew!",
+]
+
+[[clips]]
+id = "engine_fail_right_solo"
+priority = "p0"
+speed_ratio = 1.08
+variants = [
+  "Right engine failed! Hold level, restart!",
+]
+
+[[clips]]
+id = "engine_fail_right_multi"
+priority = "p0"
+speed_ratio = 1.08
+variants = [
+  "Right engine failed! Alert crew!",
+]
+
+[[clips]]
+id = "engine_fail_both"
+priority = "p0"
+speed_ratio = 1.08
+variants = [
+  "Dual engine failure! Hold glide!",
+]
+
+[[clips]]
+id = "power_trip_solo"
+priority = "p1"
+variants = [
+  "Power tripped. Engage autopilot and reset breaker.",
+]
+
+[[clips]]
+id = "power_trip_multi"
+priority = "p1"
+variants = [
+  "Power tripped. Alert crew to reset breaker.",
+]
+
+[[clips]]
+id = "icing_warning_solo"
+priority = "p1"
+variants = [
+  "Airframe icing detected. Monitor and de-ice.",
+]
+
+[[clips]]
+id = "icing_warning_multi"
+priority = "p1"
+variants = [
+  "Airframe icing detected. Alert crew to de-ice.",
+]
+
+[[clips]]
+id = "threat_birds_ahead"
+priority = "p1"
+variants = [
+  "Birds ahead. Climb or turn to evade.",
+]
+
+[[clips]]
+id = "threat_birds_above"
+priority = "p1"
+variants = [
+  "Birds above. Descend or turn away.",
+]
+
+[[clips]]
+id = "threat_birds_left"
+priority = "p1"
+variants = [
+  "Birds left. Turn right or climb.",
+]
+
+[[clips]]
+id = "threat_birds_right"
+priority = "p1"
+variants = [
+  "Birds right. Turn left or climb.",
+]
+
+[[clips]]
+id = "threat_unknown_ahead"
+priority = "p1"
+variants = [
+  "Traffic threat ahead. Evade immediately.",
+]
+
+[[clips]]
+id = "threat_unknown_left"
+priority = "p1"
+variants = [
+  "Threat left. Turn right or climb.",
+]
+
+[[clips]]
+id = "threat_unknown_right"
+priority = "p1"
+variants = [
+  "Threat right. Turn left or climb.",
+]
+
+[[clips]]
+id = "hull_low_warning"
+priority = "p1"
+variants = [
+  "Warning. Hull integrity low.",
+]
+
+[[clips]]
+id = "hazard_fire_cleared"
+priority = "p3"
+variants = [
+  "Cabin fire extinguished.",
+]
+
+[[clips]]
+id = "kitchen_fire_cleared"
+priority = "p3"
+variants = [
+  "Kitchen fire cleared.",
+]
+
+[[clips]]
+id = "cabin_breach_cleared"
+priority = "p3"
+variants = [
+  "Window breach patched.",
+]
+
+[[clips]]
+id = "power_restored"
+priority = "p3"
+variants = [
+  "Power restored.",
+]
+
+[[clips]]
+id = "engine_restarted"
+priority = "p3"
+variants = [
+  "Engine restarted.",
+]
+
+[[clips]]
+id = "icing_cleared"
+priority = "p3"
+variants = [
+  "Icing cleared.",
+]
+
+[[clips]]
+id = "weather_turbulence"
+priority = "p3"
+variants = [
+  "Entering turbulence. Check seatbelts.",
+]
+
+[[clips]]
+id = "weather_storm"
+priority = "p3"
+variants = [
+  "Entering storm cell. Watch attitude and icing.",
+]
+
+[[clips]]
+id = "weather_ice"
+priority = "p3"
+variants = [
+  "Entering icing zone. Monitor wings.",
+]
+
+[[clips]]
+id = "weather_air_pockets"
+priority = "p3"
+variants = [
+  "Air pockets ahead. Hold altitude.",
+]
+
+[[clips]]
+id = "weather_clear"
+priority = "p3"
+variants = [
+  "Weather clear.",
+]
+
+[[clips]]
+id = "microwave_done_tip"
+priority = "p3"
+variants = [
+  "Microwave ready. Remove meal soon.",
+]
+
+[[clips]]
+id = "cabin_puddle_solo"
+priority = "p3"
+variants = [
+  "Cabin puddle. Mop when clear.",
+]
+
+[[clips]]
+id = "cabin_puddle_multi"
+priority = "p3"
+variants = [
+  "Cabin puddle. Alert crew.",
+]
+
+[[clips]]
+id = "cabin_vomit_solo"
+priority = "p3"
+variants = [
+  "Cabin mess. Clean when clear.",
+]
+
+[[clips]]
+id = "cabin_vomit_multi"
+priority = "p3"
+variants = [
+  "Cabin mess. Alert crew.",
+]
+
+[[clips]]
+id = "cabin_leak_overflow"
+priority = "p3"
+variants = [
+  "Cabin water overflow. Check repairs.",
+]
+
+[[clips]]
+id = "nav_upcoming_turn_left"
+priority = "p2"
+variants = [
+  "Turn ahead. Prepare to turn left.",
+]
+
+[[clips]]
+id = "nav_upcoming_turn_right"
+priority = "p2"
+variants = [
+  "Turn ahead. Prepare to turn right.",
+]
+
+[[clips]]
+id = "nav_upcoming_ridge_climb"
+priority = "p1"
+variants = [
+  "Ridge ahead. Climb early for terrain clearance.",
+]
+
+[[clips]]
+id = "nav_upcoming_weather_storm"
+priority = "p2"
+variants = [
+  "Storm cell ahead. Plan your route.",
+]
+
+[[clips]]
+id = "nav_upcoming_weather_ice"
+priority = "p2"
+variants = [
+  "Icing zone ahead. Plan de-ice.",
+]
+
+[[clips]]
+id = "nav_upcoming_weather_turbulence"
+priority = "p2"
+variants = [
+  "Severe turbulence ahead. Slow down.",
+]
+
+[[clips]]
+id = "nav_upcoming_weather_air_pockets"
+priority = "p2"
+variants = [
+  "Air pockets ahead. Watch altitude.",
+]
+
+[[clips]]
+id = "cruise_speed_periodic"
+priority = "p3"
+variants = [
+  "Cruise speed nominal.",
+]
+
+[[clips]]
+id = "cruise_speed_too_fast"
+priority = "p2"
+variants = [
+  "Speed too high. Reduce throttle for cruise.",
+]
+
+[[clips]]
+id = "cruise_speed_too_slow"
+priority = "p1"
+variants = [
+  "Speed too low. Increase throttle.",
+]
+
+[[clips]]
+id = "approach_pre_slow_down"
+priority = "p2"
+variants = [
+  "Approaching destination. Reduce speed early.",
+]
+
+[[clips]]
+id = "approach_pre_descend"
+priority = "p2"
+variants = [
+  "Approaching destination. Plan descent early.",
+]
+
+[[clips]]
+id = "approach_brief_night"
+priority = "p2"
+variants = [
+  "Night approach ahead. Stabilize speed early.",
+]
+
+[[clips]]
+id = "approach_brief_high_danger"
+priority = "p2"
+variants = [
+  "High risk approach. Extend gear and flaps early.",
+]
+
+[[clips]]
+id = "takeoff_map_briefing"
+priority = "p2"
+variants = [
+  "Takeoff active. Monitor route weather and terrain.",
+]
+
+# 173 natural English sentences / 2-clause phrases (matching pro_nav IDs 1:1)
+
+[[tokens]]
+id = "turn_l_10"
+text = "Turn left in 1 kilometer."
+
+[[tokens]]
+id = "turn_l_15"
+text = "Turn left in 1.5 kilometers."
+
+[[tokens]]
+id = "turn_l_20"
+text = "Turn left in 2 kilometers."
+
+[[tokens]]
+id = "turn_l_25"
+text = "Turn left in 2.5 kilometers."
+
+[[tokens]]
+id = "turn_l_30"
+text = "Turn left in 3 kilometers."
+
+[[tokens]]
+id = "turn_r_10"
+text = "Turn right in 1 kilometer."
+
+[[tokens]]
+id = "turn_r_15"
+text = "Turn right in 1.5 kilometers."
+
+[[tokens]]
+id = "turn_r_20"
+text = "Turn right in 2 kilometers."
+
+[[tokens]]
+id = "turn_r_25"
+text = "Turn right in 2.5 kilometers."
+
+[[tokens]]
+id = "turn_r_30"
+text = "Turn right in 3 kilometers."
+
+[[tokens]]
+id = "wx_storm_10"
+text = "Storm cell 1 kilometer ahead, plan ahead."
+
+[[tokens]]
+id = "wx_storm_15"
+text = "Storm cell 1.5 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_storm_20"
+text = "Storm cell 2 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_storm_25"
+text = "Storm cell 2.5 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_storm_30"
+text = "Storm cell 3 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_storm_35"
+text = "Storm cell 3.5 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_storm_40"
+text = "Storm cell 4 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_storm_45"
+text = "Storm cell 4.5 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_ice_10"
+text = "Icing zone 1 kilometer ahead, plan ahead."
+
+[[tokens]]
+id = "wx_ice_15"
+text = "Icing zone 1.5 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_ice_20"
+text = "Icing zone 2 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_ice_25"
+text = "Icing zone 2.5 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_ice_30"
+text = "Icing zone 3 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_ice_35"
+text = "Icing zone 3.5 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_ice_40"
+text = "Icing zone 4 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_ice_45"
+text = "Icing zone 4.5 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_turb_10"
+text = "Severe turbulence 1 kilometer ahead, plan ahead."
+
+[[tokens]]
+id = "wx_turb_15"
+text = "Severe turbulence 1.5 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_turb_20"
+text = "Severe turbulence 2 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_turb_25"
+text = "Severe turbulence 2.5 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_turb_30"
+text = "Severe turbulence 3 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_turb_35"
+text = "Severe turbulence 3.5 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_turb_40"
+text = "Severe turbulence 4 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_turb_45"
+text = "Severe turbulence 4.5 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_air_10"
+text = "Air pockets 1 kilometer ahead, plan ahead."
+
+[[tokens]]
+id = "wx_air_15"
+text = "Air pockets 1.5 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_air_20"
+text = "Air pockets 2 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_air_25"
+text = "Air pockets 2.5 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_air_30"
+text = "Air pockets 3 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_air_35"
+text = "Air pockets 3.5 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_air_40"
+text = "Air pockets 4 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "wx_air_45"
+text = "Air pockets 4.5 kilometers ahead, plan ahead."
+
+[[tokens]]
+id = "spd_ok_250"
+text = "Speed about 250 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_260"
+text = "Speed about 260 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_270"
+text = "Speed about 270 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_280"
+text = "Speed about 280 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_290"
+text = "Speed about 290 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_300"
+text = "Speed about 300 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_310"
+text = "Speed about 310 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_320"
+text = "Speed about 320 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_330"
+text = "Speed about 330 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_340"
+text = "Speed about 340 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_350"
+text = "Speed about 350 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_360"
+text = "Speed about 360 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_370"
+text = "Speed about 370 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_380"
+text = "Speed about 380 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_390"
+text = "Speed about 390 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_400"
+text = "Speed about 400 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_410"
+text = "Speed about 410 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_420"
+text = "Speed about 420 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_430"
+text = "Speed about 430 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_440"
+text = "Speed about 440 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_450"
+text = "Speed about 450 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_460"
+text = "Speed about 460 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_470"
+text = "Speed about 470 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_480"
+text = "Speed about 480 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_490"
+text = "Speed about 490 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_ok_500"
+text = "Speed about 500 kilometers per hour. Cruise normal."
+
+[[tokens]]
+id = "spd_fast_500"
+text = "Speed about 500 kilometers per hour, too fast. Reduce to 400."
+
+[[tokens]]
+id = "spd_fast_510"
+text = "Speed about 510 kilometers per hour, too fast. Reduce to 400."
+
+[[tokens]]
+id = "spd_fast_520"
+text = "Speed about 520 kilometers per hour, too fast. Reduce to 400."
+
+[[tokens]]
+id = "spd_fast_530"
+text = "Speed about 530 kilometers per hour, too fast. Reduce to 400."
+
+[[tokens]]
+id = "spd_fast_540"
+text = "Speed about 540 kilometers per hour, too fast. Reduce to 400."
+
+[[tokens]]
+id = "spd_fast_550"
+text = "Speed about 550 kilometers per hour, too fast. Reduce to 400."
+
+[[tokens]]
+id = "spd_fast_560"
+text = "Speed about 560 kilometers per hour, too fast. Reduce to 400."
+
+[[tokens]]
+id = "spd_fast_570"
+text = "Speed about 570 kilometers per hour, too fast. Reduce to 400."
+
+[[tokens]]
+id = "spd_fast_580"
+text = "Speed about 580 kilometers per hour, too fast. Reduce to 400."
+
+[[tokens]]
+id = "spd_fast_590"
+text = "Speed about 590 kilometers per hour, too fast. Reduce to 400."
+
+[[tokens]]
+id = "spd_fast_600"
+text = "Speed about 600 kilometers per hour, too fast. Reduce to 400."
+
+[[tokens]]
+id = "spd_slow_180"
+text = "Speed about 180 kilometers per hour, too slow. Accelerate to 340."
+
+[[tokens]]
+id = "spd_slow_190"
+text = "Speed about 190 kilometers per hour, too slow. Accelerate to 340."
+
+[[tokens]]
+id = "spd_slow_200"
+text = "Speed about 200 kilometers per hour, too slow. Accelerate to 340."
+
+[[tokens]]
+id = "spd_slow_210"
+text = "Speed about 210 kilometers per hour, too slow. Accelerate to 340."
+
+[[tokens]]
+id = "spd_slow_220"
+text = "Speed about 220 kilometers per hour, too slow. Accelerate to 340."
+
+[[tokens]]
+id = "spd_slow_230"
+text = "Speed about 230 kilometers per hour, too slow. Accelerate to 340."
+
+[[tokens]]
+id = "spd_slow_240"
+text = "Speed about 240 kilometers per hour, too slow. Accelerate to 340."
+
+[[tokens]]
+id = "app_spd_370"
+text = "Approaching destination. Speed about 370, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_spd_380"
+text = "Approaching destination. Speed about 380, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_spd_390"
+text = "Approaching destination. Speed about 390, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_spd_400"
+text = "Approaching destination. Speed about 400, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_spd_410"
+text = "Approaching destination. Speed about 410, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_spd_420"
+text = "Approaching destination. Speed about 420, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_spd_430"
+text = "Approaching destination. Speed about 430, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_spd_440"
+text = "Approaching destination. Speed about 440, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_spd_450"
+text = "Approaching destination. Speed about 450, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_spd_460"
+text = "Approaching destination. Speed about 460, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_spd_470"
+text = "Approaching destination. Speed about 470, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_spd_480"
+text = "Approaching destination. Speed about 480, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_spd_490"
+text = "Approaching destination. Speed about 490, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_spd_500"
+text = "Approaching destination. Speed about 500, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_spd_510"
+text = "Approaching destination. Speed about 510, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_spd_520"
+text = "Approaching destination. Speed about 520, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_spd_530"
+text = "Approaching destination. Speed about 530, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_spd_540"
+text = "Approaching destination. Speed about 540, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_spd_550"
+text = "Approaching destination. Speed about 550, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_spd_560"
+text = "Approaching destination. Speed about 560, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_spd_570"
+text = "Approaching destination. Speed about 570, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_spd_580"
+text = "Approaching destination. Speed about 580, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_spd_590"
+text = "Approaching destination. Speed about 590, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_spd_600"
+text = "Approaching destination. Speed about 600, reduce to 270 kilometers per hour."
+
+[[tokens]]
+id = "app_alt_1100"
+text = "Approaching destination. Altitude about 1100 meters, plan descent."
+
+[[tokens]]
+id = "app_alt_1200"
+text = "Approaching destination. Altitude about 1200 meters, plan descent."
+
+[[tokens]]
+id = "app_alt_1300"
+text = "Approaching destination. Altitude about 1300 meters, plan descent."
+
+[[tokens]]
+id = "app_alt_1400"
+text = "Approaching destination. Altitude about 1400 meters, plan descent."
+
+[[tokens]]
+id = "app_alt_1500"
+text = "Approaching destination. Altitude about 1500 meters, plan descent."
+
+[[tokens]]
+id = "app_alt_1600"
+text = "Approaching destination. Altitude about 1600 meters, plan descent."
+
+[[tokens]]
+id = "app_alt_1700"
+text = "Approaching destination. Altitude about 1700 meters, plan descent."
+
+[[tokens]]
+id = "app_alt_1800"
+text = "Approaching destination. Altitude about 1800 meters, plan descent."
+
+[[tokens]]
+id = "app_alt_1900"
+text = "Approaching destination. Altitude about 1900 meters, plan descent."
+
+[[tokens]]
+id = "app_alt_2000"
+text = "Approaching destination. Altitude about 2000 meters, plan descent."
+
+[[tokens]]
+id = "app_alt_2100"
+text = "Approaching destination. Altitude about 2100 meters, plan descent."
+
+[[tokens]]
+id = "app_alt_2200"
+text = "Approaching destination. Altitude about 2200 meters, plan descent."
+
+[[tokens]]
+id = "app_alt_2300"
+text = "Approaching destination. Altitude about 2300 meters, plan descent."
+
+[[tokens]]
+id = "app_alt_2400"
+text = "Approaching destination. Altitude about 2400 meters, plan descent."
+
+[[tokens]]
+id = "app_alt_2500"
+text = "Approaching destination. Altitude about 2500 meters, plan descent."
+
+[[tokens]]
+id = "ridge_to_500"
+text = "Ridge ahead. Climb to 500 meters,"
+
+[[tokens]]
+id = "ridge_to_600"
+text = "Ridge ahead. Climb to 600 meters,"
+
+[[tokens]]
+id = "ridge_to_700"
+text = "Ridge ahead. Climb to 700 meters,"
+
+[[tokens]]
+id = "ridge_to_800"
+text = "Ridge ahead. Climb to 800 meters,"
+
+[[tokens]]
+id = "ridge_to_900"
+text = "Ridge ahead. Climb to 900 meters,"
+
+[[tokens]]
+id = "ridge_to_1000"
+text = "Ridge ahead. Climb to 1000 meters,"
+
+[[tokens]]
+id = "ridge_to_1100"
+text = "Ridge ahead. Climb to 1100 meters,"
+
+[[tokens]]
+id = "ridge_to_1200"
+text = "Ridge ahead. Climb to 1200 meters,"
+
+[[tokens]]
+id = "ridge_to_1300"
+text = "Ridge ahead. Climb to 1300 meters,"
+
+[[tokens]]
+id = "ridge_to_1400"
+text = "Ridge ahead. Climb to 1400 meters,"
+
+[[tokens]]
+id = "ridge_to_1500"
+text = "Ridge ahead. Climb to 1500 meters,"
+
+[[tokens]]
+id = "ridge_to_1600"
+text = "Ridge ahead. Climb to 1600 meters,"
+
+[[tokens]]
+id = "ridge_to_1700"
+text = "Ridge ahead. Climb to 1700 meters,"
+
+[[tokens]]
+id = "ridge_to_1800"
+text = "Ridge ahead. Climb to 1800 meters,"
+
+[[tokens]]
+id = "ridge_to_1900"
+text = "Ridge ahead. Climb to 1900 meters,"
+
+[[tokens]]
+id = "ridge_to_2000"
+text = "Ridge ahead. Climb to 2000 meters,"
+
+[[tokens]]
+id = "ridge_cur_200"
+text = "current altitude about 200 meters."
+
+[[tokens]]
+id = "ridge_cur_300"
+text = "current altitude about 300 meters."
+
+[[tokens]]
+id = "ridge_cur_400"
+text = "current altitude about 400 meters."
+
+[[tokens]]
+id = "ridge_cur_500"
+text = "current altitude about 500 meters."
+
+[[tokens]]
+id = "ridge_cur_600"
+text = "current altitude about 600 meters."
+
+[[tokens]]
+id = "ridge_cur_700"
+text = "current altitude about 700 meters."
+
+[[tokens]]
+id = "ridge_cur_800"
+text = "current altitude about 800 meters."
+
+[[tokens]]
+id = "ridge_cur_900"
+text = "current altitude about 900 meters."
+
+[[tokens]]
+id = "ridge_cur_1000"
+text = "current altitude about 1000 meters."
+
+[[tokens]]
+id = "ridge_cur_1100"
+text = "current altitude about 1100 meters."
+
+[[tokens]]
+id = "ridge_cur_1200"
+text = "current altitude about 1200 meters."
+
+[[tokens]]
+id = "ridge_cur_1300"
+text = "current altitude about 1300 meters."
+
+[[tokens]]
+id = "ridge_cur_1400"
+text = "current altitude about 1400 meters."
+
+[[tokens]]
+id = "ridge_cur_1500"
+text = "current altitude about 1500 meters."
+
+[[tokens]]
+id = "ridge_cur_1600"
+text = "current altitude about 1600 meters."
+
+[[tokens]]
+id = "ridge_cur_1700"
+text = "current altitude about 1700 meters."
+
+[[tokens]]
+id = "ridge_cur_1800"
+text = "current altitude about 1800 meters."
+
+[[tokens]]
+id = "apt_0"
+text = "Bound for Coconut Strip,"
+
+[[tokens]]
+id = "apt_1"
+text = "Bound for Dusty Gulch,"
+
+[[tokens]]
+id = "apt_2"
+text = "Bound for Mount Regret,"
+
+[[tokens]]
+id = "apt_3"
+text = "Bound for Flatville International,"
+
+[[tokens]]
+id = "apt_4"
+text = "Bound for Yeehaw International,"
+
+[[tokens]]
+id = "apt_5"
+text = "Bound for Fort Forgotten,"
+
+[[tokens]]
+id = "apt_6"
+text = "Bound for Goat's Ledge,"
+
+[[tokens]]
+id = "brief_clear"
+text = "clear skies along the route."
+
+[[tokens]]
+id = "brief_storm"
+text = "storms ahead, watch icing and attitude."
+
+[[tokens]]
+id = "brief_ice"
+text = "icing zone ahead, monitor de-ice."
+
+[[tokens]]
+id = "brief_turb"
+text = "turbulence expected, fasten seatbelts."
+
+[[tokens]]
+id = "brief_air_pockets"
+text = "air pockets ahead, watch altitude."
+
+[[tokens]]
+id = "brief_ridge"
+text = "terrain ridge ahead, climb early."
+
+[[tokens]]
+id = "brief_night"
+text = "night approach, stabilize speed early."
+
+[[tokens]]
+id = "brief_high_danger"
+text = "high risk route, keep extra margin."

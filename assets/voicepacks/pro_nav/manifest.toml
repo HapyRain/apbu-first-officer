@@ -227,7 +227,7 @@ variants = [
 id = "post_takeoff_flaps_up"
 priority = "p2"
 variants = [
-  "已进入巡航爬升，请及时收回襟翼提升空速。",
+  "已进入巡航爬升，请及时收回襟翼提升速度。",
   "提醒，襟翼尚未收回，请注意收起襟翼。",
 ]
 
@@ -323,7 +323,7 @@ variants = [
 id = "nav_rem_10km"
 priority = "p3"
 variants = [
-  "距离目的地还有十公里，即将进入进近区域，请做好减速准备。自动驾驶会在一公里后强制解除。",
+  "距离目的地十公里，准备进近减速；距跑道一公里时自动驾驶将解除。",
 ]
 
 [[clips]]
@@ -392,7 +392,7 @@ variants = [
 id = "cruise_high_throttle_tip"
 priority = "p2"
 variants = [
-  "当前油门长期处于高负荷，空速充足，建议适当收油门节省燃油。",
+  "当前油门长期处于高负荷，速度充足，建议适当收油门节省燃油。",
   "巡航推力偏大，可小幅收油以降低油耗。",
 ]
 
@@ -461,7 +461,7 @@ variants = [
 
 [[clips]]
 id = "approach_flare_now"
-priority = "p1"
+priority = "p2"
 variants = [
   "即将接地，立即轻拉机头拉平！",
   "高度接近跑道，请柔和拉平接地！",
@@ -852,7 +852,7 @@ variants = [
 ]
 
 # ---------------------------------------------------------------------------
-# 分组 J：前瞻预判、巡航控速与进近规划（14 个 ClipId + 35 个动态拼接 Token）
+# 分组 J：前瞻预判、巡航控速与起飞/进近简报（15 个 ClipId + 173 个自然整句/分句）
 # ---------------------------------------------------------------------------
 
 [[clips]]
@@ -908,28 +908,28 @@ variants = [
 id = "cruise_speed_periodic"
 priority = "p3"
 variants = [
-  "当前巡航空速稳定，飞行状态良好。",
+  "当前巡航时速稳定，飞行状态良好。",
 ]
 
 [[clips]]
 id = "cruise_speed_too_fast"
 priority = "p2"
 variants = [
-  "当前空速偏快，建议适当收油以经济速度巡航。",
+  "当前时速偏快，建议适当收油以经济速度巡航。",
 ]
 
 [[clips]]
 id = "cruise_speed_too_slow"
 priority = "p1"
 variants = [
-  "当前空速偏低，建议适当推油门提速，保持安全裕度。",
+  "当前时速偏低，建议适当推油门提速，保持安全裕度。",
 ]
 
 [[clips]]
 id = "approach_pre_slow_down"
 priority = "p2"
 variants = [
-  "前方即将进入进近阶段，当前速度偏快，建议提前减速规划。",
+  "前方即将进入进近阶段，当前时速偏快，建议提前减速规划。",
 ]
 
 [[clips]]
@@ -953,161 +953,705 @@ variants = [
   "前方为高危航段进近，建议提前放轮放襟翼，预留充足修正余量。",
 ]
 
+[[clips]]
+id = "takeoff_map_briefing"
+priority = "p2"
+variants = [
+  "本班已进入起飞阶段，请留意航线天气与地形变化。",
+]
+
 # ---------------------------------------------------------------------------
-# 动态数字拼接词库（35 个 SpeechToken：15 数词 + 20 载句）
+# 自然整句 / 双分句语音库（173 条，零单字数字拼接，统一 km/h）
 # ---------------------------------------------------------------------------
 
 [[tokens]]
-id = "num_0"
-text = "零"
-speed_ratio = 1.08
+id = "turn_l_10"
+text = "前方一公里后左转。"
 
 [[tokens]]
-id = "num_1"
-text = "一"
-speed_ratio = 1.08
+id = "turn_l_15"
+text = "前方一点五公里后左转。"
 
 [[tokens]]
-id = "num_2"
-text = "二"
-speed_ratio = 1.08
+id = "turn_l_20"
+text = "前方两公里后左转。"
 
 [[tokens]]
-id = "num_liang"
-text = "两"
-speed_ratio = 1.08
+id = "turn_l_25"
+text = "前方两点五公里后左转。"
 
 [[tokens]]
-id = "num_3"
-text = "三"
-speed_ratio = 1.08
+id = "turn_l_30"
+text = "前方三公里后左转。"
 
 [[tokens]]
-id = "num_4"
-text = "四"
-speed_ratio = 1.08
+id = "turn_r_10"
+text = "前方一公里后右转。"
 
 [[tokens]]
-id = "num_5"
-text = "五"
-speed_ratio = 1.08
+id = "turn_r_15"
+text = "前方一点五公里后右转。"
 
 [[tokens]]
-id = "num_6"
-text = "六"
-speed_ratio = 1.08
+id = "turn_r_20"
+text = "前方两公里后右转。"
 
 [[tokens]]
-id = "num_7"
-text = "七"
-speed_ratio = 1.08
+id = "turn_r_25"
+text = "前方两点五公里后右转。"
 
 [[tokens]]
-id = "num_8"
-text = "八"
-speed_ratio = 1.08
+id = "turn_r_30"
+text = "前方三公里后右转。"
 
 [[tokens]]
-id = "num_9"
-text = "九"
-speed_ratio = 1.08
+id = "wx_storm_10"
+text = "前方一公里有雷暴区，请提前规划。"
 
 [[tokens]]
-id = "num_shi"
-text = "十"
-speed_ratio = 1.08
+id = "wx_storm_15"
+text = "前方一点五公里有雷暴区，请提前规划。"
 
 [[tokens]]
-id = "num_bai"
-text = "百"
-speed_ratio = 1.08
+id = "wx_storm_20"
+text = "前方两公里有雷暴区，请提前规划。"
 
 [[tokens]]
-id = "num_qian"
-text = "千"
-speed_ratio = 1.08
+id = "wx_storm_25"
+text = "前方两点五公里有雷暴区，请提前规划。"
 
 [[tokens]]
-id = "num_dian"
-text = "点"
-speed_ratio = 1.08
+id = "wx_storm_30"
+text = "前方三公里有雷暴区，请提前规划。"
 
 [[tokens]]
-id = "p_ahead"
-text = "前方"
+id = "wx_storm_35"
+text = "前方三点五公里有雷暴区，请提前规划。"
 
 [[tokens]]
-id = "p_km_turn_left"
-text = "公里后左转"
+id = "wx_storm_40"
+text = "前方四公里有雷暴区，请提前规划。"
 
 [[tokens]]
-id = "p_km_turn_right"
-text = "公里后右转"
+id = "wx_storm_45"
+text = "前方四点五公里有雷暴区，请提前规划。"
 
 [[tokens]]
-id = "p_km_storm"
-text = "公里有雷暴区，请提前规划"
+id = "wx_ice_10"
+text = "前方一公里有结冰区，请提前规划。"
 
 [[tokens]]
-id = "p_km_ice"
-text = "公里有结冰区，请提前规划"
+id = "wx_ice_15"
+text = "前方一点五公里有结冰区，请提前规划。"
 
 [[tokens]]
-id = "p_km_turbulence"
-text = "公里有强湍流区，请提前规划"
+id = "wx_ice_20"
+text = "前方两公里有结冰区，请提前规划。"
 
 [[tokens]]
-id = "p_km_air_pockets"
-text = "公里有气穴区，请提前规划"
+id = "wx_ice_25"
+text = "前方两点五公里有结冰区，请提前规划。"
 
 [[tokens]]
-id = "p_ridge_climb_to"
-text = "前方山脊，建议拉升至"
+id = "wx_ice_30"
+text = "前方三公里有结冰区，请提前规划。"
 
 [[tokens]]
-id = "p_cur_alt"
-text = "当前高度"
+id = "wx_ice_35"
+text = "前方三点五公里有结冰区，请提前规划。"
 
 [[tokens]]
-id = "p_m_plan_ahead"
-text = "米，请提前规划"
+id = "wx_ice_40"
+text = "前方四公里有结冰区，请提前规划。"
 
 [[tokens]]
-id = "p_m_descend_ahead"
-text = "米，请提前规划下降"
+id = "wx_ice_45"
+text = "前方四点五公里有结冰区，请提前规划。"
 
 [[tokens]]
-id = "p_cur_speed"
-text = "当前空速"
+id = "wx_turb_10"
+text = "前方一公里有强湍流区，请提前规划。"
 
 [[tokens]]
-id = "p_mps"
-text = "米每秒"
+id = "wx_turb_15"
+text = "前方一点五公里有强湍流区，请提前规划。"
 
 [[tokens]]
-id = "p_mps_cruise_ok"
-text = "米每秒，巡航状态良好"
+id = "wx_turb_20"
+text = "前方两公里有强湍流区，请提前规划。"
 
 [[tokens]]
-id = "p_suggest_cruise"
-text = "建议巡航"
+id = "wx_turb_25"
+text = "前方两点五公里有强湍流区，请提前规划。"
 
 [[tokens]]
-id = "p_low_accel_to"
-text = "偏低，建议提速至"
+id = "wx_turb_30"
+text = "前方三公里有强湍流区，请提前规划。"
 
 [[tokens]]
-id = "p_approach_cur_speed"
-text = "前方即将进近，当前空速"
+id = "wx_turb_35"
+text = "前方三点五公里有强湍流区，请提前规划。"
 
 [[tokens]]
-id = "p_suggest_slow_to"
-text = "建议提前减速至"
+id = "wx_turb_40"
+text = "前方四公里有强湍流区，请提前规划。"
 
 [[tokens]]
-id = "p_approach_cur_alt"
-text = "前方即将进近，当前高度"
+id = "wx_turb_45"
+text = "前方四点五公里有强湍流区，请提前规划。"
 
 [[tokens]]
-id = "p_unit_m"
-text = "米"
+id = "wx_air_10"
+text = "前方一公里有气穴区，请提前规划。"
+
+[[tokens]]
+id = "wx_air_15"
+text = "前方一点五公里有气穴区，请提前规划。"
+
+[[tokens]]
+id = "wx_air_20"
+text = "前方两公里有气穴区，请提前规划。"
+
+[[tokens]]
+id = "wx_air_25"
+text = "前方两点五公里有气穴区，请提前规划。"
+
+[[tokens]]
+id = "wx_air_30"
+text = "前方三公里有气穴区，请提前规划。"
+
+[[tokens]]
+id = "wx_air_35"
+text = "前方三点五公里有气穴区，请提前规划。"
+
+[[tokens]]
+id = "wx_air_40"
+text = "前方四公里有气穴区，请提前规划。"
+
+[[tokens]]
+id = "wx_air_45"
+text = "前方四点五公里有气穴区，请提前规划。"
+
+[[tokens]]
+id = "spd_ok_250"
+text = "当前时速约两百五十公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_260"
+text = "当前时速约两百六十公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_270"
+text = "当前时速约两百七十公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_280"
+text = "当前时速约两百八十公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_290"
+text = "当前时速约两百九十公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_300"
+text = "当前时速约三百公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_310"
+text = "当前时速约三百一十公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_320"
+text = "当前时速约三百二十公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_330"
+text = "当前时速约三百三十公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_340"
+text = "当前时速约三百四十公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_350"
+text = "当前时速约三百五十公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_360"
+text = "当前时速约三百六十公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_370"
+text = "当前时速约三百七十公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_380"
+text = "当前时速约三百八十公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_390"
+text = "当前时速约三百九十公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_400"
+text = "当前时速约四百公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_410"
+text = "当前时速约四百一十公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_420"
+text = "当前时速约四百二十公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_430"
+text = "当前时速约四百三十公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_440"
+text = "当前时速约四百四十公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_450"
+text = "当前时速约四百五十公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_460"
+text = "当前时速约四百六十公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_470"
+text = "当前时速约四百七十公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_480"
+text = "当前时速约四百八十公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_490"
+text = "当前时速约四百九十公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_ok_500"
+text = "当前时速约五百公里每小时，巡航状态良好。"
+
+[[tokens]]
+id = "spd_fast_500"
+text = "当前时速约五百公里每小时，偏快，建议巡航四百公里每小时。"
+
+[[tokens]]
+id = "spd_fast_510"
+text = "当前时速约五百一十公里每小时，偏快，建议巡航四百公里每小时。"
+
+[[tokens]]
+id = "spd_fast_520"
+text = "当前时速约五百二十公里每小时，偏快，建议巡航四百公里每小时。"
+
+[[tokens]]
+id = "spd_fast_530"
+text = "当前时速约五百三十公里每小时，偏快，建议巡航四百公里每小时。"
+
+[[tokens]]
+id = "spd_fast_540"
+text = "当前时速约五百四十公里每小时，偏快，建议巡航四百公里每小时。"
+
+[[tokens]]
+id = "spd_fast_550"
+text = "当前时速约五百五十公里每小时，偏快，建议巡航四百公里每小时。"
+
+[[tokens]]
+id = "spd_fast_560"
+text = "当前时速约五百六十公里每小时，偏快，建议巡航四百公里每小时。"
+
+[[tokens]]
+id = "spd_fast_570"
+text = "当前时速约五百七十公里每小时，偏快，建议巡航四百公里每小时。"
+
+[[tokens]]
+id = "spd_fast_580"
+text = "当前时速约五百八十公里每小时，偏快，建议巡航四百公里每小时。"
+
+[[tokens]]
+id = "spd_fast_590"
+text = "当前时速约五百九十公里每小时，偏快，建议巡航四百公里每小时。"
+
+[[tokens]]
+id = "spd_fast_600"
+text = "当前时速约六百公里每小时，偏快，建议巡航四百公里每小时。"
+
+[[tokens]]
+id = "spd_slow_180"
+text = "当前时速约一百八十公里每小时，偏低，建议提速至三百四十公里每小时。"
+
+[[tokens]]
+id = "spd_slow_190"
+text = "当前时速约一百九十公里每小时，偏低，建议提速至三百四十公里每小时。"
+
+[[tokens]]
+id = "spd_slow_200"
+text = "当前时速约两百公里每小时，偏低，建议提速至三百四十公里每小时。"
+
+[[tokens]]
+id = "spd_slow_210"
+text = "当前时速约两百一十公里每小时，偏低，建议提速至三百四十公里每小时。"
+
+[[tokens]]
+id = "spd_slow_220"
+text = "当前时速约两百二十公里每小时，偏低，建议提速至三百四十公里每小时。"
+
+[[tokens]]
+id = "spd_slow_230"
+text = "当前时速约两百三十公里每小时，偏低，建议提速至三百四十公里每小时。"
+
+[[tokens]]
+id = "spd_slow_240"
+text = "当前时速约两百四十公里每小时，偏低，建议提速至三百四十公里每小时。"
+
+[[tokens]]
+id = "app_spd_370"
+text = "前方即将进近，当前时速约三百七十公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_spd_380"
+text = "前方即将进近，当前时速约三百八十公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_spd_390"
+text = "前方即将进近，当前时速约三百九十公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_spd_400"
+text = "前方即将进近，当前时速约四百公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_spd_410"
+text = "前方即将进近，当前时速约四百一十公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_spd_420"
+text = "前方即将进近，当前时速约四百二十公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_spd_430"
+text = "前方即将进近，当前时速约四百三十公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_spd_440"
+text = "前方即将进近，当前时速约四百四十公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_spd_450"
+text = "前方即将进近，当前时速约四百五十公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_spd_460"
+text = "前方即将进近，当前时速约四百六十公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_spd_470"
+text = "前方即将进近，当前时速约四百七十公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_spd_480"
+text = "前方即将进近，当前时速约四百八十公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_spd_490"
+text = "前方即将进近，当前时速约四百九十公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_spd_500"
+text = "前方即将进近，当前时速约五百公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_spd_510"
+text = "前方即将进近，当前时速约五百一十公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_spd_520"
+text = "前方即将进近，当前时速约五百二十公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_spd_530"
+text = "前方即将进近，当前时速约五百三十公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_spd_540"
+text = "前方即将进近，当前时速约五百四十公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_spd_550"
+text = "前方即将进近，当前时速约五百五十公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_spd_560"
+text = "前方即将进近，当前时速约五百六十公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_spd_570"
+text = "前方即将进近，当前时速约五百七十公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_spd_580"
+text = "前方即将进近，当前时速约五百八十公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_spd_590"
+text = "前方即将进近，当前时速约五百九十公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_spd_600"
+text = "前方即将进近，当前时速约六百公里每小时，建议提前减速至二百七十公里每小时。"
+
+[[tokens]]
+id = "app_alt_1100"
+text = "前方即将进近，当前高度约一千一百米，请提前规划下降。"
+
+[[tokens]]
+id = "app_alt_1200"
+text = "前方即将进近，当前高度约一千两百米，请提前规划下降。"
+
+[[tokens]]
+id = "app_alt_1300"
+text = "前方即将进近，当前高度约一千三百米，请提前规划下降。"
+
+[[tokens]]
+id = "app_alt_1400"
+text = "前方即将进近，当前高度约一千四百米，请提前规划下降。"
+
+[[tokens]]
+id = "app_alt_1500"
+text = "前方即将进近，当前高度约一千五百米，请提前规划下降。"
+
+[[tokens]]
+id = "app_alt_1600"
+text = "前方即将进近，当前高度约一千六百米，请提前规划下降。"
+
+[[tokens]]
+id = "app_alt_1700"
+text = "前方即将进近，当前高度约一千七百米，请提前规划下降。"
+
+[[tokens]]
+id = "app_alt_1800"
+text = "前方即将进近，当前高度约一千八百米，请提前规划下降。"
+
+[[tokens]]
+id = "app_alt_1900"
+text = "前方即将进近，当前高度约一千九百米，请提前规划下降。"
+
+[[tokens]]
+id = "app_alt_2000"
+text = "前方即将进近，当前高度约两千米，请提前规划下降。"
+
+[[tokens]]
+id = "app_alt_2100"
+text = "前方即将进近，当前高度约两千一百米，请提前规划下降。"
+
+[[tokens]]
+id = "app_alt_2200"
+text = "前方即将进近，当前高度约两千两百米，请提前规划下降。"
+
+[[tokens]]
+id = "app_alt_2300"
+text = "前方即将进近，当前高度约两千三百米，请提前规划下降。"
+
+[[tokens]]
+id = "app_alt_2400"
+text = "前方即将进近，当前高度约两千四百米，请提前规划下降。"
+
+[[tokens]]
+id = "app_alt_2500"
+text = "前方即将进近，当前高度约两千五百米，请提前规划下降。"
+
+[[tokens]]
+id = "ridge_to_500"
+text = "前方山脊，建议拉升至五百米，"
+
+[[tokens]]
+id = "ridge_to_600"
+text = "前方山脊，建议拉升至六百米，"
+
+[[tokens]]
+id = "ridge_to_700"
+text = "前方山脊，建议拉升至七百米，"
+
+[[tokens]]
+id = "ridge_to_800"
+text = "前方山脊，建议拉升至八百米，"
+
+[[tokens]]
+id = "ridge_to_900"
+text = "前方山脊，建议拉升至九百米，"
+
+[[tokens]]
+id = "ridge_to_1000"
+text = "前方山脊，建议拉升至一千米，"
+
+[[tokens]]
+id = "ridge_to_1100"
+text = "前方山脊，建议拉升至一千一百米，"
+
+[[tokens]]
+id = "ridge_to_1200"
+text = "前方山脊，建议拉升至一千两百米，"
+
+[[tokens]]
+id = "ridge_to_1300"
+text = "前方山脊，建议拉升至一千三百米，"
+
+[[tokens]]
+id = "ridge_to_1400"
+text = "前方山脊，建议拉升至一千四百米，"
+
+[[tokens]]
+id = "ridge_to_1500"
+text = "前方山脊，建议拉升至一千五百米，"
+
+[[tokens]]
+id = "ridge_to_1600"
+text = "前方山脊，建议拉升至一千六百米，"
+
+[[tokens]]
+id = "ridge_to_1700"
+text = "前方山脊，建议拉升至一千七百米，"
+
+[[tokens]]
+id = "ridge_to_1800"
+text = "前方山脊，建议拉升至一千八百米，"
+
+[[tokens]]
+id = "ridge_to_1900"
+text = "前方山脊，建议拉升至一千九百米，"
+
+[[tokens]]
+id = "ridge_to_2000"
+text = "前方山脊，建议拉升至两千米，"
+
+[[tokens]]
+id = "ridge_cur_200"
+text = "当前高度约两百米，请提前规划。"
+
+[[tokens]]
+id = "ridge_cur_300"
+text = "当前高度约三百米，请提前规划。"
+
+[[tokens]]
+id = "ridge_cur_400"
+text = "当前高度约四百米，请提前规划。"
+
+[[tokens]]
+id = "ridge_cur_500"
+text = "当前高度约五百米，请提前规划。"
+
+[[tokens]]
+id = "ridge_cur_600"
+text = "当前高度约六百米，请提前规划。"
+
+[[tokens]]
+id = "ridge_cur_700"
+text = "当前高度约七百米，请提前规划。"
+
+[[tokens]]
+id = "ridge_cur_800"
+text = "当前高度约八百米，请提前规划。"
+
+[[tokens]]
+id = "ridge_cur_900"
+text = "当前高度约九百米，请提前规划。"
+
+[[tokens]]
+id = "ridge_cur_1000"
+text = "当前高度约一千米，请提前规划。"
+
+[[tokens]]
+id = "ridge_cur_1100"
+text = "当前高度约一千一百米，请提前规划。"
+
+[[tokens]]
+id = "ridge_cur_1200"
+text = "当前高度约一千两百米，请提前规划。"
+
+[[tokens]]
+id = "ridge_cur_1300"
+text = "当前高度约一千三百米，请提前规划。"
+
+[[tokens]]
+id = "ridge_cur_1400"
+text = "当前高度约一千四百米，请提前规划。"
+
+[[tokens]]
+id = "ridge_cur_1500"
+text = "当前高度约一千五百米，请提前规划。"
+
+[[tokens]]
+id = "ridge_cur_1600"
+text = "当前高度约一千六百米，请提前规划。"
+
+[[tokens]]
+id = "ridge_cur_1700"
+text = "当前高度约一千七百米，请提前规划。"
+
+[[tokens]]
+id = "ridge_cur_1800"
+text = "当前高度约一千八百米，请提前规划。"
+
+[[tokens]]
+id = "apt_0"
+text = "本班飞往椰子机场，"
+
+[[tokens]]
+id = "apt_1"
+text = "本班飞往尘土峡谷，"
+
+[[tokens]]
+id = "apt_2"
+text = "本班飞往后悔山，"
+
+[[tokens]]
+id = "apt_3"
+text = "本班飞往平原镇国际机场，"
+
+[[tokens]]
+id = "apt_4"
+text = "本班飞往嘿哈国际机场，"
+
+[[tokens]]
+id = "apt_5"
+text = "本班飞往遗忘堡，"
+
+[[tokens]]
+id = "apt_6"
+text = "本班飞往山羊崖，"
+
+[[tokens]]
+id = "brief_clear"
+text = "全程晴空，注意平稳起降。"
+
+[[tokens]]
+id = "brief_storm"
+text = "沿途有雷暴天气，注意防冰与稳杆。"
+
+[[tokens]]
+id = "brief_ice"
+text = "沿途有结冰雨雪区，留意机翼除冰。"
+
+[[tokens]]
+id = "brief_turb"
+text = "沿途有颠簸气流，请系好安全带。"
+
+[[tokens]]
+id = "brief_air_pockets"
+text = "沿途有气穴颠簸，注意高度波动。"
+
+[[tokens]]
+id = "brief_ridge"
+text = "航线需翻越山脊，请提前拉升高度。"
+
+[[tokens]]
+id = "brief_night"
+text = "本次为夜间飞行，进近请提前控速对准。"
+
+[[tokens]]
+id = "brief_high_danger"
+text = "本班航段危险度较高，请留足修正余量。"

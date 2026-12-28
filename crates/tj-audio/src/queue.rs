@@ -208,6 +208,24 @@ impl PriorityAudioQueue {
         self.heap.clear();
     }
 
+    /// Retains only requests matching `is_en` and refreshes their enqueue timestamp so a
+    /// brief cross-language pack load never expires P0/P1 alerts emitted for the new language.
+    pub fn retain_language_and_refresh(&mut self, is_en: bool, now: Instant) {
+        let kept: Vec<QueuedRequest> = self
+            .heap
+            .drain()
+            .filter_map(|mut item| {
+                if item.req.language.is_en() == is_en {
+                    item.enqueued_at = now;
+                    Some(item)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        self.heap = kept.into_iter().collect();
+    }
+
     pub fn len(&self) -> usize {
         self.heap.len()
     }
@@ -308,6 +326,7 @@ mod tests {
             event_key: Cow::Borrowed(event_key),
             created_at_ms: 0,
             spoken_tokens: Vec::new(),
+            language: tj_core::UiLanguage::ZhCn,
         }
     }
 

@@ -434,7 +434,8 @@ impl GObjects {
         out: &mut FilteredWorldObjects,
     ) -> Result<(), ReaderError> {
         out.clear();
-        self.read_items_into(mem, true, items, chunk_buf)?;
+        // Never allow partial chunk scans to overwrite live entity tables or fake WorldUnloaded.
+        self.read_items_into(mem, false, items, chunk_buf)?;
         self.read_headers_coalesced_into(mem, items.as_mut_slice(), headers, block_buf);
 
         // `drain(..)` keeps the headers Vec capacity for the next scan.

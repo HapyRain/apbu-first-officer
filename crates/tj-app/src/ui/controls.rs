@@ -488,7 +488,13 @@ pub fn slim_slider(
 }
 
 /// Renders a physical dual-layer keycap combo like `[Ctrl] + [Alt] + [M]`.
-pub fn keycap_combo(ui: &mut Ui, binding: &str, listening: bool, now_secs: f64) {
+pub fn keycap_combo(
+    ui: &mut Ui,
+    binding: &str,
+    listening: bool,
+    now_secs: f64,
+    lang: tj_core::UiLanguage,
+) {
     if listening {
         let pulse = 0.45 + 0.55 * (((now_secs * 2.5 * std::f64::consts::TAU).sin() as f32) * 0.5 + 0.5);
         Frame::new()
@@ -498,9 +504,13 @@ pub fn keycap_combo(ui: &mut Ui, binding: &str, listening: bool, now_secs: f64) 
             .inner_margin(egui::Margin::symmetric(12, 4))
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new("按下新组合键 · Esc 取消")
-                        .size(12.0)
-                        .color(ui_palette::ACCENT_TEXT),
+                    RichText::new(crate::ui::i18n::tr(
+                        lang,
+                        "按下新组合键 · Esc 取消",
+                        "Press combo · Esc to cancel",
+                    ))
+                    .size(12.0)
+                    .color(ui_palette::ACCENT_TEXT),
                 );
             });
         return;
@@ -509,7 +519,7 @@ pub fn keycap_combo(ui: &mut Ui, binding: &str, listening: bool, now_secs: f64) 
     let trimmed = binding.trim();
     if trimmed.is_empty() {
         ui.label(
-            RichText::new("未绑定")
+            RichText::new(crate::ui::i18n::tr(lang, "未绑定", "Unbound"))
                 .size(12.0)
                 .color(ui_palette::TEXT_TERTIARY),
         );

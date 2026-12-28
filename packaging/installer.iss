@@ -4,7 +4,7 @@
 
 #define MyAppName "APBU First Officer"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.1"
+  #define MyAppVersion "0.2.0"
 #endif
 #define MyAppExeName "apbu-first-officer.exe"
 

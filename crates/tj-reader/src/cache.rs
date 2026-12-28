@@ -86,6 +86,7 @@ impl ScanCache {
             let mut file = fs::File::create(&tmp_path)?;
             file.write_all(json.as_bytes())?;
             file.flush()?;
+            file.sync_all()?;
         }
         if let Err(_e) = fs::rename(&tmp_path, path) {
             // Fallback for platforms where rename refuses to replace an existing file.

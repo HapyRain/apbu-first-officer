@@ -240,13 +240,18 @@ impl SnapLogReplaySource {
     }
 
     fn prepare_restart(&mut self) -> SourceEvent {
-        self.cursor = self.start_index;
+        let restart_idx = if self.start_index < self.snapshots.len() {
+            self.start_index
+        } else {
+            0
+        };
+        self.cursor = restart_idx;
         self.prev_emitted_ms = None;
         self.controller.set_finished(false);
         self.restart_count = self.restart_count.saturating_add(1);
         let (base_epoch, start_ms) = self
             .snapshots
-            .get(self.start_index)
+            .get(restart_idx)
             .map(|s| (s.world_epoch, s.captured_at_ms))
             .unwrap_or((1, 0));
         self.controller
@@ -1286,6 +1291,21 @@ mod tests {
             watcher.join().expect("watcher thread"),
             "finished flag should be true while parked at EOF"
         );
+
+        // Starting past EOF still restarts from frame 0 on Restart.
+        let mut past_eof = SnapLogReplaySource::new(
+            path.clone(),
+            999.0,
+            ReplaySpeed::Instant,
+            ReplayRoleOverride::Auto,
+            Arc::new(ReplayController::new(1.0)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("open past-eof replay");
+        assert_eq!(past_eof.cursor, past_eof.snapshots.len());
+        let ev = past_eof.prepare_restart();
+        assert!(matches!(ev, SourceEvent::WorldUnloaded { .. }));
+        assert_eq!(past_eof.cursor, 0);
 
         let _ = fs::remove_file(&path);
     }

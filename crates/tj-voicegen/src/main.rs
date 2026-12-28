@@ -36,6 +36,13 @@ use crate::provider::{
 };
 
 const MAX_P0_EFFECTIVE_CHARS: usize = 16;
+const MAX_P0_EFFECTIVE_WORDS_EN: usize = 8;
+
+fn p0_word_count(text: &str) -> usize {
+    text.split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .count()
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "tj-voicegen", about = "APBU First Officer offline voicepack & earcon builder")]
@@ -53,14 +60,20 @@ enum PackSelection {
     All,
     ProNav,
     MemeCopilot,
+    ProNavEn,
 }
 
 impl PackSelection {
     fn resolve(self) -> Vec<VoicePackId> {
         match self {
-            Self::All => vec![VoicePackId::ProNav, VoicePackId::MemeCopilot],
+            Self::All => vec![
+                VoicePackId::ProNav,
+                VoicePackId::MemeCopilot,
+                VoicePackId::ProNavEn,
+            ],
             Self::ProNav => vec![VoicePackId::ProNav],
             Self::MemeCopilot => vec![VoicePackId::MemeCopilot],
+            Self::ProNavEn => vec![VoicePackId::ProNavEn],
         }
     }
 }
@@ -122,6 +135,7 @@ enum Commands {
 enum PackArg {
     ProNav,
     MemeCopilot,
+    ProNavEn,
 }
 
 impl From<PackArg> for VoicePackId {
@@ -129,6 +143,7 @@ impl From<PackArg> for VoicePackId {
         match value {
             PackArg::ProNav => Self::ProNav,
             PackArg::MemeCopilot => Self::MemeCopilot,
+            PackArg::ProNavEn => Self::ProNavEn,
         }
     }
 }
@@ -211,9 +226,10 @@ fn cmd_check(
         for missing in expected.difference(&seen) {
             errors.push(format!("{}: missing ClipId `{}`", pack_id.as_str(), missing.as_str()));
         }
-        if pack_id == VoicePackId::ProNav {
-            let expected_toks: HashSet<SpeechToken> = SpeechToken::ALL.iter().copied().collect();
-            let seen_toks: HashSet<SpeechToken> = manifest.tokens.iter().map(|t| t.id).collect();
+        if matches!(pack_id, VoicePackId::ProNav | VoicePackId::ProNavEn) {
+            let expected_toks = tj_core::pro_nav_token_ids();
+            let seen_toks: HashSet<SpeechToken> =
+                manifest.tokens.iter().map(|t| t.id.clone()).collect();
             for missing in expected_toks.difference(&seen_toks) {
                 errors.push(format!(
                     "{}: missing SpeechToken `{}`",
@@ -221,6 +237,40 @@ fn cmd_check(
                     missing.as_str()
                 ));
             }
+            for extra in seen_toks.difference(&expected_toks) {
+                errors.push(format!(
+                    "{}: unexpected extra SpeechToken `{}`",
+                    pack_id.as_str(),
+                    extra.as_str()
+                ));
+            }
+            let catalog = if pack_id == VoicePackId::ProNavEn {
+                tj_core::pro_nav_en_token_catalog()
+            } else {
+                tj_core::pro_nav_token_catalog()
+            };
+            let expected_text: std::collections::HashMap<&str, &str> = catalog
+                .iter()
+                .map(|(id, text)| (id.as_str(), text.as_str()))
+                .collect();
+            for tok in &manifest.tokens {
+                if let Some(&want) = expected_text.get(tok.id.as_str()) {
+                    if tok.text != want {
+                        errors.push(format!(
+                            "{}: token `{}` text drifted (manifest=`{}`, catalog=`{want}`)",
+                            pack_id.as_str(),
+                            tok.id.as_str(),
+                            tok.text
+                        ));
+                    }
+                }
+            }
+        } else if !manifest.tokens.is_empty() {
+            errors.push(format!(
+                "{}: must not declare speech tokens (found {})",
+                pack_id.as_str(),
+                manifest.tokens.len()
+            ));
         }
         if let Err(err) =
             validate_doubao_voice_resource(&manifest.doubao.resource_id, &manifest.doubao.voice_type)
@@ -231,18 +281,45 @@ fn cmd_check(
         let mut total_variants = 0usize;
         let mut total_chars = 0usize;
         for entry in &manifest.clips {
-            let is_p0 = entry.id.policy().priority == Priority::P0Critical;
+            let want_prio = entry.id.policy().priority;
+            if let Some(prio_str) = entry.priority.as_deref() {
+                let expected_prio = match want_prio {
+                    Priority::P0Critical => "p0",
+                    Priority::P1High => "p1",
+                    Priority::P2Normal => "p2",
+                    Priority::P3Low => "p3",
+                };
+                if prio_str != expected_prio {
+                    errors.push(format!(
+                        "{}: clip `{}` priority mismatch (manifest={prio_str}, policy={expected_prio})",
+                        pack_id.as_str(),
+                        entry.id.as_str()
+                    ));
+                }
+            }
+            let is_p0 = want_prio == Priority::P0Critical;
             for (idx, text) in entry.variants.iter().enumerate() {
                 total_variants += 1;
                 total_chars += text.chars().count();
                 if is_p0 {
-                    let eff = effective_char_count(text);
-                    if eff > MAX_P0_EFFECTIVE_CHARS {
-                        errors.push(format!(
-                            "{}: P0 clip `{}` v{idx} has {eff} effective chars (max {MAX_P0_EFFECTIVE_CHARS})",
-                            pack_id.as_str(),
-                            entry.id.as_str()
-                        ));
+                    if pack_id == VoicePackId::ProNavEn {
+                        let words = p0_word_count(text);
+                        if words > MAX_P0_EFFECTIVE_WORDS_EN {
+                            errors.push(format!(
+                                "{}: P0 clip `{}` v{idx} has {words} words (max {MAX_P0_EFFECTIVE_WORDS_EN})",
+                                pack_id.as_str(),
+                                entry.id.as_str()
+                            ));
+                        }
+                    } else {
+                        let eff = effective_char_count(text);
+                        if eff > MAX_P0_EFFECTIVE_CHARS {
+                            errors.push(format!(
+                                "{}: P0 clip `{}` v{idx} has {eff} effective chars (max {MAX_P0_EFFECTIVE_CHARS})",
+                                pack_id.as_str(),
+                                entry.id.as_str()
+                            ));
+                        }
                     }
                 }
             }
@@ -345,13 +422,6 @@ async fn cmd_build(
     prune: bool,
     dry_run: bool,
 ) -> Result<()> {
-    let provider = if dry_run {
-        None
-    } else {
-        Some(Arc::new(
-            ActiveProvider::from_env(provider_kind).map_err(|e| anyhow::anyhow!(e))?,
-        ))
-    };
     let limiter = RateLimiter::new(qps);
     let ext = extension_for(encoder);
     let resource_id_override = matches!(provider_kind, ProviderKind::DoubaoV3)
@@ -363,19 +433,48 @@ async fn cmd_build(
         })
         .flatten();
 
-    for pack_id in selection.resolve() {
+    if prune && ext != "ogg" {
+        bail!("--prune only supports OGG encoders (`native`/`ffmpeg`) to avoid deleting runtime .ogg assets");
+    }
+    if prune && clip_filter.is_some() {
+        eprintln!("[prune] skipped because --clip filter is set");
+    }
+
+    // Pre-flight check provider vs resource compatibility for every selected pack BEFORE checking
+    // API credentials or spending any calls so `--pack all` never fails halfway through.
+    let packs = selection.resolve();
+    for &pack_id in &packs {
+        if pack_id == VoicePackId::ProNavEn && matches!(provider_kind, ProviderKind::Doubao3) {
+            bail!("pro_nav_en uses Seed-TTS 2.0; run Chinese packs with `--provider doubao-3` and English with `--pack pro-nav-en --provider doubao-v3`");
+        }
+        if matches!(pack_id, VoicePackId::ProNav | VoicePackId::MemeCopilot)
+            && matches!(provider_kind, ProviderKind::DoubaoV3)
+        {
+            bail!("{} uses Seed-TTS 3.0; run Chinese packs with `--provider doubao-3` and English with `--pack pro-nav-en --provider doubao-v3`", pack_id.as_str());
+        }
+        let manifest = load_manifest(assets.join("voicepacks").join(pack_id.as_str()).join("manifest.toml"))?;
+        let effective_res = resource_id_override
+            .as_deref()
+            .unwrap_or(&manifest.doubao.resource_id);
+        validate_doubao_voice_resource(effective_res, &manifest.doubao.voice_type)
+            .map_err(|err| anyhow::anyhow!("{}: {err}", pack_id.as_str()))?;
+    }
+
+    let provider = if dry_run {
+        None
+    } else {
+        Some(Arc::new(
+            ActiveProvider::from_env(provider_kind).map_err(|e| anyhow::anyhow!(e))?,
+        ))
+    };
+
+    for pack_id in packs {
         let pack_dir = assets.join("voicepacks").join(pack_id.as_str());
         let manifest_path = pack_dir.join("manifest.toml");
         let lock_path = pack_dir.join("build_lock.json");
         let clips_dir = pack_dir.join("clips");
         let manifest = load_manifest(&manifest_path)?;
         let dsp_hash = compute_dsp_profile_hash(&manifest.dsp);
-        let mut token_dsp = manifest.dsp.clone();
-        token_dsp.trim_lead_threshold_db = -38.0;
-        token_dsp.trim_trail_threshold_db = -42.0;
-        token_dsp.lead_pad_ms = 4;
-        token_dsp.trail_pad_ms = 14;
-        let token_dsp_hash = compute_dsp_profile_hash(&token_dsp);
         let lock = Arc::new(Mutex::new(BuildLock::load_or_empty(
             &lock_path,
             pack_id.as_str(),
@@ -384,6 +483,7 @@ async fn cmd_build(
 
         let mut valid_files = HashSet::new();
         let mut valid_token_files = HashSet::new();
+        let mut valid_lock_keys = HashSet::new();
         let mut jobs = Vec::new();
         let effective_provider_id = provider
             .as_ref()
@@ -407,6 +507,7 @@ async fn cmd_build(
                     .to_string();
                 let emotion_scale = entry.emotion_scale.or(manifest.doubao.emotion_scale);
                 let key = lock_key(entry.id.as_str(), variant_index);
+                valid_lock_keys.insert(key.clone());
                 let effective_resource_id = resource_id_override
                     .as_deref()
                     .unwrap_or(&manifest.doubao.resource_id);
@@ -464,6 +565,7 @@ async fn cmd_build(
             let emotion = manifest.doubao.emotion.clone();
             let emotion_scale = manifest.doubao.emotion_scale;
             let key = format!("tok:{}", tok.id.as_str());
+            valid_lock_keys.insert(key.clone());
             let effective_resource_id = resource_id_override
                 .as_deref()
                 .unwrap_or(&manifest.doubao.resource_id);
@@ -476,7 +578,7 @@ async fn cmd_build(
                 emotion_scale,
                 loudness_rate: manifest.doubao.loudness_rate,
                 sample_rate: manifest.doubao.sample_rate,
-                dsp_profile_hash: &token_dsp_hash,
+                dsp_profile_hash: &dsp_hash,
                 text: &tok.text,
             });
 
@@ -489,7 +591,7 @@ async fn cmd_build(
                 rel_path,
                 out_path,
                 source_hash,
-                token_dsp.clone(),
+                manifest.dsp.clone(),
                 SynthParams {
                     pack_id: pack_id.as_str().to_string(),
                     clip_id: tok.id.as_str().to_string(),
@@ -608,6 +710,15 @@ async fn cmd_build(
                         }
                     }
                 }
+            }
+            // Drop stale lock entries matching pruned clips/tokens so build_lock.json stays clean.
+            let mut guard = lock.lock().await;
+            let before = guard.entries.len();
+            guard.entries.retain(|k, _| valid_lock_keys.contains(k));
+            let removed = before.saturating_sub(guard.entries.len());
+            if removed > 0 {
+                guard.save_atomic(&lock_path)?;
+                println!("[prune] removed {removed} stale lock entr(y/ies) from {}", lock_path.display());
             }
         }
     }

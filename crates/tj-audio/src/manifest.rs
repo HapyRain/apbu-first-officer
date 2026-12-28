@@ -165,7 +165,7 @@ impl VoicePackManifest {
         let mut seen_tokens = HashSet::with_capacity(self.tokens.len());
         for tok in &self.tokens {
             let tok_str = tok.id.as_str();
-            if !seen_tokens.insert(tok.id) {
+            if !seen_tokens.insert(&tok.id) {
                 return Err(ManifestError::DuplicateTokenId(tok_str.to_string()));
             }
             if tok.text.trim().is_empty() {

@@ -86,7 +86,7 @@ impl ApproachCoach {
     ) {
         let now_ms = snap.captured_at_ms;
         let Some(f) = snap.flight else {
-            self.prev_phase = Some(snap.phase);
+            // Preserve prev_phase / prev_airborne so a missing Plane frame cannot swallow ApproachEntered.
             return;
         };
 

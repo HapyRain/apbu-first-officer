@@ -71,7 +71,7 @@ impl ChecklistTracker {
         self.prev_cockpit = is_cockpit;
 
         let Some(f) = snap.flight else {
-            self.prev_phase = Some(snap.phase);
+            // Preserve prev_phase / prev_airborne so a missing Plane frame cannot swallow a phase edge.
             return;
         };
 

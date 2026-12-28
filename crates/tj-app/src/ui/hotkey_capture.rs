@@ -1,5 +1,5 @@
 use egui::{Event, Key, Modifiers};
-use tj_core::HotkeyConfig;
+use tj_core::{HotkeyConfig, UiLanguage};
 
 use crate::shell::HotkeyAction;
 
@@ -37,12 +37,24 @@ pub enum CaptureOutcome {
 /// `win_down` must be true while either Windows key is physically held: egui-winit on Windows
 /// drops `Super` from `Modifiers`, so `Win+Shift+X` / `Win+G` would otherwise be recorded as
 /// `Shift+X` / bare `G` and registered as a global shortcut.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn poll_capture_event(
     events: &[Event],
     target: HotkeyAction,
     cfg: &HotkeyConfig,
     win_down: bool,
 ) -> CaptureOutcome {
+    poll_capture_event_lang(events, target, cfg, win_down, UiLanguage::ZhCn)
+}
+
+pub fn poll_capture_event_lang(
+    events: &[Event],
+    target: HotkeyAction,
+    cfg: &HotkeyConfig,
+    win_down: bool,
+    lang: UiLanguage,
+) -> CaptureOutcome {
+    let is_en = lang.is_en();
     for ev in events {
         let Event::Key {
             key,
@@ -61,7 +73,12 @@ pub fn poll_capture_event(
 
         if win_down {
             return CaptureOutcome::Invalid(
-                "不支持 Win 组合键（系统保留，且 Windows 下无法可靠录制）".to_string(),
+                if is_en {
+                    "Win-key chords are not supported (reserved by Windows)"
+                } else {
+                    "不支持 Win 组合键（系统保留，且 Windows 下无法可靠录制）"
+                }
+                .to_string(),
             );
         }
 
@@ -71,10 +88,24 @@ pub fn poll_capture_event(
 
         // Forbidden system-critical combinations.
         if modifiers.mac_cmd || modifiers.command && cfg!(target_os = "macos") {
-            return CaptureOutcome::Invalid("不支持系统保留快捷键".to_string());
+            return CaptureOutcome::Invalid(
+                if is_en {
+                    "System-reserved shortcut is not supported"
+                } else {
+                    "不支持系统保留快捷键"
+                }
+                .to_string(),
+            );
         }
         if modifiers.alt && *key == Key::F4 {
-            return CaptureOutcome::Invalid("禁止绑定 Alt+F4".to_string());
+            return CaptureOutcome::Invalid(
+                if is_en {
+                    "Alt+F4 cannot be bound"
+                } else {
+                    "禁止绑定 Alt+F4"
+                }
+                .to_string(),
+            );
         }
 
         let binding = format_combo(*modifiers, key_name);
@@ -85,25 +116,51 @@ pub fn poll_capture_event(
             other != target && other.get(cfg).eq_ignore_ascii_case(&binding)
         });
         if let Some(other) = conflict_with {
+            let lbl = other.label_for(lang);
             return CaptureOutcome::NeedsConfirm {
                 binding,
-                warning: format!("与「{}」重复，是否清空原绑定并替换？", other.label()),
+                warning: if is_en {
+                    format!("Conflicts with \"{lbl}\". Clear old binding and replace?")
+                } else {
+                    format!("与「{lbl}」重复，是否清空原绑定并替换？")
+                },
                 conflict_with: Some(other),
             };
         }
 
-        // Warn on bare game keys or Steam screenshot key (F12).
-        let is_bare_game_key = no_mods
-            && matches!(
-                key,
-                Key::W | Key::A | Key::S | Key::D | Key::E | Key::B | Key::H | Key::Space | Key::F12
-            );
-        if is_bare_game_key {
+        // Warn on any bare non-function key (and Steam screenshot key F12) so single letters/digits
+        // cannot silently hijack global input without explicit user confirmation.
+        let is_function_key = matches!(
+            key,
+            Key::F1
+                | Key::F2
+                | Key::F3
+                | Key::F4
+                | Key::F5
+                | Key::F6
+                | Key::F7
+                | Key::F8
+                | Key::F9
+                | Key::F10
+                | Key::F11
+                | Key::F13
+                | Key::F14
+                | Key::F15
+                | Key::F16
+                | Key::F17
+                | Key::F18
+                | Key::F19
+                | Key::F20
+        );
+        let is_bare_risky_key = no_mods && !is_function_key;
+        if is_bare_risky_key {
             return CaptureOutcome::NeedsConfirm {
                 binding,
-                warning: format!(
-                    "「{key_name}」可能与游戏操控或 Steam 截图冲突，确定使用？"
-                ),
+                warning: if is_en {
+                    format!("\"{key_name}\" has no modifier and may conflict with typing, game controls, or Steam screenshot. Use anyway?")
+                } else {
+                    format!("「{key_name}」未配合修饰键，可能与输入、游戏操控或 Steam 截图冲突，确定使用？")
+                },
                 conflict_with: None,
             };
         }
@@ -251,7 +308,7 @@ mod tests {
             CaptureOutcome::Captured(ref s) if s == "Ctrl+Alt+Shift+M"
         ));
 
-        // Bare G is captured (not on the game-key warning list) when Win is not held.
+        // Bare G now warns because any bare non-function key can hijack typing/games.
         assert!(matches!(
             poll_capture_event(
                 &[key_event(Key::G, Modifiers::default())],
@@ -259,7 +316,18 @@ mod tests {
                 &cfg,
                 false
             ),
-            CaptureOutcome::Captured(ref s) if s == "G"
+            CaptureOutcome::NeedsConfirm { conflict_with: None, .. }
+        ));
+
+        // Bare F9 (non-F12 function key) is still captured directly.
+        assert!(matches!(
+            poll_capture_event(
+                &[key_event(Key::F9, Modifiers::default())],
+                HotkeyAction::ToggleMute,
+                &cfg,
+                false
+            ),
+            CaptureOutcome::Captured(ref s) if s == "F9"
         ));
 
         // Bare W warns about game controls.

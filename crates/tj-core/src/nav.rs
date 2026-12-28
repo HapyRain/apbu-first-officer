@@ -8,6 +8,7 @@ use crate::snapshot::{
     FlightFlags, FlightPhase, FlightTelemetry, GameSnapshot, ThreatInfo, ThreatKind, Waypoint,
     WeatherKind,
 };
+use crate::speech_tokens::mps_to_kmh_rounded_10;
 use crate::ui_contract::ThreatHudIndicator;
 
 /// Remaining distance meters (进近末端) below which off-route guidance is muted in Approach.
@@ -676,7 +677,7 @@ impl NavTracker {
                         let dist_m = rx - px;
                         if (1_500.0..=5_500.0).contains(&dist_m) && f.alt < ralt + 120.0 {
                             self.ridge_announced = true;
-                            let recommended_alt_m = ((ralt + 150.0) / 50.0).ceil() * 50.0;
+                            let recommended_alt_m = ((ralt + 150.0) / 100.0).ceil() * 100.0;
                             out.events.push(DomainEvent::UpcomingRidgeAhead {
                                 dist_km: dist_m / 1000.0,
                                 ridge_alt_m: ralt,
@@ -725,35 +726,37 @@ impl NavTracker {
             }
         }
 
-        // 5d. Cruise airspeed coaching & periodic speed readout
+        // 5d. Cruise airspeed coaching & periodic speed readout (km/h, rounded to 10 km/h)
         if snap.phase == FlightPhase::Cruise && f.speed.is_finite() && f.alt.is_finite() {
             let entered = *self.cruise_entered_ms.get_or_insert(now_ms);
-            let current_mps = f.speed.clamp(0.0, 999.0).round() as u16;
+            let current_kmh = mps_to_kmh_rounded_10(f.speed);
             let alt_m = f.alt.clamp(0.0, 9999.0).round() as u16;
 
             if rem_m.is_none_or(|r| r > 8_500.0) && f.alt > 200.0 {
-                if f.speed > 138.0 {
+                // Thresholds avoid overlap at 500 km/h (138.9 m/s): TooFast triggers at >505 km/h
+                // (speaks 510+), while 240..252 km/h is a deliberate quiet hysteresis band.
+                if f.speed > 140.3 {
                     let since = *self.fast_since_ms.get_or_insert(now_ms);
                     self.slow_since_ms = None;
                     if now_ms.saturating_sub(since) >= 8_000 {
                         self.fast_since_ms = None;
                         self.last_periodic_speed_ms = Some(now_ms);
                         out.events.push(DomainEvent::CruiseSpeedAdvisory {
-                            current_mps,
-                            suggested_mps: 110,
+                            current_kmh,
+                            suggested_kmh: 400,
                             alt_m,
                             kind: SpeedAdvisoryKind::TooFast,
                         });
                     }
-                } else if f.speed < 66.0 && f.alt > 250.0 {
+                } else if f.speed < 66.7 && f.alt > 250.0 {
                     let since = *self.slow_since_ms.get_or_insert(now_ms);
                     self.fast_since_ms = None;
                     if now_ms.saturating_sub(since) >= 6_000 {
                         self.slow_since_ms = None;
                         self.last_periodic_speed_ms = Some(now_ms);
                         out.events.push(DomainEvent::CruiseSpeedAdvisory {
-                            current_mps,
-                            suggested_mps: 95,
+                            current_kmh,
+                            suggested_kmh: 340,
                             alt_m,
                             kind: SpeedAdvisoryKind::TooSlow,
                         });
@@ -761,7 +764,7 @@ impl NavTracker {
                 } else {
                     self.fast_since_ms = None;
                     self.slow_since_ms = None;
-                    if (70.0..=135.0).contains(&f.speed)
+                    if (70.0..=138.9).contains(&f.speed)
                         && f.off_route < 250.0
                         && now_ms.saturating_sub(entered) >= 35_000
                         && self
@@ -770,8 +773,8 @@ impl NavTracker {
                     {
                         self.last_periodic_speed_ms = Some(now_ms);
                         out.events.push(DomainEvent::CruiseSpeedAdvisory {
-                            current_mps,
-                            suggested_mps: 110,
+                            current_kmh,
+                            suggested_kmh: 400,
                             alt_m,
                             kind: SpeedAdvisoryKind::PeriodicNormal,
                         });
@@ -792,15 +795,15 @@ impl NavTracker {
             && f.alt.is_finite()
         {
             if let Some(rem) = rem_m {
-                let current_mps = f.speed.clamp(0.0, 999.0).round() as u16;
+                let current_kmh = mps_to_kmh_rounded_10(f.speed);
                 let current_alt_m = f.alt.clamp(0.0, 9999.0).round() as u16;
                 if (5_000.0..=8_500.0).contains(&rem) {
                     if !self.pre_slow_latched && f.speed > 102.0 {
                         self.pre_slow_latched = true;
                         out.events.push(DomainEvent::ApproachPlanAdvisory {
                             kind: ApproachPlanKind::PreSlowDown,
-                            current_mps,
-                            target_mps: 75,
+                            current_kmh,
+                            target_kmh: 270,
                             current_alt_m,
                         });
                     }
@@ -808,8 +811,8 @@ impl NavTracker {
                         self.pre_descend_latched = true;
                         out.events.push(DomainEvent::ApproachPlanAdvisory {
                             kind: ApproachPlanKind::PreDescend,
-                            current_mps,
-                            target_mps: 75,
+                            current_kmh,
+                            target_kmh: 270,
                             current_alt_m,
                         });
                     }
@@ -820,8 +823,8 @@ impl NavTracker {
                             self.brief_night_latched = true;
                             out.events.push(DomainEvent::ApproachPlanAdvisory {
                                 kind: ApproachPlanKind::NightApproach,
-                                current_mps,
-                                target_mps: 75,
+                                current_kmh,
+                                target_kmh: 270,
                                 current_alt_m,
                             });
                         }
@@ -829,8 +832,8 @@ impl NavTracker {
                             self.brief_danger_latched = true;
                             out.events.push(DomainEvent::ApproachPlanAdvisory {
                                 kind: ApproachPlanKind::HighDangerApproach,
-                                current_mps,
-                                target_mps: 75,
+                                current_kmh,
+                                target_kmh: 270,
                                 current_alt_m,
                             });
                         }

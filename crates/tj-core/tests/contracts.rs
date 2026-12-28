@@ -15,7 +15,7 @@ use tj_core::{
 
 #[test]
 fn clip_id_catalog_counts_and_round_trips() {
-    assert_eq!(ClipId::COUNT, 121);
+    assert_eq!(ClipId::COUNT, 122);
     assert_eq!(ClipId::ALL.len(), ClipId::COUNT);
 
     let mut seen_ids = HashSet::new();
@@ -58,7 +58,7 @@ fn clip_id_catalog_counts_and_round_trips() {
 
     assert_eq!(p0, 17);
     assert_eq!(p1, 21);
-    assert_eq!(p2, 46);
+    assert_eq!(p2, 47);
     assert_eq!(p3, 37);
     assert_eq!(standby, 27);
     assert_eq!(crash_gated, vec![ClipId::Crashed, ClipId::DitchedWater]);
@@ -88,6 +88,7 @@ fn user_config_toml_matches_contract_and_sanitizes() {
 
     assert_eq!(parsed_value["general"]["launch_on_startup"].as_bool(), Some(false));
     assert_eq!(parsed_value["general"]["open_settings_on_start"].as_bool(), Some(false));
+    assert_eq!(parsed_value["general"]["language"].as_str(), Some("zh_cn"));
 
     assert_eq!(parsed_value["audio"]["voice_pack"].as_str(), Some("pro_nav"));
     assert_eq!(parsed_value["audio"]["tier"].as_str(), Some("standard"));
@@ -123,8 +124,18 @@ fn user_config_toml_matches_contract_and_sanitizes() {
     // Partial TOML loads defaults cleanly.
     let partial: UserConfig = toml::from_str("[audio]\nvoice_pack = \"meme_copilot\"\n").unwrap();
     assert_eq!(partial.audio.voice_pack, VoicePackId::MemeCopilot);
+    assert_eq!(partial.general.language, tj_core::UiLanguage::ZhCn);
     assert_eq!(partial.hud.anchor, HudAnchor::TopCenter);
     assert_eq!(partial.schema_version, 1);
+
+    // Language enforces valid voice packs (English -> single ProNavEn pack only).
+    let mut en_cfg = UserConfig::default();
+    en_cfg.general.language = tj_core::UiLanguage::EnUs;
+    en_cfg.audio.voice_pack = VoicePackId::MemeCopilot;
+    assert_eq!(en_cfg.sanitized().audio.voice_pack, VoicePackId::ProNavEn);
+    let mut zh_cfg = UserConfig::default();
+    zh_cfg.audio.voice_pack = VoicePackId::ProNavEn;
+    assert_eq!(zh_cfg.sanitized().audio.voice_pack, VoicePackId::ProNav);
 
     // Sanitized clamping.
     let mut dirty = UserConfig {
@@ -411,6 +422,7 @@ fn ui_view_model_and_app_command_round_trip() {
         event_key: Cow::Borrowed("gpws_pull_up"),
         created_at_ms: 12_345,
         spoken_tokens: Vec::new(),
+        language: tj_core::UiLanguage::ZhCn,
     };
     let req_json = serde_json::to_string(&req).unwrap();
     let req_back: VoiceRequest = serde_json::from_str(&req_json).unwrap();

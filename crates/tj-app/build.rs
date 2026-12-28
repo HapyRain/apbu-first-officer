@@ -25,7 +25,7 @@ fn main() {
     let icon = root.join("assets").join("icons").join("apbu_first_officer.ico");
     let manifest = root.join("packaging").join("apbu-first-officer.exe.manifest");
 
-    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.1".into());
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.0".into());
     let mut parts: Vec<u32> = version
         .split(|c: char| !c.is_ascii_digit())
         .filter_map(|p| p.parse().ok())

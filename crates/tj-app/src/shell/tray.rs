@@ -1,8 +1,13 @@
+use std::cell::{Cell, RefCell};
+
 use tj_core::{
-    AttachStatus, FlightPhase, GuidanceTier, RoleMode, SessionMode, UserConfig, VoicePackId,
+    AttachStatus, FlightPhase, GuidanceTier, RoleMode, SessionMode, UiLanguage, UserConfig,
+    VoicePackId,
 };
 use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+
+use crate::ui::i18n::{phase_label, role_label, tr};
 
 /// Actions emitted when the user clicks a tray menu item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,70 +26,83 @@ pub enum TrayAction {
 /// Owned tray icon + menu handles living exclusively on the `T5` Win32 Shell thread.
 pub struct TrayController {
     tray: TrayIcon,
+    lang: Cell<UiLanguage>,
+    last_status: RefCell<(AttachStatus, RoleMode, SessionMode, u8, FlightPhase, bool)>,
     status_item: MenuItem,
+    open_settings_item: MenuItem,
     open_settings_id: MenuId,
     show_hud_item: CheckMenuItem,
     unlock_drag_item: CheckMenuItem,
+    reset_hud_item: MenuItem,
     reset_hud_id: MenuId,
+    pack_sub: Submenu,
     pack_pro_item: CheckMenuItem,
     pack_meme_item: CheckMenuItem,
+    tier_sub: Submenu,
     tier_min_item: CheckMenuItem,
     tier_std_item: CheckMenuItem,
     tier_det_item: CheckMenuItem,
     mute_item: CheckMenuItem,
+    export_diag_item: MenuItem,
     export_diag_id: MenuId,
+    quit_item: MenuItem,
     quit_id: MenuId,
 }
 
 impl TrayController {
     pub fn build(initial_cfg: &UserConfig, hud_locked: bool) -> Result<Self, String> {
+        let lang = initial_cfg.general.language;
         let menu = Menu::new();
 
-        let status_item = MenuItem::new("状态：等待游戏", false, None);
-        let open_settings_item = MenuItem::new("打开设置...", true, None);
-        let show_hud_item = CheckMenuItem::new("显示悬浮条", true, initial_cfg.hud.visible, None);
-        let unlock_drag_item = CheckMenuItem::new("解锁悬浮条拖动", true, !hud_locked, None);
-        let reset_hud_item = MenuItem::new("重置悬浮条位置", true, None);
+        let status_item = MenuItem::new(tr(lang, "状态：等待游戏", "Status: Waiting for game"), false, None);
+        let open_settings_item = MenuItem::new(tr(lang, "打开设置...", "Open Settings..."), true, None);
+        let show_hud_item = CheckMenuItem::new(tr(lang, "显示悬浮条", "Show HUD"), true, initial_cfg.hud.visible, None);
+        let unlock_drag_item = CheckMenuItem::new(tr(lang, "解锁悬浮条拖动", "Unlock HUD Drag"), true, !hud_locked, None);
+        let reset_hud_item = MenuItem::new(tr(lang, "重置悬浮条位置", "Reset HUD Position"), true, None);
 
-        let pack_sub = Submenu::new("语音风格", true);
+        let pack_sub = Submenu::new(tr(lang, "语音风格", "Voice Style"), true);
         let pack_pro_item = CheckMenuItem::new(
-            "专业车机导航",
+            tr(lang, "专业车机导航", "Pro Nav (EN)"),
             true,
-            initial_cfg.audio.voice_pack == VoicePackId::ProNav,
+            if lang.is_en() {
+                initial_cfg.audio.voice_pack == VoicePackId::ProNavEn
+            } else {
+                initial_cfg.audio.voice_pack == VoicePackId::ProNav
+            },
             None,
         );
         let pack_meme_item = CheckMenuItem::new(
-            "搞怪副驾（潮流梗）",
-            true,
-            initial_cfg.audio.voice_pack == VoicePackId::MemeCopilot,
+            tr(lang, "搞怪副驾（潮流梗）", "Meme Copilot (ZH only)"),
+            !lang.is_en(),
+            !lang.is_en() && initial_cfg.audio.voice_pack == VoicePackId::MemeCopilot,
             None,
         );
         let _ = pack_sub.append_items(&[&pack_pro_item, &pack_meme_item]);
 
-        let tier_sub = Submenu::new("播报档位", true);
+        let tier_sub = Submenu::new(tr(lang, "播报档位", "Guidance Tier"), true);
         let tier_min_item = CheckMenuItem::new(
-            "极简档",
+            tr(lang, "极简档", "Minimal"),
             true,
             initial_cfg.audio.tier == GuidanceTier::Minimal,
             None,
         );
         let tier_std_item = CheckMenuItem::new(
-            "标准档（推荐）",
+            tr(lang, "标准档（推荐）", "Standard (Recommended)"),
             true,
             initial_cfg.audio.tier == GuidanceTier::Standard,
             None,
         );
         let tier_det_item = CheckMenuItem::new(
-            "详细档",
+            tr(lang, "详细档", "Detailed"),
             true,
             initial_cfg.audio.tier == GuidanceTier::Detailed,
             None,
         );
         let _ = tier_sub.append_items(&[&tier_min_item, &tier_std_item, &tier_det_item]);
 
-        let mute_item = CheckMenuItem::new("静音播报", true, initial_cfg.audio.muted, None);
-        let export_diag_item = MenuItem::new("导出诊断日志...", true, None);
-        let quit_item = MenuItem::new("退出 APBU First Officer", true, None);
+        let mute_item = CheckMenuItem::new(tr(lang, "静音播报", "Mute Voice"), true, initial_cfg.audio.muted, None);
+        let export_diag_item = MenuItem::new(tr(lang, "导出诊断日志...", "Export Diagnostics..."), true, None);
+        let quit_item = MenuItem::new(tr(lang, "退出 APBU First Officer", "Quit APBU First Officer"), true, None);
 
         let sep1 = PredefinedMenuItem::separator();
         let sep2 = PredefinedMenuItem::separator();
@@ -109,30 +127,50 @@ impl TrayController {
         let icon = build_tray_icon_rgba()?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("APBU First Officer · 等待游戏")
+            .with_tooltip(tr(
+                lang,
+                "APBU First Officer · 等待游戏",
+                "APBU First Officer · Waiting",
+            ))
             .with_icon(icon)
             .build()
             .map_err(|e| format!("TrayIconBuilder failed: {e}"))?;
 
         Ok(Self {
             tray,
+            lang: Cell::new(lang),
+            last_status: RefCell::new((
+                AttachStatus::Searching,
+                RoleMode::Standby,
+                SessionMode::Solo,
+                1,
+                FlightPhase::Lobby,
+                initial_cfg.audio.muted,
+            )),
             status_item,
             open_settings_id: open_settings_item.id().clone(),
+            open_settings_item,
             show_hud_item,
             unlock_drag_item,
             reset_hud_id: reset_hud_item.id().clone(),
+            reset_hud_item,
+            pack_sub,
             pack_pro_item,
             pack_meme_item,
+            tier_sub,
             tier_min_item,
             tier_std_item,
             tier_det_item,
             mute_item,
             export_diag_id: export_diag_item.id().clone(),
+            export_diag_item,
             quit_id: quit_item.id().clone(),
+            quit_item,
         })
     }
 
     pub fn map_menu_id(&self, id: &MenuId) -> Option<TrayAction> {
+        let lang = self.lang.get();
         if *id == self.open_settings_id {
             Some(TrayAction::OpenSettings)
         } else if id == self.show_hud_item.id() {
@@ -142,9 +180,17 @@ impl TrayController {
         } else if *id == self.reset_hud_id {
             Some(TrayAction::ResetHudPosition)
         } else if id == self.pack_pro_item.id() {
-            Some(TrayAction::SetVoicePack(VoicePackId::ProNav))
+            Some(TrayAction::SetVoicePack(if lang.is_en() {
+                VoicePackId::ProNavEn
+            } else {
+                VoicePackId::ProNav
+            }))
         } else if id == self.pack_meme_item.id() {
-            Some(TrayAction::SetVoicePack(VoicePackId::MemeCopilot))
+            if lang.is_en() {
+                None
+            } else {
+                Some(TrayAction::SetVoicePack(VoicePackId::MemeCopilot))
+            }
         } else if id == self.tier_min_item.id() {
             Some(TrayAction::SetGuidanceTier(GuidanceTier::Minimal))
         } else if id == self.tier_std_item.id() {
@@ -163,12 +209,50 @@ impl TrayController {
     }
 
     pub fn sync_config(&self, cfg: &UserConfig, hud_locked: bool) {
+        let lang = cfg.general.language;
+        let lang_changed = self.lang.get() != lang;
+        if lang_changed {
+            self.lang.set(lang);
+            self.open_settings_item
+                .set_text(tr(lang, "打开设置...", "Open Settings..."));
+            self.show_hud_item
+                .set_text(tr(lang, "显示悬浮条", "Show HUD"));
+            self.unlock_drag_item
+                .set_text(tr(lang, "解锁悬浮条拖动", "Unlock HUD Drag"));
+            self.reset_hud_item
+                .set_text(tr(lang, "重置悬浮条位置", "Reset HUD Position"));
+            self.pack_sub
+                .set_text(tr(lang, "语音风格", "Voice Style"));
+            self.pack_pro_item
+                .set_text(tr(lang, "专业车机导航", "Pro Nav (EN)"));
+            self.pack_meme_item
+                .set_text(tr(lang, "搞怪副驾（潮流梗）", "Meme Copilot (ZH only)"));
+            self.tier_sub
+                .set_text(tr(lang, "播报档位", "Guidance Tier"));
+            self.tier_min_item
+                .set_text(tr(lang, "极简档", "Minimal"));
+            self.tier_std_item
+                .set_text(tr(lang, "标准档（推荐）", "Standard (Recommended)"));
+            self.tier_det_item
+                .set_text(tr(lang, "详细档", "Detailed"));
+            self.mute_item
+                .set_text(tr(lang, "静音播报", "Mute Voice"));
+            self.export_diag_item
+                .set_text(tr(lang, "导出诊断日志...", "Export Diagnostics..."));
+            self.quit_item
+                .set_text(tr(lang, "退出 APBU First Officer", "Quit APBU First Officer"));
+        }
+
         self.show_hud_item.set_checked(cfg.hud.visible);
         self.unlock_drag_item.set_checked(!hud_locked);
-        self.pack_pro_item
-            .set_checked(cfg.audio.voice_pack == VoicePackId::ProNav);
+        self.pack_pro_item.set_checked(if lang.is_en() {
+            cfg.audio.voice_pack == VoicePackId::ProNavEn
+        } else {
+            cfg.audio.voice_pack == VoicePackId::ProNav
+        });
+        self.pack_meme_item.set_enabled(!lang.is_en());
         self.pack_meme_item
-            .set_checked(cfg.audio.voice_pack == VoicePackId::MemeCopilot);
+            .set_checked(!lang.is_en() && cfg.audio.voice_pack == VoicePackId::MemeCopilot);
         self.tier_min_item
             .set_checked(cfg.audio.tier == GuidanceTier::Minimal);
         self.tier_std_item
@@ -176,6 +260,11 @@ impl TrayController {
         self.tier_det_item
             .set_checked(cfg.audio.tier == GuidanceTier::Detailed);
         self.mute_item.set_checked(cfg.audio.muted);
+        if lang_changed {
+            let (attach, role, session, crew_count, phase, muted) =
+                self.last_status.borrow().clone();
+            self.sync_status(&attach, role, session, crew_count, phase, muted);
+        }
     }
 
     pub fn sync_status(
@@ -187,66 +276,91 @@ impl TrayController {
         phase: FlightPhase,
         muted: bool,
     ) {
-        let phase_cn = match phase {
-            FlightPhase::Lobby => "大厅",
-            FlightPhase::Boarding => "登机",
-            FlightPhase::Takeoff => "起飞",
-            FlightPhase::Cruise => "巡航",
-            FlightPhase::Approach => "进近",
-            FlightPhase::Landed => "着陆",
-            FlightPhase::Results => "结算",
-            FlightPhase::GameOver => "结束",
-        };
-        let role_cn = match role {
-            RoleMode::Pilot => "主驾",
-            RoleMode::Copilot => "副驾",
-            RoleMode::Standby => "待机",
-        };
-        let sess_cn = match session {
-            SessionMode::Solo => "单人".to_string(),
-            SessionMode::Multi => format!("多人 {crew_count}人"),
+        *self.last_status.borrow_mut() = (
+            attach.clone(),
+            role,
+            session,
+            crew_count,
+            phase,
+            muted,
+        );
+        let lang = self.lang.get();
+        let phase_txt = phase_label(phase, lang);
+        let role_txt = role_label(role, lang);
+        let sess_txt = match (session, lang) {
+            (SessionMode::Solo, UiLanguage::ZhCn) => "单人".to_string(),
+            (SessionMode::Multi, UiLanguage::ZhCn) => format!("多人 {crew_count}人"),
+            (SessionMode::Solo, UiLanguage::EnUs) => "Solo".to_string(),
+            (SessionMode::Multi, UiLanguage::EnUs) => format!("Multi {crew_count}"),
         };
 
-        let (menu_line, tooltip) = match attach {
-            AttachStatus::Searching => ("状态：等待游戏".to_string(), "APBU First Officer · 等待游戏"),
-            AttachStatus::Attaching { .. } => {
-                ("状态：正在连接游戏…".to_string(), "APBU First Officer · 正在连接")
+        let (menu_line, tooltip) = match (attach, lang) {
+            (AttachStatus::Searching, UiLanguage::ZhCn) => {
+                ("状态：等待游戏".to_string(), "APBU First Officer · 等待游戏".to_string())
             }
-            AttachStatus::AccessDenied { .. } => (
+            (AttachStatus::Searching, UiLanguage::EnUs) => (
+                "Status: Waiting for game".to_string(),
+                "APBU First Officer · Waiting".to_string(),
+            ),
+            (AttachStatus::Attaching { .. }, UiLanguage::ZhCn) => (
+                "状态：正在连接游戏…".to_string(),
+                "APBU First Officer · 正在连接".to_string(),
+            ),
+            (AttachStatus::Attaching { .. }, UiLanguage::EnUs) => (
+                "Status: Connecting…".to_string(),
+                "APBU First Officer · Connecting".to_string(),
+            ),
+            (AttachStatus::AccessDenied { .. }, UiLanguage::ZhCn) => (
                 "状态：权限不足（请以普通权限重启游戏）".to_string(),
-                "APBU First Officer · 权限不足(请普通权限重启游戏)",
+                "APBU First Officer · 权限不足".to_string(),
             ),
-            AttachStatus::UnsupportedVersion { .. } => (
+            (AttachStatus::AccessDenied { .. }, UiLanguage::EnUs) => (
+                "Status: Admin required — restart game normally".to_string(),
+                "APBU First Officer · Admin denied".to_string(),
+            ),
+            (AttachStatus::UnsupportedVersion { .. }, UiLanguage::ZhCn) => (
                 "状态：游戏版本暂未适配".to_string(),
-                "APBU First Officer · 游戏版本未适配",
+                "APBU First Officer · 游戏版本未适配".to_string(),
             ),
-            AttachStatus::Disconnected { .. } => {
-                ("状态：游戏已断开".to_string(), "APBU First Officer · 等待重新连接")
-            }
-            AttachStatus::Replay { .. } => (
-                format!("状态：回放中 · {role_cn} · {phase_cn}"),
-                "APBU First Officer · 离线回放中",
+            (AttachStatus::UnsupportedVersion { .. }, UiLanguage::EnUs) => (
+                "Status: Unsupported game build".to_string(),
+                "APBU First Officer · Unsupported build".to_string(),
             ),
-            AttachStatus::Ready { .. } => (
-                format!("状态：{role_cn} · {phase_cn} ({sess_cn})"),
+            (AttachStatus::Disconnected { .. }, UiLanguage::ZhCn) => (
+                "状态：游戏已断开".to_string(),
+                "APBU First Officer · 等待重新连接".to_string(),
+            ),
+            (AttachStatus::Disconnected { .. }, UiLanguage::EnUs) => (
+                "Status: Disconnected".to_string(),
+                "APBU First Officer · Disconnected".to_string(),
+            ),
+            (AttachStatus::Replay { .. }, UiLanguage::ZhCn) => (
+                format!("状态：回放中 · {role_txt} · {phase_txt}"),
+                "APBU First Officer · 离线回放中".to_string(),
+            ),
+            (AttachStatus::Replay { .. }, UiLanguage::EnUs) => (
+                format!("Status: Replay · {role_txt} · {phase_txt}"),
+                "APBU First Officer · Replay".to_string(),
+            ),
+            (AttachStatus::Ready { .. }, UiLanguage::ZhCn) => (
+                format!("状态：{role_txt} · {phase_txt} ({sess_txt})"),
                 if muted {
-                    "APBU First Officer · 已静音"
-                } else if role == RoleMode::Pilot {
-                    "APBU First Officer · 主驾"
-                } else if role == RoleMode::Copilot {
-                    "APBU First Officer · 副驾"
+                    "APBU First Officer · 已静音".to_string()
                 } else {
-                    "APBU First Officer · 待机"
+                    format!("APBU First Officer · {role_txt}")
+                },
+            ),
+            (AttachStatus::Ready { .. }, UiLanguage::EnUs) => (
+                format!("Status: {role_txt} · {phase_txt} ({sess_txt})"),
+                if muted {
+                    "APBU First Officer · Muted".to_string()
+                } else {
+                    format!("APBU First Officer · {role_txt}")
                 },
             ),
         };
 
-        let mut tip = tooltip.to_string();
-        if muted && matches!(attach, AttachStatus::Ready { .. }) {
-            tip = "APBU First Officer · 已静音".to_string();
-        }
-        // Keep tooltip safely <= 63 chars for Windows tray API limits.
-        let truncated_tip: String = tip.chars().take(62).collect();
+        let truncated_tip: String = tooltip.chars().take(62).collect();
         self.status_item.set_text(menu_line);
         let _ = self.tray.set_tooltip(Some(truncated_tip));
     }
@@ -265,17 +379,16 @@ fn build_tray_icon_rgba() -> Result<Icon, String> {
             let dist = (dx * dx + dy * dy).sqrt();
             let idx = ((y * SIZE + x) * 4) as usize;
             if dist <= 14.5 {
-                // Dark car-nav disc with sky-blue ring & crisp white upward chevron/wing.
                 let (r, g, b, a) = if dist >= 12.2 {
-                    (56, 189, 248, 255) // #38BDF8 ring
+                    (56, 189, 248, 255)
                 } else {
                     let is_wing = (dy > -9.0 && dy < 7.0)
                         && ((dx.abs() - (dy + 8.0) * 0.72).abs() < 2.2
                             || (dx.abs() < 1.6 && dy > -8.0 && dy < 9.0));
                     if is_wing {
-                        (248, 250, 252, 255) // #F8FAFC aircraft wing
+                        (248, 250, 252, 255)
                     } else {
-                        (15, 23, 42, 255) // #0F172A slate background
+                        (15, 23, 42, 255)
                     }
                 };
                 rgba[idx] = r;

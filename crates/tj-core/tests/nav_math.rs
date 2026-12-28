@@ -390,11 +390,7 @@ fn upcoming_turn_ahead_fires_once_per_vertex_with_dynamic_tokens() {
         .expect("expected NavUpcomingTurnRight at 2 km before bend");
     assert_eq!(
         voice.spoken_tokens,
-        vec![
-            SpeechToken::PAhead,
-            SpeechToken::NumLiang,
-            SpeechToken::PKmTurnRight,
-        ]
+        vec![SpeechToken::new("turn_r_20")]
     );
     assert!(voice.caption.contains("右转"));
 
@@ -433,7 +429,7 @@ fn upcoming_ridge_climb_recommends_clearance_and_mutes_when_high_enough() {
         .iter()
         .any(|v| v.clip_id == ClipId::NavUpcomingRidgeClimb));
 
-    // Drop to 620 m with ridge 3.5 km ahead -> recommends 950 m ((800+150)/50 ceil * 50)
+    // Drop to 620 m with ridge 3.5 km ahead -> recommends 1000 m ((800+150)/100 ceil * 100), current rounded to 600 m
     let mut low = high;
     low.captured_at_ms = 2_000;
     low.flight.as_mut().unwrap().alt = 620.0;
@@ -443,10 +439,15 @@ fn upcoming_ridge_climb_recommends_clearance_and_mutes_when_high_enough() {
         .iter()
         .find(|v| v.clip_id == ClipId::NavUpcomingRidgeClimb)
         .expect("expected NavUpcomingRidgeClimb when below ridge clearance");
-    assert!(voice.caption.contains("950m"));
-    assert!(voice.caption.contains("620m"));
-    assert_eq!(voice.spoken_tokens.first(), Some(&SpeechToken::PRidgeClimbTo));
-    assert_eq!(voice.spoken_tokens.last(), Some(&SpeechToken::PMPlanAhead));
+    assert!(voice.caption.contains("1000m"));
+    assert!(voice.caption.contains("600m"));
+    assert_eq!(
+        voice.spoken_tokens,
+        vec![
+            SpeechToken::new("ridge_to_1000"),
+            SpeechToken::new("ridge_cur_600"),
+        ]
+    );
 }
 
 #[test]
@@ -491,8 +492,7 @@ fn upcoming_weather_cell_ahead_warns_only_along_heading() {
         .find(|v| v.clip_id == ClipId::NavUpcomingWeatherStorm)
         .expect("expected NavUpcomingWeatherStorm for cell along heading");
     assert!(voice.caption.contains("雷暴区"));
-    assert_eq!(voice.spoken_tokens.first(), Some(&SpeechToken::PAhead));
-    assert_eq!(voice.spoken_tokens.last(), Some(&SpeechToken::PKmStorm));
+    assert_eq!(voice.spoken_tokens, vec![SpeechToken::new("wx_storm_25")]);
     assert!(!out
         .voices
         .iter()
@@ -543,16 +543,13 @@ fn cruise_speed_coaching_periodic_too_fast_too_slow_and_emergency_suppression() 
         .iter()
         .find(|v| v.clip_id == ClipId::CruiseSpeedPeriodic)
         .expect("expected CruiseSpeedPeriodic once emergency cleared");
-    assert!(periodic.caption.contains("112 m/s"));
-    assert_eq!(
-        periodic.spoken_tokens.last(),
-        Some(&SpeechToken::PMpsCruiseOk)
-    );
+    assert!(periodic.caption.contains("400 km/h"), "got {}", periodic.caption);
+    assert_eq!(periodic.spoken_tokens, vec![SpeechToken::new("spd_ok_400")]);
 
-    // 2. Too fast (> 138 m/s for >= 8 s) -> CruiseSpeedTooFast
+    // 2. Too fast (> 138.9 m/s / > 500 km/h for >= 8 s) -> CruiseSpeedTooFast
     let mut eng_fast = CopilotEngine::new();
     let mut sf = base_snap(1_000, 5_000.0, 0.0, 0.0, 0.0, 40_000.0);
-    sf.flight.as_mut().unwrap().speed = 148.0;
+    sf.flight.as_mut().unwrap().speed = 148.0; // 532.8 -> 530 km/h
     let _ = eng_fast.process_event(SourceEvent::Snapshot(sf.clone()), &cfg);
     sf.captured_at_ms = 9_500;
     let out_fast = eng_fast.process_event(SourceEvent::Snapshot(sf), &cfg);
@@ -561,13 +558,13 @@ fn cruise_speed_coaching_periodic_too_fast_too_slow_and_emergency_suppression() 
         .iter()
         .find(|v| v.clip_id == ClipId::CruiseSpeedTooFast)
         .expect("expected CruiseSpeedTooFast");
-    assert!(fast_v.caption.contains("148 m/s"));
-    assert!(fast_v.spoken_tokens.contains(&SpeechToken::PSuggestCruise));
+    assert!(fast_v.caption.contains("530 km/h"), "got {}", fast_v.caption);
+    assert_eq!(fast_v.spoken_tokens, vec![SpeechToken::new("spd_fast_530")]);
 
-    // 3. Too slow (< 66 m/s for >= 6 s) -> CruiseSpeedTooSlow
+    // 3. Too slow (< 66.7 m/s / < 240 km/h for >= 6 s) -> CruiseSpeedTooSlow
     let mut eng_slow = CopilotEngine::new();
     let mut ss = base_snap(1_000, 5_000.0, 0.0, 0.0, 0.0, 40_000.0);
-    ss.flight.as_mut().unwrap().speed = 58.0;
+    ss.flight.as_mut().unwrap().speed = 58.0; // 208.8 -> 210 km/h
     let _ = eng_slow.process_event(SourceEvent::Snapshot(ss.clone()), &cfg);
     ss.captured_at_ms = 7_500;
     let out_slow = eng_slow.process_event(SourceEvent::Snapshot(ss), &cfg);
@@ -576,8 +573,8 @@ fn cruise_speed_coaching_periodic_too_fast_too_slow_and_emergency_suppression() 
         .iter()
         .find(|v| v.clip_id == ClipId::CruiseSpeedTooSlow)
         .expect("expected CruiseSpeedTooSlow");
-    assert!(slow_v.caption.contains("58 m/s"));
-    assert!(slow_v.spoken_tokens.contains(&SpeechToken::PLowAccelTo));
+    assert!(slow_v.caption.contains("210 km/h"), "got {}", slow_v.caption);
+    assert_eq!(slow_v.spoken_tokens, vec![SpeechToken::new("spd_slow_210")]);
 }
 
 #[test]
@@ -612,13 +609,14 @@ fn pre_approach_planning_slow_descend_night_and_high_danger() {
         .iter()
         .find(|v| v.clip_id == ClipId::ApproachPreSlowDown)
         .unwrap();
-    assert!(slow.spoken_tokens.contains(&SpeechToken::PApproachCurSpeed));
+    assert_eq!(slow.spoken_tokens, vec![SpeechToken::new("app_spd_420")]);
+    assert!(slow.caption.contains("420 km/h"), "got {}", slow.caption);
     let desc = out
         .voices
         .iter()
         .find(|v| v.clip_id == ClipId::ApproachPreDescend)
         .unwrap();
-    assert!(desc.spoken_tokens.contains(&SpeechToken::PApproachCurAlt));
+    assert_eq!(desc.spoken_tokens, vec![SpeechToken::new("app_alt_1300")]);
 
     // Latched once per flight: next tick does not re-emit
     snap.captured_at_ms = 2_000;
@@ -631,4 +629,97 @@ fn pre_approach_planning_slow_descend_night_and_high_danger() {
             | ClipId::ApproachBriefNight
             | ClipId::ApproachBriefHighDanger
     )));
+}
+
+#[test]
+fn takeoff_map_briefing_names_airport_and_dominant_difficulty() {
+    let cfg = UserConfig::default();
+
+    // 1. Yeehaw Intl (biome 4), clear sky, danger 1
+    let mut eng = CopilotEngine::new();
+    let mut b = base_snap(1_000, 0.0, 0.0, 0.0, 0.0, 25_000.0);
+    b.phase = FlightPhase::Boarding;
+    b.flight.as_mut().unwrap().flags = FlightFlags::POWER | FlightFlags::ENG0 | FlightFlags::ENG1;
+    b.contract = Some(ContractInfo {
+        biome: 4,
+        distance_km: 25.0,
+        danger: 1,
+        seed: 10,
+        is_night: false,
+        ridge_x: None,
+        ridge_alt: None,
+        weather_cells: Vec::new(),
+        waypoints: Vec::new(),
+    });
+    let _ = eng.process_event(SourceEvent::Snapshot(b.clone()), &cfg);
+
+    let mut t = b;
+    t.captured_at_ms = 2_000;
+    t.phase = FlightPhase::Takeoff;
+    let out = eng.process_event(SourceEvent::Snapshot(t.clone()), &cfg);
+    let brief = out
+        .voices
+        .iter()
+        .find(|v| v.clip_id == ClipId::TakeoffMapBriefing)
+        .expect("expected TakeoffMapBriefing on entering Takeoff");
+    assert!(brief.caption.contains("嘿哈国际机场"), "got {}", brief.caption);
+    assert!(brief.caption.contains("晴空"), "got {}", brief.caption);
+    assert_eq!(
+        brief.spoken_tokens,
+        vec![SpeechToken::new("apt_4"), SpeechToken::new("brief_clear")]
+    );
+
+    // Latched once per flight
+    t.captured_at_ms = 3_000;
+    let out2 = eng.process_event(SourceEvent::Snapshot(t), &cfg);
+    assert!(!out2
+        .voices
+        .iter()
+        .any(|v| v.clip_id == ClipId::TakeoffMapBriefing));
+
+    // 2. Storm beats AirPockets and Ice in dominant difficulty selection
+    let mut eng2 = CopilotEngine::new();
+    let mut b2 = base_snap(1_000, 0.0, 0.0, 0.0, 0.0, 30_000.0);
+    b2.phase = FlightPhase::Boarding;
+    b2.flight.as_mut().unwrap().flags = FlightFlags::POWER | FlightFlags::ENG0 | FlightFlags::ENG1;
+    b2.contract = Some(ContractInfo {
+        biome: 1,
+        distance_km: 30.0,
+        danger: 2,
+        seed: 11,
+        is_night: true,
+        ridge_x: None,
+        ridge_alt: None,
+        weather_cells: vec![
+            WeatherCell {
+                x: 8_000.0,
+                y: 0.0,
+                radius: 2_000.0,
+                kind: WeatherKind::AirPockets,
+                power: 0.6,
+            },
+            WeatherCell {
+                x: 15_000.0,
+                y: 0.0,
+                radius: 2_000.0,
+                kind: WeatherKind::Storm,
+                power: 0.5,
+            },
+        ],
+        waypoints: Vec::new(),
+    });
+    let _ = eng2.process_event(SourceEvent::Snapshot(b2.clone()), &cfg);
+    b2.captured_at_ms = 2_000;
+    b2.phase = FlightPhase::Takeoff;
+    let out3 = eng2.process_event(SourceEvent::Snapshot(b2), &cfg);
+    let brief2 = out3
+        .voices
+        .iter()
+        .find(|v| v.clip_id == ClipId::TakeoffMapBriefing)
+        .expect("expected TakeoffMapBriefing for Dusty Gulch");
+    assert!(brief2.caption.contains("尘土峡谷"), "got {}", brief2.caption);
+    assert_eq!(
+        brief2.spoken_tokens,
+        vec![SpeechToken::new("apt_1"), SpeechToken::new("brief_storm")]
+    );
 }

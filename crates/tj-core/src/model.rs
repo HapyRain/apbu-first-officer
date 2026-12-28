@@ -66,6 +66,21 @@ impl GuidanceTier {
     }
 }
 
+/// Display & voice language selected by the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiLanguage {
+    #[default]
+    ZhCn,
+    EnUs,
+}
+
+impl UiLanguage {
+    pub const fn is_en(self) -> bool {
+        matches!(self, Self::EnUs)
+    }
+}
+
 /// Voice pack identifier shared across `tj-core`, `tj-audio`, and `tj-app`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -73,6 +88,8 @@ pub enum VoicePackId {
     #[default]
     ProNav,
     MemeCopilot,
+    /// Single official professional English voice pack (Seed-TTS 2.0).
+    ProNavEn,
 }
 
 impl VoicePackId {
@@ -80,6 +97,19 @@ impl VoicePackId {
         match self {
             Self::ProNav => Self::MemeCopilot,
             Self::MemeCopilot => Self::ProNav,
+            Self::ProNavEn => Self::ProNavEn,
+        }
+    }
+
+    /// Enforces language-to-pack rules: English always uses the single Pro English pack;
+    /// Chinese uses either `ProNav` or `MemeCopilot`.
+    pub const fn effective_for_language(lang: UiLanguage, configured: Self) -> Self {
+        match lang {
+            UiLanguage::EnUs => Self::ProNavEn,
+            UiLanguage::ZhCn => match configured {
+                Self::MemeCopilot => Self::MemeCopilot,
+                Self::ProNav | Self::ProNavEn => Self::ProNav,
+            },
         }
     }
 
@@ -87,6 +117,7 @@ impl VoicePackId {
         match self {
             Self::ProNav => "pro_nav",
             Self::MemeCopilot => "meme_copilot",
+            Self::ProNavEn => "pro_nav_en",
         }
     }
 }
@@ -226,6 +257,9 @@ pub struct VoiceRequest {
     /// `tokens/*.ogg` (e.g. `pro_nav`); packs without tokens fall back to `clip_id`.
     #[serde(default)]
     pub spoken_tokens: Vec<SpeechToken>,
+    /// UI language active when this request was emitted (prevents cross-language mixing in T3).
+    #[serde(default)]
+    pub language: UiLanguage,
 }
 
 /// Engine step return envelope so `T2` drives `T3` (`tj-audio`) cleanly on `WorldUnloaded` / `Crashed`.
@@ -328,15 +362,15 @@ pub enum DomainEvent {
         power: f32,
     },
     CruiseSpeedAdvisory {
-        current_mps: u16,
-        suggested_mps: u16,
+        current_kmh: u16,
+        suggested_kmh: u16,
         alt_m: u16,
         kind: SpeedAdvisoryKind,
     },
     ApproachPlanAdvisory {
         kind: ApproachPlanKind,
-        current_mps: u16,
-        target_mps: u16,
+        current_kmh: u16,
+        target_kmh: u16,
         current_alt_m: u16,
     },
     HighThrottleSustained {

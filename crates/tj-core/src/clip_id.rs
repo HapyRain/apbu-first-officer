@@ -6,10 +6,10 @@ use thiserror::Error;
 
 use crate::model::{GuidanceCategory, GuidanceTier, Priority};
 
-/// Canonical voice clip identifier (107 variants) shared 1:1 across
+/// Canonical voice clip identifier (122 variants) shared 1:1 across
 /// `tj-core`, `tj-audio`, `tj-voicegen`, and voicepack `manifest.toml` files.
 ///
-/// Priority distribution: `P0 = 17`, `P1 = 19`, `P2 = 35`, `P3 = 36` (total `107`).
+/// Priority distribution: `P0 = 17`, `P1 = 21`, `P2 = 47`, `P3 = 37` (total `122`).
 /// Standby-allowed: `27` (15 unconditional P0 + 2 crash-gated P0 + 5 AirborneDoorOpen* +
 /// 2 PowerTrip* + 2 IcingWarning* + 1 HullLowWarning).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -142,7 +142,7 @@ pub enum ClipId {
     CabinVomitSolo,
     CabinVomitMulti,
     CabinLeakOverflow,
-    // Lookahead navigation, cruise speed coaching & pre-approach briefings (108–121)
+    // Lookahead navigation, cruise speed coaching & route/takeoff briefings (108–122)
     NavUpcomingTurnLeft,
     NavUpcomingTurnRight,
     NavUpcomingRidgeClimb,
@@ -157,6 +157,7 @@ pub enum ClipId {
     ApproachPreDescend,
     ApproachBriefNight,
     ApproachBriefHighDanger,
+    TakeoffMapBriefing,
 }
 
 /// Static policy metadata for a [`ClipId`].
@@ -331,7 +332,7 @@ const CLIP_POLICIES: [ClipPolicy; ClipId::COUNT] = [
     p("cabin_vomit_solo", P3Low, Detailed, false, false, 5000, 45_000, Hazards, false, "客舱有呕吐物 · 注意清理"),
     p("cabin_vomit_multi", P3Low, Detailed, false, false, 5000, 45_000, Hazards, false, "客舱有呕吐物 · 通知乘务"),
     p("cabin_leak_overflow", P3Low, Detailed, false, false, 5000, 45_000, Hazards, false, "客舱渗水溢出 · 注意清理"),
-    // 108–121: Lookahead navigation, cruise speed coaching & pre-approach briefings
+    // 108–122: Lookahead navigation, cruise speed coaching & route/takeoff briefings
     p("nav_upcoming_turn_left", P2Normal, Standard, false, false, 5000, 25_000, Navigation, false, "前方弯道 · 准备左转"),
     p("nav_upcoming_turn_right", P2Normal, Standard, false, false, 5000, 25_000, Navigation, false, "前方弯道 · 准备右转"),
     p("nav_upcoming_ridge_climb", P1High, Minimal, false, false, 5000, 35_000, Navigation, false, "前方山脊 · 请提前拉升高度"),
@@ -339,20 +340,21 @@ const CLIP_POLICIES: [ClipPolicy; ClipId::COUNT] = [
     p("nav_upcoming_weather_ice", P2Normal, Standard, false, false, 6000, 30_000, Navigation, false, "前方结冰区 · 请提前规划"),
     p("nav_upcoming_weather_turbulence", P2Normal, Standard, false, false, 6000, 30_000, Navigation, false, "前方强湍流 · 请提前控速"),
     p("nav_upcoming_weather_air_pockets", P2Normal, Standard, false, false, 6000, 30_000, Navigation, false, "前方气穴区 · 注意高度波动"),
-    p("cruise_speed_periodic", P3Low, Standard, false, false, 3500, 60_000, EconomyControl, false, "巡航正常 · 空速稳定"),
-    p("cruise_speed_too_fast", P2Normal, Standard, false, false, 5000, 75_000, EconomyControl, false, "当前空速偏快 · 建议收油巡航"),
-    p("cruise_speed_too_slow", P1High, Standard, false, false, 4500, 50_000, EconomyControl, false, "当前空速偏低 · 建议适当提速"),
-    p("approach_pre_slow_down", P2Normal, Standard, false, false, 5000, 40_000, EconomyControl, true, "即将进近 · 建议提前减速"),
-    p("approach_pre_descend", P2Normal, Standard, false, false, 5000, 40_000, EconomyControl, true, "即将进近 · 请提前规划下降"),
-    p("approach_brief_night", P2Normal, Standard, false, false, 6000, 60_000, Navigation, true, "前方夜间进近 · 请提前控速对准"),
-    p("approach_brief_high_danger", P2Normal, Standard, false, false, 6000, 60_000, Navigation, true, "高危航段进近 · 提前放轮减速"),
+    p("cruise_speed_periodic", P3Low, Standard, false, false, 3500, 60_000, EconomyControl, false, "巡航正常 · 时速稳定"),
+    p("cruise_speed_too_fast", P2Normal, Standard, false, false, 5000, 75_000, EconomyControl, false, "当前时速偏快 · 建议收油巡航"),
+    p("cruise_speed_too_slow", P1High, Standard, false, false, 4500, 50_000, EconomyControl, false, "当前时速偏低 · 建议适当提速"),
+    p("approach_pre_slow_down", P2Normal, Standard, false, false, 12_000, 40_000, EconomyControl, true, "即将进近 · 建议提前减速"),
+    p("approach_pre_descend", P2Normal, Standard, false, false, 15_000, 40_000, EconomyControl, true, "即将进近 · 请提前规划下降"),
+    p("approach_brief_night", P2Normal, Standard, false, false, 20_000, 60_000, Navigation, true, "前方夜间进近 · 请提前控速对准"),
+    p("approach_brief_high_danger", P2Normal, Standard, false, false, 25_000, 60_000, Navigation, true, "高危航段进近 · 提前放轮减速"),
+    p("takeoff_map_briefing", P2Normal, Standard, false, false, 12_000, 0, Navigation, true, "本班已进入起飞阶段，请保持稳定"),
 ];
 
 impl ClipId {
     /// Total number of canonical clip identifiers.
-    pub const COUNT: usize = 121;
+    pub const COUNT: usize = 122;
 
-    /// All 121 canonical `ClipId` variants in specification table order.
+    /// All 122 canonical `ClipId` variants in specification table order.
     pub const ALL: &'static [ClipId] = &[
         Self::SeatEnteredPilot,
         Self::SeatEnteredCopilot,
@@ -475,6 +477,7 @@ impl ClipId {
         Self::ApproachPreDescend,
         Self::ApproachBriefNight,
         Self::ApproachBriefHighDanger,
+        Self::TakeoffMapBriefing,
     ];
 
     /// O(1) policy lookup by enum discriminant.
@@ -487,6 +490,134 @@ impl ClipId {
     #[inline]
     pub const fn as_str(self) -> &'static str {
         self.policy().id_str
+    }
+
+    /// Short English aviation HUD caption matching [`ClipId`].
+    pub const fn caption_en(self) -> &'static str {
+        match self {
+            Self::SeatEnteredPilot => "PILOT SEAT · Nav active",
+            Self::SeatEnteredCopilot => "COPILOT SEAT · Nav active",
+            Self::SeatLeftStandby => "STANDBY · Monitoring emergencies",
+            Self::AuditionSample => "Voice pack audition",
+            Self::PreTakeoffDoorMain => "PRE-TKOF · Main DOOR open",
+            Self::PreTakeoffDoorExitL => "PRE-TKOF · Left EXIT DOOR open",
+            Self::PreTakeoffDoorExitR => "PRE-TKOF · Right EXIT DOOR open",
+            Self::PreTakeoffDoorsMulti => "PRE-TKOF · Multiple DOORs open",
+            Self::PreTakeoffRampDown => "PRE-TKOF · Boarding ramp down",
+            Self::PreTakeoffBeltSign => "PRE-TKOF · Turn BELT sign ON",
+            Self::PreTakeoffPaxUnbuckledSummary => "PAX unbuckled · Check cabin",
+            Self::PreTakeoffPaxSeat1 => "Seat 1 PAX unbuckled",
+            Self::PreTakeoffPaxSeat2 => "Seat 2 PAX unbuckled",
+            Self::PreTakeoffPaxSeat3 => "Seat 3 PAX unbuckled",
+            Self::PreTakeoffPaxSeat4 => "Seat 4 PAX unbuckled",
+            Self::PreTakeoffPaxSeat5 => "Seat 5 PAX unbuckled",
+            Self::PreTakeoffPaxSeat6 => "Seat 6 PAX unbuckled",
+            Self::PreTakeoffPaxSeat7 => "Seat 7 PAX unbuckled",
+            Self::PreTakeoffPaxSeat8 => "Seat 8 PAX unbuckled",
+            Self::PreTakeoffPaxSeat9 => "Seat 9 PAX unbuckled",
+            Self::PreTakeoffPaxSeat10 => "Seat 10 PAX unbuckled",
+            Self::PreTakeoffReady => "CHKLIST OK · Cleared for TKOF",
+            Self::TakeoffStarted => "Takeoff roll started",
+            Self::TakeoffAirborne => "Airborne · Maintain climb",
+            Self::PostTakeoffGearUp => "Retract GEAR",
+            Self::PostTakeoffFlapsUp => "Retract FLAP",
+            Self::PostTakeoffGearAndFlapsUp => "Retract GEAR & FLAP",
+            Self::AirborneDoorOpenMain => "WARN · Main DOOR open in flight",
+            Self::AirborneDoorOpenExitL => "WARN · Left EXIT DOOR open in flight",
+            Self::AirborneDoorOpenExitR => "WARN · Right EXIT DOOR open in flight",
+            Self::AirborneDoorOpenRamp => "WARN · Ramp DOOR open in flight",
+            Self::AirborneDoorOpenGeneric => "WARN · DOOR open in flight",
+            Self::NavRem60km => "60 km to destination",
+            Self::NavRem50km => "50 km to destination",
+            Self::NavRem40km => "40 km to destination",
+            Self::NavRem30km => "30 km to destination",
+            Self::NavRem20km => "20 km to destination",
+            Self::NavRem15km => "15 km to destination",
+            Self::NavRem10km => "10 km to destination",
+            Self::NavRem5km => "5 km to destination",
+            Self::NavRem2km => "2 km · Prepare to land",
+            Self::NavOffRouteTurnLeft => "OFF CRS · Turn left",
+            Self::NavOffRouteTurnRight => "OFF CRS · Turn right",
+            Self::NavOffRouteSlightLeft => "Slight right · Correct left",
+            Self::NavOffRouteSlightRight => "Slight left · Correct right",
+            Self::NavOffRouteGeneric => "OFF CRS · Check heading",
+            Self::NavBackOnRoute => "Back on route",
+            Self::CruiseHighThrottleTip => "Reduce throttle to save fuel",
+            Self::FuelLowCaution => "CAUTION · Fuel low",
+            Self::FuelLowCritical => "WARN · Fuel critical",
+            Self::ApTrippedUnexpected => "AP disengaged · Take control",
+            Self::ApproachPrepare => "APP · Slow down, GEAR & FLAP",
+            Self::ApproachGearMissing => "WARN · GEAR not down",
+            Self::ApproachFlapsMissing => "APP · FLAP not extended",
+            Self::ApproachBeltSignOff => "APP · Turn BELT sign ON",
+            Self::ApproachDescentTooFast => "Sink rate high · Slow & flare",
+            Self::ApproachFlareNow => "FLARE · Pitch up gently",
+            Self::ApproachBankTooSteep => "Bank angle high · Level wings",
+            Self::LandingTouchdownSmooth => "Smooth touchdown!",
+            Self::LandingTouchdownHard => "Hard landing",
+            Self::LandingCompleteArrived => "Stopped · Flight complete",
+            Self::GpwsPullUp => "GPWS · PULL UP!",
+            Self::StallRecover => "STALL · Nose down, throttle!",
+            Self::Crashed => "AIRCRAFT CRASHED!",
+            Self::DitchedWater => "WATER DITCHING!",
+            Self::HazardFireStartSolo => "FIRE · AP on, extinguish!",
+            Self::HazardFireStartMulti => "FIRE · Alert crew!",
+            Self::HazardFireEscalateSolo => "FIRE spreading · Handle now!",
+            Self::HazardFireEscalateMulti => "FIRE spreading · Crew now!",
+            Self::KitchenFireSolo => "KITCH FIRE · AP on, check!",
+            Self::KitchenFireMulti => "KITCH FIRE · Alert crew!",
+            Self::CabinBreachSolo => "BRCH · AP on, patch window!",
+            Self::CabinBreachMulti => "BRCH · Crew patch window!",
+            Self::EngineFailLeftSolo => "ENG L FAIL · Restart now!",
+            Self::EngineFailLeftMulti => "ENG L FAIL · Alert crew!",
+            Self::EngineFailRightSolo => "ENG R FAIL · Restart now!",
+            Self::EngineFailRightMulti => "ENG R FAIL · Alert crew!",
+            Self::EngineFailBoth => "DUAL ENG FAIL · Glide!",
+            Self::PowerTripSolo => "PWR TRIP · AP on, reset!",
+            Self::PowerTripMulti => "PWR TRIP · Crew reset!",
+            Self::IcingWarningSolo => "ICE · Monitor & de-ice",
+            Self::IcingWarningMulti => "ICE · Alert crew to de-ice",
+            Self::ThreatBirdsAhead => "BIRD AHD · Climb or turn",
+            Self::ThreatBirdsAbove => "BIRD HIGH · Descend or turn",
+            Self::ThreatBirdsLeft => "BIRD L · Turn right",
+            Self::ThreatBirdsRight => "BIRD R · Turn left",
+            Self::ThreatUnknownAhead => "THRT AHD · Evade!",
+            Self::ThreatUnknownLeft => "THRT L · Turn right",
+            Self::ThreatUnknownRight => "THRT R · Turn left",
+            Self::HullLowWarning => "WARN · HULL integrity low",
+            Self::HazardFireCleared => "FIRE cleared",
+            Self::KitchenFireCleared => "KITCH FIRE cleared",
+            Self::CabinBreachCleared => "Window BRCH patched",
+            Self::PowerRestored => "PWR restored",
+            Self::EngineRestarted => "ENG restarted",
+            Self::IcingCleared => "ICE cleared",
+            Self::WeatherTurbulence => "Entering TURB · Check BELT",
+            Self::WeatherStorm => "Entering STRM · Watch attitude",
+            Self::WeatherIce => "Entering ICE zone · De-ice",
+            Self::WeatherAirPockets => "AIR PKT · Hold altitude",
+            Self::WeatherClear => "Weather clear",
+            Self::MicrowaveDoneTip => "Microwave done · Unload meal",
+            Self::CabinPuddleSolo => "Cabin puddle · Mop when idle",
+            Self::CabinPuddleMulti => "Cabin puddle · Alert crew",
+            Self::CabinVomitSolo => "Cabin mess · Clean when idle",
+            Self::CabinVomitMulti => "Cabin mess · Alert crew",
+            Self::CabinLeakOverflow => "Water leak overflow",
+            Self::NavUpcomingTurnLeft => "Turn left ahead",
+            Self::NavUpcomingTurnRight => "Turn right ahead",
+            Self::NavUpcomingRidgeClimb => "Ridge ahead · Climb early",
+            Self::NavUpcomingWeatherStorm => "STRM ahead · Plan route",
+            Self::NavUpcomingWeatherIce => "ICE zone ahead · Plan route",
+            Self::NavUpcomingWeatherTurbulence => "TURB ahead · Slow down",
+            Self::NavUpcomingWeatherAirPockets => "AIR PKT ahead · Watch alt",
+            Self::CruiseSpeedPeriodic => "Cruise speed nominal",
+            Self::CruiseSpeedTooFast => "Speed high · Reduce throttle",
+            Self::CruiseSpeedTooSlow => "Speed low · Add throttle",
+            Self::ApproachPreSlowDown => "APP soon · Reduce speed",
+            Self::ApproachPreDescend => "APP soon · Plan descent",
+            Self::ApproachBriefNight => "Night APP · Stabilize early",
+            Self::ApproachBriefHighDanger => "High risk APP · Prep early",
+            Self::TakeoffMapBriefing => "TKOF briefing · Watch route",
+        }
     }
 
     /// Returns the `PreTakeoffPaxSeat1..=10` variant for a 1-based seat number (`1..=10`).

@@ -380,7 +380,7 @@ pub fn draw_nav_icon(painter: &Painter, center: Pos2, size: f32, kind: NavIconKi
 }
 
 /// Draws a miniature borderless-windowed monitor diagram with horizon gradient and stand.
-pub fn draw_mini_display_diagram(painter: &Painter, rect: Rect) {
+pub fn draw_mini_display_diagram(painter: &Painter, rect: Rect, lang: tj_core::UiLanguage) {
     // Monitor stand shadow + neck + base
     let stand_top = rect.bottom() - 22.0;
     let neck = Rect::from_center_size(pos2(rect.center().x, stand_top + 7.0), vec2(32.0, 14.0));
@@ -501,7 +501,11 @@ pub fn draw_mini_display_diagram(painter: &Painter, rect: Rect) {
     painter.text(
         pos2(screen.center().x, horizon_y + (screen.bottom() - horizon_y) * 0.52),
         egui::Align2::CENTER_CENTER,
-        "无边框窗口化 · 悬浮条置顶且点击穿透",
+        crate::ui::i18n::tr(
+            lang,
+            "无边框窗口化 · 悬浮条置顶且点击穿透",
+            "Borderless · HUD on top & click-through",
+        ),
         egui::FontId::proportional(12.0),
         Color32::from_rgb(0x9C, 0xA5, 0xB4),
     );

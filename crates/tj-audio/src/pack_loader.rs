@@ -85,7 +85,7 @@ pub struct LoadedVoicePack {
     pub pack_id: VoicePackId,
     pub manifest: VoicePackManifest,
     pub clips: HashMap<ClipId, Vec<CachedVariant>>,
-    pub tokens: HashMap<SpeechToken, PcmClip>,
+    pub tokens: HashMap<SpeechToken, CachedVariant>,
     pub ram_bytes: usize,
     pub missing_clips_count: usize,
     /// Manifest speech tokens whose `.ogg` is missing or failed to decode.
@@ -104,29 +104,49 @@ impl LoadedVoicePack {
         self.clips.get(&clip).and_then(|v| v.get(index))
     }
 
-    /// Seamlessly concatenates a sequence of pre-decoded speech tokens into a single
-    /// click-free [`PcmClip`] with short cosine crossfades.
+    /// Total cached RAM including lazily decoded token-splice PCM buffers.
+    pub fn total_ram_bytes(&self) -> usize {
+        let token_cache_bytes: usize = self
+            .token_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(_, pcm)| pcm.byte_len())
+            .sum();
+        self.ram_bytes + token_cache_bytes
+    }
+
+    /// Resolves a single zero-seam sentence clip or joins 2+ natural clauses with a soft
+    /// comma pause (~`80 ms` silence).
     ///
-    /// Returns `None` if `seq` is empty, any token is absent (e.g. `meme_copilot`),
-    /// or sample rate / channel count mismatches — allowing the caller to fall back
+    /// Tokens are kept compressed as OGG in RAM (~5 MB vs ~65 MB uncompressed PCM) and decoded
+    /// lazily into the bounded FIFO [`Self::token_cache`] on playback.
+    ///
+    /// Returns `None` if `seq` is empty, any clause is absent (e.g. `meme_copilot`), fails to
+    /// decode, or sample rate / channel count mismatches — allowing the caller to fall back
     /// cleanly to the full-sentence `ClipId`.
-    ///
-    /// Results are memoized in a small bounded FIFO cache keyed by the token sequence, so
-    /// repeated announcements reuse the spliced PCM instead of re-mixing it on the audio thread.
     pub fn concat_tokens(&self, seq: &[SpeechToken]) -> Option<PcmClip> {
         if seq.is_empty() || self.tokens.is_empty() {
             return None;
         }
-        if let Ok(cache) = self.token_cache.lock() {
+        {
+            let cache = self.token_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((_, pcm)) = cache.iter().find(|(key, _)| key.as_slice() == seq) {
                 return Some(pcm.clone());
             }
         }
-        let spliced = self.concat_tokens_uncached(seq)?;
-        if let Ok(mut cache) = self.token_cache.lock() {
-            if cache.iter().any(|(key, _)| key.as_slice() == seq) {
-                // Another caller populated the same key while we were splicing.
-            } else {
+        let spliced = if seq.len() == 1 {
+            let pcm = self.decode_token(&seq[0])?;
+            if pcm.channels == 0 || pcm.sample_rate == 0 || pcm.samples.is_empty() {
+                return None;
+            }
+            pcm
+        } else {
+            self.concat_tokens_uncached(seq)?
+        };
+        {
+            let mut cache = self.token_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if !cache.iter().any(|(key, _)| key.as_slice() == seq) {
                 if cache.len() >= MAX_TOKEN_CONCAT_CACHE {
                     cache.remove(0);
                 }
@@ -136,61 +156,63 @@ impl LoadedVoicePack {
         Some(spliced)
     }
 
-    fn concat_tokens_uncached(&self, seq: &[SpeechToken]) -> Option<PcmClip> {
-        let first = self.tokens.get(&seq[0])?;
-        let channels = first.channels;
-        let sample_rate = first.sample_rate;
-        if channels == 0 || sample_rate == 0 {
-            return None;
+    fn decode_token(&self, tok: &SpeechToken) -> Option<PcmClip> {
+        match self.tokens.get(tok)? {
+            CachedVariant::Pcm(pcm) => {
+                (!pcm.samples.is_empty() && pcm.channels > 0 && pcm.sample_rate > 0)
+                    .then(|| pcm.clone())
+            }
+            CachedVariant::CompressedOgg(bytes) => match decode_audio_bytes_to_pcm(bytes) {
+                Ok(pcm)
+                    if pcm.channels > 0
+                        && pcm.sample_rate > 0
+                        && pcm.samples.len() >= pcm.channels as usize =>
+                {
+                    Some(pcm)
+                }
+                Ok(_) => {
+                    tracing::warn!(token = tok.as_str(), "speech token decoded to zero frames");
+                    None
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        token = tok.as_str(),
+                        %err,
+                        "failed to decode speech token; falling back to clip"
+                    );
+                    None
+                }
+            },
         }
+    }
 
-        let mut parts: Vec<(SpeechToken, &PcmClip)> = Vec::with_capacity(seq.len());
-        let mut est_samples = 0usize;
-        for &tok in seq {
-            let clip = self.tokens.get(&tok)?;
-            if clip.channels != channels || clip.sample_rate != sample_rate || clip.samples.is_empty()
-            {
+    fn concat_tokens_uncached(&self, seq: &[SpeechToken]) -> Option<PcmClip> {
+        const CLAUSE_PAUSE_MS: usize = 80;
+
+        let mut parts: Vec<PcmClip> = Vec::with_capacity(seq.len());
+        let mut channels = 0u16;
+        let mut sample_rate = 0u32;
+        let mut total_samples = 0usize;
+        for (idx, tok) in seq.iter().enumerate() {
+            let clip = self.decode_token(tok)?;
+            if idx == 0 {
+                channels = clip.channels;
+                sample_rate = clip.sample_rate;
+            } else if clip.channels != channels || clip.sample_rate != sample_rate {
                 return None;
             }
-            est_samples += clip.samples.len();
-            parts.push((tok, clip));
+            total_samples += clip.samples.len();
+            parts.push(clip);
         }
+        let gap_samples = ((sample_rate as usize * CLAUSE_PAUSE_MS) / 1000) * channels as usize;
+        total_samples += gap_samples * parts.len().saturating_sub(1);
 
-        let ch = channels as usize;
-        let mut out: Vec<f32> = Vec::with_capacity(est_samples);
-        out.extend_from_slice(&parts[0].1.samples);
-
-        for pair in parts.windows(2) {
-            let (prev_tok, _) = pair[0];
-            let (next_tok, next_clip) = pair[1];
-            let xfade_ms: usize = if prev_tok.is_numeral() && next_tok.is_numeral() {
-                10
-            } else {
-                6
-            };
-            let desired_frames = (sample_rate as usize * xfade_ms) / 1000;
-            let prev_frames = out.len() / ch;
-            let next_frames = next_clip.samples.len() / ch;
-            let xfade_frames = desired_frames.min(prev_frames / 3).min(next_frames / 3);
-
-            if xfade_frames > 0 {
-                let start = out.len() - xfade_frames * ch;
-                let denom = xfade_frames as f32;
-                for f in 0..xfade_frames {
-                    let t = (f as f32 + 0.5) / denom;
-                    let fade_out = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
-                    let fade_in = 1.0 - fade_out;
-                    for c in 0..ch {
-                        let oi = start + f * ch + c;
-                        let ni = f * ch + c;
-                        out[oi] = (out[oi] * fade_out + next_clip.samples[ni] * fade_in)
-                            .clamp(-0.98, 0.98);
-                    }
-                }
-                out.extend_from_slice(&next_clip.samples[xfade_frames * ch..]);
-            } else {
-                out.extend_from_slice(&next_clip.samples);
+        let mut out: Vec<f32> = Vec::with_capacity(total_samples);
+        for (idx, clip) in parts.iter().enumerate() {
+            if idx > 0 && gap_samples > 0 {
+                out.resize(out.len() + gap_samples, 0.0);
             }
+            out.extend_from_slice(&clip.samples);
         }
 
         Some(PcmClip {
@@ -277,7 +299,7 @@ impl VoicePackLoader {
             .join(format!("{}_v{variant_idx}.ogg", clip.as_str()))
     }
 
-    pub fn token_path(&self, pack: VoicePackId, token: SpeechToken) -> PathBuf {
+    pub fn token_path(&self, pack: VoicePackId, token: &SpeechToken) -> PathBuf {
         self.pack_dir(pack)
             .join("tokens")
             .join(format!("{}.ogg", token.as_str()))
@@ -311,9 +333,9 @@ impl VoicePackLoader {
                             tracing::warn!(
                                 path = %path.display(),
                                 %err,
-                                "failed to pre-decode P0 clip; keeping compressed bytes"
+                                "failed to pre-decode P0 clip; skipping corrupt variant"
                             );
-                            CachedVariant::CompressedOgg(Arc::from(bytes))
+                            continue;
                         }
                     }
                 } else {
@@ -332,30 +354,19 @@ impl VoicePackLoader {
         let mut tokens = HashMap::with_capacity(manifest.tokens.len());
         let mut missing_tokens_count = 0usize;
         for tok in &manifest.tokens {
-            let path = self.token_path(pack, tok.id);
+            let path = self.token_path(pack, &tok.id);
             let Ok(bytes) = fs::read(&path) else {
                 tracing::debug!(path = %path.display(), "speech token file missing");
                 missing_tokens_count += 1;
                 continue;
             };
-            match decode_audio_bytes_to_pcm(&bytes) {
-                Ok(pcm) if pcm.samples.len() >= pcm.channels.max(1) as usize => {
-                    ram_bytes += pcm.byte_len();
-                    tokens.insert(tok.id, pcm);
-                }
-                Ok(_) => {
-                    tracing::warn!(path = %path.display(), "speech token decoded to zero frames");
-                    missing_tokens_count += 1;
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        %err,
-                        "failed to decode speech token; dynamic splicing will fall back to clip"
-                    );
-                    missing_tokens_count += 1;
-                }
+            if bytes.is_empty() {
+                tracing::warn!(path = %path.display(), "speech token file is empty");
+                missing_tokens_count += 1;
+                continue;
             }
+            ram_bytes += bytes.len();
+            tokens.insert(tok.id.clone(), CachedVariant::CompressedOgg(Arc::from(bytes)));
         }
 
         tracing::info!(
@@ -421,7 +432,7 @@ mod tests {
     use super::*;
     use crate::manifest::{DoubaoPackConfig, DspConfig, PackMeta};
 
-    fn dummy_pack(tokens: HashMap<SpeechToken, PcmClip>) -> LoadedVoicePack {
+    fn dummy_pack(tokens: HashMap<SpeechToken, CachedVariant>) -> LoadedVoicePack {
         LoadedVoicePack {
             pack_id: VoicePackId::ProNav,
             manifest: VoicePackManifest {
@@ -458,51 +469,56 @@ mod tests {
     }
 
     #[test]
-    fn concat_tokens_crossfades_and_falls_back_on_missing() {
+    fn concat_tokens_joins_clauses_with_pause_and_falls_back_on_missing() {
         let sr = 24_000u32;
-        let tok_len = 2_400usize; // 100 ms per synthetic token
-        let make_clip = |val: f32| PcmClip {
-            channels: 1,
-            sample_rate: sr,
-            samples: Arc::from(vec![val; tok_len]),
+        let tok_len = 2_400usize; // 100 ms per synthetic clause
+        let make_clip = |val: f32| {
+            CachedVariant::Pcm(PcmClip {
+                channels: 1,
+                sample_rate: sr,
+                samples: Arc::from(vec![val; tok_len]),
+            })
         };
 
+        let apt4 = SpeechToken::new("apt_4");
+        let clear = SpeechToken::new("brief_clear");
+        let spd = SpeechToken::new("spd_ok_400");
+        let missing = SpeechToken::new("brief_storm");
+
         let mut tokens = HashMap::new();
-        tokens.insert(SpeechToken::PAhead, make_clip(0.4));
-        tokens.insert(SpeechToken::Num1, make_clip(0.6));
-        tokens.insert(SpeechToken::Num5, make_clip(0.8));
-        tokens.insert(SpeechToken::PKmTurnRight, make_clip(-0.4));
+        tokens.insert(apt4.clone(), make_clip(0.4));
+        tokens.insert(clear.clone(), make_clip(-0.3));
+        tokens.insert(spd.clone(), make_clip(0.5));
         let pack = dummy_pack(tokens);
 
-        // PAhead -> Num1 (6 ms = 144), Num1 -> Num5 (10 ms = 240), Num5 -> PKmTurnRight (6 ms = 144)
-        let seq = [
-            SpeechToken::PAhead,
-            SpeechToken::Num1,
-            SpeechToken::Num5,
-            SpeechToken::PKmTurnRight,
-        ];
-        let merged = pack.concat_tokens(&seq).expect("all tokens present");
-        let expected_len = tok_len * 4 - (144 + 240 + 144);
+        // Single zero-seam sentence caches decoded PCM and returns same Arc on repeat
+        let single = pack.concat_tokens(std::slice::from_ref(&spd)).expect("single sentence");
+        assert_eq!(single.samples.len(), tok_len);
+        let single_cached = pack.concat_tokens(std::slice::from_ref(&spd)).expect("cached single");
+        assert!(Arc::ptr_eq(&single.samples, &single_cached.samples));
+        assert_eq!(pack.token_cache.lock().unwrap().len(), 1);
+
+        // Two-clause briefing inserts an 80 ms silence pause (1920 samples @ 24 kHz mono)
+        let seq = [apt4.clone(), clear.clone()];
+        let merged = pack.concat_tokens(&seq).expect("both clauses present");
+        let gap = (sr as usize * 80) / 1000;
         assert_eq!(merged.channels, 1);
         assert_eq!(merged.sample_rate, sr);
-        assert_eq!(merged.samples.len(), expected_len);
-        assert!(merged.samples.iter().all(|&s| s.is_finite() && s.abs() <= 0.98));
+        assert_eq!(merged.samples.len(), tok_len * 2 + gap);
+        assert!(merged.samples[tok_len..tok_len + gap].iter().all(|&s| s == 0.0));
 
-        // Second request for the same sequence hits the bounded splice cache (same Arc buffer).
+        // Second request for the same 2-clause sequence hits the bounded splice cache
         let cached = pack.concat_tokens(&seq).expect("cached splice");
         assert!(Arc::ptr_eq(&merged.samples, &cached.samples));
-        assert_eq!(pack.token_cache.lock().unwrap().len(), 1);
-        // FIFO cache stays bounded at MAX_TOKEN_CONCAT_CACHE entries across many sequences.
-        for n in 1..=24usize {
-            let repeated = vec![SpeechToken::PAhead; n];
+        assert_eq!(pack.token_cache.lock().unwrap().len(), 2);
+        for n in 2..=24usize {
+            let repeated = vec![apt4.clone(); n];
             assert!(pack.concat_tokens(&repeated).is_some());
         }
         assert!(pack.token_cache.lock().unwrap().len() <= MAX_TOKEN_CONCAT_CACHE);
 
-        // Missing token returns None -> caller cleanly falls back to ClipId
-        assert!(pack
-            .concat_tokens(&[SpeechToken::PAhead, SpeechToken::NumLiang])
-            .is_none());
+        // Missing clause returns None -> caller cleanly falls back to ClipId
+        assert!(pack.concat_tokens(&[apt4, missing]).is_none());
         assert!(pack.concat_tokens(&[]).is_none());
 
         // Empty token map (e.g. meme_copilot) returns None

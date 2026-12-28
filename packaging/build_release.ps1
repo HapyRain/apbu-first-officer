@@ -27,23 +27,18 @@ if (-not $SkipBuild) {
     try {
         $remapUser = "--remap-path-prefix=$($env:USERPROFILE)=/u"
         $remapRepo = "--remap-path-prefix=$root=/src"
-        if (($env:USERPROFILE -match '\s') -or ($root.Path -match '\s')) {
-            $sep = [char]0x1F
-            $parts = @()
-            if ($prevEncodedRustFlags) {
-                $parts += $prevEncodedRustFlags.Split($sep)
-            } elseif ($prevRustFlags) {
-                $parts += $prevRustFlags.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)
-            }
-            $parts += @($remapUser, $remapRepo)
-            $env:CARGO_ENCODED_RUSTFLAGS = ($parts -join $sep)
-            Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
-        } else {
-            $flags = @()
-            if ($prevRustFlags) { $flags += $prevRustFlags }
-            $flags += @($remapUser, $remapRepo)
-            $env:RUSTFLAGS = ($flags -join ' ')
+        # Always use CARGO_ENCODED_RUSTFLAGS so pre-existing encoded flags can never shadow
+        # `--remap-path-prefix`, and paths with spaces remain intact.
+        $sep = [char]0x1F
+        $parts = @()
+        if ($prevEncodedRustFlags) {
+            $parts += $prevEncodedRustFlags.Split($sep)
+        } elseif ($prevRustFlags) {
+            $parts += $prevRustFlags.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)
         }
+        $parts += @($remapUser, $remapRepo)
+        $env:CARGO_ENCODED_RUSTFLAGS = ($parts -join $sep)
+        Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
         & $cargo build --release -p tj-app
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
     } finally {

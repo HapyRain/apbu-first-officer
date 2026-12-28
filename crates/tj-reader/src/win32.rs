@@ -225,10 +225,12 @@ pub fn is_pid_same_process(pid: u32, expected_creation_time: u64) -> bool {
         return false;
     }
     if expected_creation_time != 0 {
-        if let Some(cur) = try_query_pid_creation_time(pid) {
-            if cur != 0 && cur != expected_creation_time {
-                return false;
-            }
+        // Fail closed when creation time cannot be queried so PID reuse is never ignored.
+        let Some(cur) = try_query_pid_creation_time(pid) else {
+            return false;
+        };
+        if cur == 0 || cur != expected_creation_time {
+            return false;
         }
     }
     true

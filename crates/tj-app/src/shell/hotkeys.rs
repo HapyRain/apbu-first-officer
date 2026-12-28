@@ -3,7 +3,7 @@ use std::str::FromStr;
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::GlobalHotKeyManager;
-use tj_core::HotkeyConfig;
+use tj_core::{HotkeyConfig, UiLanguage};
 
 /// Supported global hotkey actions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -24,13 +24,18 @@ impl HotkeyAction {
         Self::CycleGuidanceTier,
     ];
 
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::ToggleMute => "一键静音播报",
-            Self::ToggleHud => "显隐悬浮条",
-            Self::ToggleDragLock => "解锁/锁定拖动",
-            Self::CycleVoicePack => "切换语音风格",
-            Self::CycleGuidanceTier => "切换播报档位",
+    pub const fn label_for(self, lang: UiLanguage) -> &'static str {
+        match (self, lang) {
+            (Self::ToggleMute, UiLanguage::ZhCn) => "一键静音播报",
+            (Self::ToggleHud, UiLanguage::ZhCn) => "显隐悬浮条",
+            (Self::ToggleDragLock, UiLanguage::ZhCn) => "解锁/锁定拖动",
+            (Self::CycleVoicePack, UiLanguage::ZhCn) => "切换语音风格",
+            (Self::CycleGuidanceTier, UiLanguage::ZhCn) => "切换播报档位",
+            (Self::ToggleMute, UiLanguage::EnUs) => "Toggle Mute",
+            (Self::ToggleHud, UiLanguage::EnUs) => "Toggle HUD",
+            (Self::ToggleDragLock, UiLanguage::EnUs) => "Lock / Unlock Drag",
+            (Self::CycleVoicePack, UiLanguage::EnUs) => "Cycle Voice Pack",
+            (Self::CycleGuidanceTier, UiLanguage::EnUs) => "Cycle Guidance Tier",
         }
     }
 
@@ -55,11 +60,20 @@ impl HotkeyAction {
     }
 }
 
+/// Structured conflict reason localized by Settings according to active [`UiLanguage`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyConflict {
+    InvalidFormat(String),
+    Duplicate(HotkeyAction),
+    ManagerUnavailable,
+    Occupied,
+}
+
 /// Registration status for each hotkey shown in Settings Tab 4.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotkeyRegStatus {
     Registered,
-    Conflict(String),
+    Conflict(HotkeyConflict),
     Unbound,
     DisabledReplay,
 }
@@ -224,7 +238,10 @@ impl HotkeyRegistry {
                 Ok(h) => h,
                 Err(err) => {
                     tracing::warn!(?action, spec, %err, "invalid hotkey specification");
-                    statuses.insert(action, HotkeyRegStatus::Conflict(format!("无效格式：{err}")));
+                    statuses.insert(
+                        action,
+                        HotkeyRegStatus::Conflict(HotkeyConflict::InvalidFormat(err)),
+                    );
                     continue;
                 }
             };
@@ -237,7 +254,7 @@ impl HotkeyRegistry {
                 );
                 statuses.insert(
                     action,
-                    HotkeyRegStatus::Conflict(format!("与「{}」重复", prev_action.label())),
+                    HotkeyRegStatus::Conflict(HotkeyConflict::Duplicate(prev_action)),
                 );
                 continue;
             }
@@ -245,7 +262,7 @@ impl HotkeyRegistry {
             let Some(manager) = &self.manager else {
                 statuses.insert(
                     action,
-                    HotkeyRegStatus::Conflict("热键管理器未初始化".to_string()),
+                    HotkeyRegStatus::Conflict(HotkeyConflict::ManagerUnavailable),
                 );
                 continue;
             };
@@ -260,7 +277,7 @@ impl HotkeyRegistry {
                     tracing::warn!(?action, spec, %err, "global hotkey registration conflict");
                     statuses.insert(
                         action,
-                        HotkeyRegStatus::Conflict("已被其他程序占用，请更换".to_string()),
+                        HotkeyRegStatus::Conflict(HotkeyConflict::Occupied),
                     );
                 }
             }

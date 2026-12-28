@@ -1513,6 +1513,34 @@ fn request_rescan_propagates_world_unloaded_and_direct_gs_switch() {
     }
 }
 
+#[test]
+fn read_items_into_rejects_partial_chunk_failure_when_strict() {
+    let mem = MockMemory::new(1, 1, MOD_BASE, MOD_SIZE);
+    // Build a 2-chunk GUObjectArray where chunk 0 is mapped and chunk 1 points to unmapped memory.
+    let tbl = 0x2_0000_0000u64;
+    let c0 = 0x2_0001_0000u64;
+    let c1_missing = 0x2_0099_0000u64;
+    let chunk0_bytes = 65_536 * FUOBJECT_ITEM_SIZE;
+    mem.map(tbl, 0x1000, PAGE_READWRITE, MEM_PRIVATE);
+    mem.map(c0, chunk0_bytes, PAGE_READWRITE, MEM_PRIVATE);
+    mem.write_u64(tbl, c0);
+    mem.write_u64(tbl + 8, c1_missing);
+
+    let gobj = GObjects {
+        gobjects_rva: 0,
+        chunk_table: tbl,
+        num_elements: 65_537,
+        num_chunks: 2,
+    };
+    let mut items = Vec::new();
+    let mut chunk_buf = Vec::new();
+    let err = gobj.read_items_into(&mem, false, &mut items, &mut chunk_buf);
+    assert!(
+        matches!(err, Err(ReaderError::MemoryReadFailed { addr, .. }) if addr == c1_missing),
+        "strict chunk scan must return Err instead of partial world objects, got {err:?}"
+    );
+}
+
 fn default_cl58210709_offsets() -> ResolvedOffsets {
     let b = |off: usize, mask: u8| BoolFieldOffset {
         byte_offset: off,

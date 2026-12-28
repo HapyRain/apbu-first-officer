@@ -91,7 +91,7 @@ struct StoreInner {
     shell_sink: Mutex<Option<Arc<dyn ShellSyncSink>>>,
     ui_sink: Mutex<Option<Arc<dyn UiWakeSink>>>,
     hud_locked: AtomicBool,
-    audition_cursor: Mutex<[usize; 2]>,
+    audition_cursor: Mutex<[usize; 3]>,
     persist_enabled: bool,
 }
 
@@ -142,7 +142,7 @@ impl AppConfigStore {
                 shell_sink: Mutex::new(None),
                 ui_sink: Mutex::new(None),
                 hud_locked: AtomicBool::new(true), // ALWAYS boot click-through locked.
-                audition_cursor: Mutex::new([0; 2]),
+                audition_cursor: Mutex::new([0; 3]),
                 persist_enabled,
             }),
         }
@@ -213,14 +213,17 @@ impl AppConfigStore {
         let new_locked = !self.is_hud_locked();
         self.inner.hud_locked.store(new_locked, Ordering::Relaxed);
         self.notify_ui(UiNotify::ToggleDragLock);
-        self.notify_ui(UiNotify::Toast {
-            message: if new_locked {
-                "已锁定点击穿透".to_string()
-            } else {
-                "位置已解锁，可拖动悬浮条".to_string()
-            },
-        });
         let cfg = self.snapshot();
+        let is_en = cfg.general.language.is_en();
+        self.notify_ui(UiNotify::Toast {
+            message: match (new_locked, is_en) {
+                (true, true) => "HUD locked (click-through)",
+                (true, false) => "已锁定点击穿透",
+                (false, true) => "HUD unlocked — drag to reposition",
+                (false, false) => "位置已解锁，可拖动悬浮条",
+            }
+            .to_string(),
+        });
         self.sync_shell(&cfg);
         new_locked
     }
@@ -355,10 +358,11 @@ impl AppConfigStore {
         let next = self.mutate_config(false, false, |c| {
             c.audio.muted = !c.audio.muted;
         });
-        let msg = if next.audio.muted {
-            "已静音播报"
-        } else {
-            "已取消静音"
+        let msg = match (next.audio.muted, next.general.language.is_en()) {
+            (true, true) => "Voice muted",
+            (true, false) => "已静音播报",
+            (false, true) => "Voice unmuted",
+            (false, false) => "已取消静音",
         };
         self.notify_ui(UiNotify::Toast {
             message: msg.to_string(),
@@ -371,19 +375,32 @@ impl AppConfigStore {
         });
         if next.hud.visible {
             self.notify_ui(UiNotify::Toast {
-                message: "悬浮条已显示".to_string(),
+                message: if next.general.language.is_en() {
+                    "HUD shown"
+                } else {
+                    "悬浮条已显示"
+                }
+                .to_string(),
             });
         }
     }
 
     pub fn cycle_voice_pack(&self) {
+        let mut skipped_en = false;
         let next = self.mutate_config(false, false, |c| {
-            c.audio.voice_pack = c.audio.voice_pack.cycle();
+            if c.general.language.is_en() {
+                skipped_en = true;
+            } else {
+                c.audio.voice_pack = c.audio.voice_pack.cycle();
+            }
         });
-        let label = match next.audio.voice_pack {
-            VoicePackId::ProNav => "专业车机导航",
-            VoicePackId::MemeCopilot => "搞怪副驾",
-        };
+        if skipped_en {
+            self.notify_ui(UiNotify::Toast {
+                message: "English uses Pro Nav (EN) voice only".to_string(),
+            });
+            return;
+        }
+        let label = crate::ui::i18n::pack_label(next.audio.voice_pack, next.general.language);
         self.notify_ui(UiNotify::Toast {
             message: format!("已切换：{label}"),
         });
@@ -400,13 +417,21 @@ impl AppConfigStore {
         let next = self.mutate_config(false, false, |c| {
             c.audio.tier = c.audio.tier.cycle();
         });
-        let label = match next.audio.tier {
-            GuidanceTier::Minimal => "极简档",
-            GuidanceTier::Standard => "标准档",
-            GuidanceTier::Detailed => "详细档",
+        let is_en = next.general.language.is_en();
+        let label = match (next.audio.tier, is_en) {
+            (GuidanceTier::Minimal, false) => "极简档",
+            (GuidanceTier::Standard, false) => "标准档",
+            (GuidanceTier::Detailed, false) => "详细档",
+            (GuidanceTier::Minimal, true) => "Minimal",
+            (GuidanceTier::Standard, true) => "Standard",
+            (GuidanceTier::Detailed, true) => "Detailed",
         };
         self.notify_ui(UiNotify::Toast {
-            message: format!("播报档位：{label}"),
+            message: if is_en {
+                format!("Tier: {label}")
+            } else {
+                format!("播报档位：{label}")
+            },
         });
     }
 
@@ -415,6 +440,7 @@ impl AppConfigStore {
         let idx = match pack {
             VoicePackId::ProNav => 0,
             VoicePackId::MemeCopilot => 1,
+            VoicePackId::ProNavEn => 2,
         };
         let clip = {
             let mut cursors = self
@@ -441,7 +467,7 @@ impl AppConfigStore {
 
     pub fn reset_hud_pos(&self) {
         self.inner.hud_locked.store(true, Ordering::Relaxed);
-        self.mutate_config(false, false, |c| {
+        let next = self.mutate_config(false, false, |c| {
             c.hud.anchor = HudAnchor::TopCenter;
             c.hud.pos_x = 0;
             c.hud.pos_y = 0;
@@ -449,7 +475,12 @@ impl AppConfigStore {
         });
         self.notify_ui(UiNotify::ResetHudPosition);
         self.notify_ui(UiNotify::Toast {
-            message: "已重置悬浮条位置".to_string(),
+            message: if next.general.language.is_en() {
+                "HUD reset to top-center"
+            } else {
+                "已重置悬浮条位置"
+            }
+            .to_string(),
         });
     }
 

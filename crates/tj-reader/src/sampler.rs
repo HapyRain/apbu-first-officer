@@ -606,7 +606,6 @@ impl<M: MemoryAccess> LayeredSampler<M> {
             }
             return Ok(None);
         }
-        self.gobj_fail_streak = 0;
 
         let mut filtered = std::mem::take(&mut self.filtered_scratch);
         let scan_result = self.gobjects.scan_filtered_reusing(
@@ -622,8 +621,19 @@ impl<M: MemoryAccess> LayeredSampler<M> {
         );
         if let Err(e) = scan_result {
             self.filtered_scratch = filtered;
-            return Err(e.to_string());
+            self.gobj_fail_streak += 1;
+            tracing::debug!(
+                streak = self.gobj_fail_streak,
+                error = %e,
+                "incomplete Tier-C GUObjectArray scan; preserving previous world tables"
+            );
+            if self.gobj_fail_streak >= MAX_CONSECUTIVE_RPM_FAILURES || self.active_gs.is_none()
+            {
+                return Err(e.to_string());
+            }
+            return Ok(None);
         }
+        self.gobj_fail_streak = 0;
 
         let new_gs = select_active_game_state(
             &self.mem,
