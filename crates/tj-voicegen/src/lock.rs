@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use tj_audio::DspConfig;
 
 pub const BUILD_LOCK_SCHEMA_VERSION: u32 = 1;
-pub const DSP_VERSION: &str = "v1";
+pub const DSP_VERSION: &str = "v2";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildLock {
@@ -147,7 +147,12 @@ impl BuildLock {
     pub fn load_or_empty(path: &Path, pack_id: &str, dsp_profile_hash: &str) -> Self {
         match fs::read_to_string(path) {
             Ok(raw) => match serde_json::from_str::<Self>(&raw) {
-                Ok(lock) if lock.schema_version == BUILD_LOCK_SCHEMA_VERSION => return lock,
+                Ok(mut lock) if lock.schema_version == BUILD_LOCK_SCHEMA_VERSION => {
+                    // Keep the header in sync with the active DSP profile so the lock file
+                    // never advertises a stale profile after a DSP_VERSION bump.
+                    lock.dsp_profile_hash = dsp_profile_hash.to_string();
+                    return lock;
+                }
                 Ok(lock) => {
                     tracing::warn!(
                         path = %path.display(),
@@ -260,6 +265,10 @@ mod tests {
         let loaded = BuildLock::load_or_empty(&lock_path, "pro_nav", "dsp_hash");
         assert!(loaded.is_fresh(&key, "src_hash", &clip_path));
         assert!(!loaded.is_fresh(&key, "other_src_hash", &clip_path));
+
+        let refreshed = BuildLock::load_or_empty(&lock_path, "pro_nav", "new_dsp_hash");
+        assert_eq!(refreshed.dsp_profile_hash, "new_dsp_hash");
+        assert!(refreshed.is_fresh(&key, "src_hash", &clip_path));
 
         // Tampering with disk bytes invalidates freshness.
         write_bytes_atomic(&clip_path, b"corrupted").unwrap();

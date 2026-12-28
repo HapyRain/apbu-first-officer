@@ -5,7 +5,9 @@ id = "pro_nav_en"
 name = "Pro Nav (English)"
 description = "Single authoritative Seed-TTS 2.0 English female aviation copilot voice pack."
 version = 1
-language = "en-GB"
+# Text uses US spelling (kilometers / meters / Stabilize); the voice itself
+# (`en_female_authoritative-british_uranus_bigtts`) has a British accent.
+language = "en-US"
 
 [doubao]
 api_version = "v3"
@@ -297,7 +299,7 @@ variants = [
 id = "nav_rem_10km"
 priority = "p3"
 variants = [
-  "10 kilometers to destination.",
+  "10 kilometers to destination. Prepare to slow for approach; autopilot disconnects 1 kilometer from the runway.",
 ]
 
 [[clips]]

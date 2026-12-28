@@ -81,7 +81,7 @@ variants = [
 id = "pre_takeoff_door_exit_l"
 priority = "p2"
 variants = [
-  "机舱门没关就想发动啊，快关上，要不然容易被看出是草台班子。",
+  "左侧应急门没关就想发动啊，快关上，要不然容易被看出是草台班子。",
 ]
 
 [[clips]]
