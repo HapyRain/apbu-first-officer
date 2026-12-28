@@ -166,7 +166,12 @@ pub struct EngineDiagnostics {
 /// Commands sent from `tj-app` to the `tj-core` Engine thread (`T2`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AppCommand {
-    ApplyConfig(UserConfig),
+    /// Apply a config snapshot. `revision` is the store's monotonic config revision so T2 can
+    /// drop a stale snapshot that arrives after a newer one (command queue vs latest-slot).
+    ApplyConfig {
+        config: UserConfig,
+        revision: u64,
+    },
     ReplayControl(ReplayCommand),
     ResetFlightState,
     Shutdown,

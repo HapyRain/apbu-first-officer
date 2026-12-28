@@ -15,7 +15,7 @@ use tj_core::{
 use crate::cache::ScanCache;
 use crate::error::ReaderError;
 use crate::fname::FNamePool;
-use crate::gobjects::{FilteredWorldObjects, GObjects};
+use crate::gobjects::{FilteredWorldObjects, GObjects, RawObjHeader};
 use crate::memory::MemoryAccess;
 use crate::offsets::{ExpectedClassPtrs, ResolvedOffsets};
 use crate::pe::PeInfo;
@@ -32,6 +32,21 @@ const MAX_CONSECUTIVE_RPM_FAILURES: u32 = 10;
 const RESCAN_MIN_INTERVAL_MS: u64 = 250;
 const RESCAN_BACKOFF_INTERVAL_MS: u64 = 1_000;
 const SLEEP_SLICE_MS: u64 = 25;
+/// Scheduled Tier-C cadence while no world is loaded (Main Menu): 1 s.
+const TIER_C_SEARCH_MS: u64 = 1_000;
+/// Scheduled Tier-C cadence once a world is active: 2 s (phase/world transitions still trigger
+/// an immediate rescan via the 250 ms-cooldown urgent path).
+const TIER_C_STEADY_MS: u64 = 2_000;
+/// Backoff multipliers while searching for the game process: ×1 → ×2 → ×3 → ×5 (capped).
+/// With the default `search_poll_ms = 1000` that is 1 s → 2 s → 3 s → 5 s.
+const SEARCH_BACKOFF_MULT: [u64; 4] = [1, 2, 3, 5];
+
+/// Delay before the next "is the game running?" process enumeration.
+#[inline]
+fn search_backoff_ms(base_ms: u64, miss_streak: u32) -> u64 {
+    let mult = SEARCH_BACKOFF_MULT[(miss_streak as usize).min(SEARCH_BACKOFF_MULT.len() - 1)];
+    base_ms.max(1).saturating_mul(mult)
+}
 
 /// Runtime configuration for [`LiveMemorySource`].
 #[derive(Debug, Clone)]
@@ -97,6 +112,7 @@ pub struct LayeredSampler<M: MemoryAccess> {
     pub seq: u64,
     tick: u64,
     last_rescan_ms: u64,
+    last_tier_c_ms: Option<u64>,
     need_tier_b_immediate: bool,
     consecutive_failures: u32,
     gobj_fail_streak: u32,
@@ -128,6 +144,13 @@ pub struct LayeredSampler<M: MemoryAccess> {
     last_contract_key: Option<(i32, u32)>,
     cached_cells: Vec<WeatherCell>,
     cached_waypoints: Vec<Waypoint>,
+
+    // Reusable scratch buffers for the Tier-C full rescan (avoid per-second reallocation)
+    scan_items: Vec<(u32, u64)>,
+    scan_headers: Vec<RawObjHeader>,
+    scan_chunk_buf: Vec<u8>,
+    scan_block_buf: Vec<u8>,
+    filtered_scratch: FilteredWorldObjects,
 }
 
 impl<M: MemoryAccess> LayeredSampler<M> {
@@ -151,6 +174,7 @@ impl<M: MemoryAccess> LayeredSampler<M> {
             seq: 0,
             tick: 0,
             last_rescan_ms: 0,
+            last_tier_c_ms: None,
             need_tier_b_immediate: true,
             consecutive_failures: 0,
             gobj_fail_streak: 0,
@@ -176,6 +200,11 @@ impl<M: MemoryAccess> LayeredSampler<M> {
             last_contract_key: None,
             cached_cells: Vec::new(),
             cached_waypoints: Vec::new(),
+            scan_items: Vec::new(),
+            scan_headers: Vec::new(),
+            scan_chunk_buf: Vec::new(),
+            scan_block_buf: Vec::new(),
+            filtered_scratch: FilteredWorldObjects::default(),
         }
     }
 
@@ -190,8 +219,17 @@ impl<M: MemoryAccess> LayeredSampler<M> {
         let current_tick = self.tick;
         self.tick = self.tick.wrapping_add(1);
 
-        // Tier C (1 Hz): initial scan on tick 0, then every 10th tick.
-        if current_tick % 10 == 0 {
+        // Tier C: initial scan + every 1 s while searching for a world (Main Menu), or every 2 s
+        // once a world is active. Transitions still trigger immediate rescans below.
+        let tier_c_interval = if self.active_gs.is_some() {
+            TIER_C_STEADY_MS
+        } else {
+            TIER_C_SEARCH_MS
+        };
+        let tier_c_due = self
+            .last_tier_c_ms
+            .is_none_or(|t| now_ms.saturating_sub(t) >= tier_c_interval);
+        if tier_c_due {
             match self.run_tier_c(now_ms) {
                 Ok(Some(event)) => return SampleStep::Event(event),
                 Ok(None) => {}
@@ -559,6 +597,7 @@ impl<M: MemoryAccess> LayeredSampler<M> {
     /// `TJGameState` just disappeared (Main Menu transition).
     pub fn run_tier_c(&mut self, now_ms: u64) -> Result<Option<SourceEvent>, String> {
         self.last_rescan_ms = now_ms;
+        self.last_tier_c_ms = Some(now_ms);
         if !self.gobjects.refresh_header(&self.mem, self.pe.module_base) {
             self.gobj_fail_streak += 1;
             if self.gobj_fail_streak >= MAX_CONSECUTIVE_RPM_FAILURES || self.active_gs.is_none()
@@ -569,10 +608,22 @@ impl<M: MemoryAccess> LayeredSampler<M> {
         }
         self.gobj_fail_streak = 0;
 
-        let filtered: FilteredWorldObjects = self
-            .gobjects
-            .scan_filtered(&self.mem, &self.pe, &mut self.fname, &self.expected)
-            .map_err(|e| e.to_string())?;
+        let mut filtered = std::mem::take(&mut self.filtered_scratch);
+        let scan_result = self.gobjects.scan_filtered_reusing(
+            &self.mem,
+            &self.pe,
+            &mut self.fname,
+            &self.expected,
+            &mut self.scan_items,
+            &mut self.scan_headers,
+            &mut self.scan_chunk_buf,
+            &mut self.scan_block_buf,
+            &mut filtered,
+        );
+        if let Err(e) = scan_result {
+            self.filtered_scratch = filtered;
+            return Err(e.to_string());
+        }
 
         let new_gs = select_active_game_state(
             &self.mem,
@@ -609,11 +660,13 @@ impl<M: MemoryAccess> LayeredSampler<M> {
         let old_gs = self.active_gs;
         self.active_gs = new_gs;
         self.local_pc = local_pc;
-        self.stations = filtered.stations;
-        self.hazards = filtered.hazards;
-        self.passengers = filtered.passengers;
-        self.items = filtered.items;
-        self.crews = filtered.crews;
+        // Swap so the previous live Vec allocations become next scan's scratch capacity.
+        std::mem::swap(&mut self.stations, &mut filtered.stations);
+        std::mem::swap(&mut self.hazards, &mut filtered.hazards);
+        std::mem::swap(&mut self.passengers, &mut filtered.passengers);
+        std::mem::swap(&mut self.items, &mut filtered.items);
+        std::mem::swap(&mut self.crews, &mut filtered.crews);
+        self.filtered_scratch = filtered;
 
         match (old_gs, new_gs) {
             (Some(_), None) => {
@@ -732,7 +785,11 @@ pub fn try_attach_and_reflect<M: MemoryAccess>(
 
 #[cfg(windows)]
 enum ReaderState {
-    Searching { emit_pending: bool },
+    Searching {
+        emit_pending: bool,
+        /// Consecutive searches that found no game process (drives the poll backoff).
+        miss_streak: u32,
+    },
     Attaching {
         pid: u32,
         creation_time: u64,
@@ -774,7 +831,10 @@ impl LiveMemorySource {
         Self {
             config,
             stop_flag,
-            state: ReaderState::Searching { emit_pending: true },
+            state: ReaderState::Searching {
+                emit_pending: true,
+                miss_streak: 0,
+            },
             cache,
             world_epoch: 0,
             started_at: now,
@@ -814,12 +874,20 @@ impl SnapshotSource for LiveMemorySource {
                 &mut self.state,
                 ReaderState::Searching {
                     emit_pending: false,
+                    miss_streak: 0,
                 },
             );
 
             match state {
-                ReaderState::Searching { emit_pending } => {
+                ReaderState::Searching {
+                    emit_pending,
+                    miss_streak,
+                } => {
                     if emit_pending {
+                        self.state = ReaderState::Searching {
+                            emit_pending: false,
+                            miss_streak,
+                        };
                         return Some(SourceEvent::AttachStatus(AttachStatus::Searching));
                     }
                     if let Some((pid, creation_time)) =
@@ -833,7 +901,15 @@ impl SnapshotSource for LiveMemorySource {
                         };
                         continue;
                     }
-                    if !self.sleep_interruptible(Duration::from_millis(self.config.search_poll_ms)) {
+                    // Back off process enumeration while the game is not running
+                    // (1 s → 2 s → 3 s → 5 s with the default 1000 ms poll interval).
+                    let next_streak = miss_streak.saturating_add(1);
+                    self.state = ReaderState::Searching {
+                        emit_pending: false,
+                        miss_streak: next_streak,
+                    };
+                    let delay = search_backoff_ms(self.config.search_poll_ms, miss_streak);
+                    if !self.sleep_interruptible(Duration::from_millis(delay)) {
                         return None;
                     }
                 }
@@ -1111,7 +1187,10 @@ impl SnapshotSource for LiveMemorySource {
                 }
 
                 ReaderState::Disconnected { reason } => {
-                    self.state = ReaderState::Searching { emit_pending: true };
+                    self.state = ReaderState::Searching {
+                        emit_pending: true,
+                        miss_streak: 0,
+                    };
                     return Some(SourceEvent::AttachStatus(AttachStatus::Disconnected {
                         reason,
                     }));
@@ -1127,12 +1206,32 @@ impl SnapshotSource for LiveMemorySource {
         if self.stop_flag.load(Ordering::Relaxed) {
             return None;
         }
-        if let ReaderState::Searching { emit_pending: true } = self.state {
+        if let ReaderState::Searching {
+            emit_pending: true, ..
+        } = self.state
+        {
             self.state = ReaderState::Searching {
                 emit_pending: false,
+                miss_streak: 0,
             };
             return Some(SourceEvent::AttachStatus(AttachStatus::Searching));
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_backoff_grows_then_caps() {
+        assert_eq!(search_backoff_ms(1_000, 0), 1_000);
+        assert_eq!(search_backoff_ms(1_000, 1), 2_000);
+        assert_eq!(search_backoff_ms(1_000, 2), 3_000);
+        assert_eq!(search_backoff_ms(1_000, 3), 5_000);
+        assert_eq!(search_backoff_ms(1_000, 4), 5_000);
+        assert_eq!(search_backoff_ms(1_000, 99), 5_000);
+        assert_eq!(search_backoff_ms(500, 1), 1_000);
     }
 }

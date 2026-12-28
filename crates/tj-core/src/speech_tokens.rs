@@ -208,6 +208,7 @@ impl FromStr for SpeechToken {
 /// - `1050` -> `一千零五十`
 /// - `1200` -> `一千两百`
 pub fn chinese_int_tokens(n: u32, use_liang: bool) -> Vec<SpeechToken> {
+    debug_assert!(n <= 9999, "chinese_int_tokens clamps values above 9999");
     let n = n.min(9999);
     if n == 0 {
         return vec![SpeechToken::Num0];
@@ -268,18 +269,31 @@ pub fn chinese_int_tokens(n: u32, use_liang: bool) -> Vec<SpeechToken> {
     out
 }
 
+/// Rounds a lookahead distance to the nearest `0.5 km` within `0.5..=9.5` — the exact grid
+/// [`chinese_km_tokens`] speaks. Callers use this for captions too, so the subtitle and the
+/// spoken distance always agree (e.g. `1.3 -> 1.5`, `2.1 -> 2.0`, `NaN -> 0.5`).
+pub fn round_half_km(km: f32) -> f32 {
+    let clamped = if km.is_finite() {
+        km.clamp(0.5, 9.5)
+    } else {
+        0.5
+    };
+    let halves = ((clamped * 2.0).round() as u32).clamp(1, 19);
+    halves as f32 / 2.0
+}
+
 /// Converts a lookahead distance in km (clamped `0.5..=9.5`, rounded to nearest `0.5 km`)
-/// into natural Mandarin tokens (e.g. `2.0 -> 两`, `1.5 -> 一点五`, `3.0 -> 三`).
+/// into natural Mandarin tokens (e.g. `2.0 -> 两`, `1.5 -> 一点五`, `2.5 -> 两点五`, `3.0 -> 三`).
 pub fn chinese_km_tokens(km: f32) -> Vec<SpeechToken> {
-    let halves = ((km.clamp(0.5, 9.5) * 2.0).round() as u32).clamp(1, 19);
+    let halves = (round_half_km(km) * 2.0).round() as u32;
     let whole = halves / 2;
     let half = halves % 2 == 1;
-    if !half {
-        return chinese_int_tokens(whole, true);
+    // Integer part uses 两 for 2 (两公里 / 两点五公里).
+    let mut out = chinese_int_tokens(whole, true);
+    if half {
+        out.push(SpeechToken::NumDian);
+        out.push(SpeechToken::Num5);
     }
-    let mut out = chinese_int_tokens(whole, false);
-    out.push(SpeechToken::NumDian);
-    out.push(SpeechToken::Num5);
     out
 }
 
@@ -408,6 +422,27 @@ mod tests {
 
         assert_eq!(chinese_km_tokens(2.0), vec![NumLiang]);
         assert_eq!(chinese_km_tokens(1.5), vec![Num1, NumDian, Num5]);
+        assert_eq!(chinese_km_tokens(2.5), vec![NumLiang, NumDian, Num5]);
         assert_eq!(chinese_km_tokens(3.1), vec![Num3]);
+        assert_eq!(chinese_km_tokens(0.4), vec![Num0, NumDian, Num5]);
+        assert_eq!(chinese_km_tokens(f32::NAN), vec![Num0, NumDian, Num5]);
+        assert_eq!(chinese_km_tokens(99.0), vec![Num9, NumDian, Num5]);
+    }
+
+    #[test]
+    fn round_half_km_matches_spoken_grid() {
+        assert_eq!(round_half_km(1.3), 1.5);
+        assert_eq!(round_half_km(1.2), 1.0);
+        assert_eq!(round_half_km(2.1), 2.0);
+        assert_eq!(round_half_km(4.75), 5.0);
+        assert_eq!(round_half_km(0.0), 0.5);
+        assert_eq!(round_half_km(12.0), 9.5);
+        assert_eq!(round_half_km(f32::INFINITY), 0.5);
+        // Idempotent: feeding the rounded value back produces the same grid point.
+        for raw in [0.5_f32, 0.9, 1.3, 2.24, 2.26, 3.7, 9.4] {
+            let k = round_half_km(raw);
+            assert_eq!(round_half_km(k), k);
+            assert!((k * 2.0).fract().abs() < 1e-6, "not on 0.5 km grid: {k}");
+        }
     }
 }

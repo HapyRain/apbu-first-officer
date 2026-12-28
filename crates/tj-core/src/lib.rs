@@ -28,7 +28,7 @@ pub use model::{
     SessionMode, SpeedAdvisoryKind, TurnDirection, VoicePackId, VoiceRequest,
 };
 pub use nav::{find_active_segment, polyline_lookahead, propagate_threat, wrap_deg_180, NavOutput, NavTracker, MILESTONES_M};
-pub use orchestrator::CopilotEngine;
+pub use orchestrator::{icon_for_clip, CopilotEngine};
 pub use replay::{
     ReplayController, ReplayError, ReplaySpeed, SnapLogReplaySource, REPLAY_MAX_SPEED,
     REPLAY_MIN_SPEED,
@@ -39,7 +39,7 @@ pub use snapshot::{
     StationState, ThreatInfo, ThreatKind, Waypoint, WeatherCell, WeatherKind,
 };
 pub use speech_tokens::{
-    chinese_int_tokens, chinese_km_tokens, tokens_cruise_speed_periodic,
+    chinese_int_tokens, chinese_km_tokens, round_half_km, tokens_cruise_speed_periodic,
     tokens_cruise_speed_too_fast, tokens_cruise_speed_too_slow, tokens_pre_approach_descend,
     tokens_pre_approach_slow_down, tokens_upcoming_ridge, tokens_upcoming_turn,
     tokens_upcoming_weather, ParseSpeechTokenError, SpeechToken,

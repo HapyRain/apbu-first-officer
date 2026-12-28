@@ -1055,11 +1055,22 @@ fn layered_sampler_world_unloaded_and_epoch_bump() {
 
     // Remove TJGameState (simulate player returning to Main Menu).
     mem.write_u64(chunk0 + FUOBJECT_ITEM_OBJECT_OFF as u64, 0);
-    // Advance to tick 10 (1 Hz Tier C).
+    // While a world is active the scheduled Tier-C rescan runs every 2 s: the 1 s tick keeps
+    // reading the still-cached TJGameState, and the 2 s tick notices it is gone.
     for t in 1..10 {
         let _ = sampler.step(t * 100);
     }
-    match sampler.step(1000) {
+    assert!(
+        !matches!(
+            sampler.step(1000),
+            SampleStep::Event(SourceEvent::WorldUnloaded { .. })
+        ),
+        "steady-state Tier-C cadence is 2 s once a world is active"
+    );
+    for t in 11..20 {
+        let _ = sampler.step(t * 100);
+    }
+    match sampler.step(2000) {
         SampleStep::Event(SourceEvent::WorldUnloaded { world_epoch, .. }) => {
             assert_eq!(world_epoch, 3);
         }

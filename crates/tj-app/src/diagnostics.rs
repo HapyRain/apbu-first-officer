@@ -629,7 +629,7 @@ pub fn build_env_summary(
         vm.diagnostics.voice_requests_emitted
     ));
     s.push_str(&format!(
-        "Audio: device={:?} pack={:?} loading={} pack_error={:?} vol={:.2} muted={} earcon={} queued={} dropped_ttl={} preempted={} ram_kb={} missing={}\n",
+        "Audio: device={:?} pack={:?} loading={} pack_error={:?} vol={:.2} muted={} earcon={} queued={} dropped_ttl={} preempted={} ram_kb={} missing={} missing_tokens={}\n",
         audio.device_state,
         audio.active_pack,
         audio.pack_loading,
@@ -641,7 +641,8 @@ pub fn build_env_summary(
         audio.dropped_ttl_total,
         audio.preempted_total,
         audio.cache_ram_bytes / 1024,
-        audio.missing_clips_count
+        audio.missing_clips_count,
+        audio.missing_tokens_count
     ));
     s.push_str("Monitors:\n");
     for (idx, m) in monitors.iter().enumerate() {

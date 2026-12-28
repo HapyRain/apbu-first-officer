@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Rect, RichText,
@@ -12,7 +13,7 @@ use tj_core::{
     UserConfig, VoicePackId,
 };
 
-use crate::config_store::AppConfigStore;
+use crate::config_store::{AppConfigStore, UiNotify};
 use crate::diagnostics::{
     app_exe_sha256, build_env_summary, export_diagnostics_zip, open_folder, reveal_in_explorer,
     APP_AUTHOR, APP_AUTHOR_URL, APP_EXE_NAME, APP_ID, APP_LICENSE, APP_NAME, APP_REPO_URL,
@@ -63,6 +64,9 @@ pub struct SettingsContext<'a> {
     pub gl_renderer: &'a str,
     pub hotkey_statuses: &'a HashMap<HotkeyAction, HotkeyRegStatus>,
     pub on_reopen_onboarding: &'a mut bool,
+    /// Shared settings state (the same lock as the `state` argument). Handed to background
+    /// tasks so they can replace inline feedback (`status_feedback`) when they finish.
+    pub settings_state: &'a Arc<Mutex<SettingsState>>,
 }
 
 pub fn render_settings(ctx: &egui::Context, state: &mut SettingsState, sc: &mut SettingsContext<'_>) {
@@ -429,16 +433,30 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
             } else {
                 0.0
             };
+            let progress_text = if rep.finished {
+                format!(
+                    "回放结束 · t = {:.1}s / {:.1}s（可点「从头重播」）",
+                    rep.current_sec, rep.total_sec
+                )
+            } else {
+                format!("t = {:.1}s / {:.1}s", rep.current_sec, rep.total_sec)
+            };
             ui.add(
                 egui::ProgressBar::new(progress)
                     .desired_height(6.0)
                     .fill(ui_palette::SIGNAL_REPLAY)
-                    .text(format!("t = {:.1}s / {:.1}s", rep.current_sec, rep.total_sec)),
+                    .text(progress_text),
             );
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                let lbl = if rep.paused { "继续播放" } else { "暂停" };
-                if accent_button(ui, lbl, vec2(84.0, 30.0)) {
+                let lbl = if rep.finished {
+                    "已结束"
+                } else if rep.paused {
+                    "继续播放"
+                } else {
+                    "暂停"
+                };
+                if accent_button(ui, lbl, vec2(84.0, 30.0)) && !rep.finished {
                     let _ = sc
                         .engine_tx
                         .try_send(AppCommand::ReplayControl(ReplayCommand::TogglePause));
@@ -492,10 +510,10 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
     } else if sc.audio_status.pack_loading {
         ("加载中", ui_palette::SIGNAL_WARN)
     } else {
+        let missing_audio = sc.audio_status.missing_clips_count > 0
+            || sc.audio_status.missing_tokens_count > 0;
         match &sc.audio_status.device_state {
-            AudioDeviceState::Ready { .. } if sc.audio_status.missing_clips_count == 0 => {
-                ("就绪", ui_palette::SIGNAL_OK)
-            }
+            AudioDeviceState::Ready { .. } if !missing_audio => ("就绪", ui_palette::SIGNAL_OK),
             AudioDeviceState::Ready { .. } => ("缺音轨", ui_palette::SIGNAL_WARN),
             AudioDeviceState::Reconnecting => ("重连中", ui_palette::SIGNAL_WARN),
             AudioDeviceState::Unavailable { .. } => ("不可用", ui_palette::SIGNAL_CRIT),
@@ -604,7 +622,7 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
     }
 
     let dev_desc = match &sc.audio_status.device_state {
-        AudioDeviceState::Ready { device_name } => device_name.clone(),
+        AudioDeviceState::Ready { device_name } => device_name.to_string(),
         AudioDeviceState::Reconnecting => "正在重新连接默认输出设备…".to_string(),
         AudioDeviceState::Unavailable { reason } => format!("不可用：{reason}"),
     };
@@ -636,12 +654,13 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
         ui,
         "当前语音与会话",
         &format!(
-            "{} · {} · {} · 缓存 {:.1} MB · 缺失 {} 条",
+            "{} · {} · {} · 缓存 {:.1} MB · 缺失句 {} 条 · 缺失词元 {} 个",
             pack_label(sc.audio_status.active_pack),
             tier_label(sc.vm.guidance_tier),
             sess_cn,
             sc.audio_status.cache_ram_bytes as f32 / (1024.0 * 1024.0),
-            sc.audio_status.missing_clips_count
+            sc.audio_status.missing_clips_count,
+            sc.audio_status.missing_tokens_count
         ),
         ui_palette::TEXT_SECONDARY,
         false,
@@ -651,22 +670,49 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
     // Clean single action row
     ui.horizontal_wrapped(|ui| {
         if accent_button(ui, "导出诊断包 (.zip)", vec2(150.0, 36.0)) {
+            // P8: export on a background thread (multi-MB log tails + sanitizing) and report
+            // completion through both the Settings inline feedback and a toast, so the settings
+            // UI never hitches on click and the inline line doesn't stay stuck on "exporting".
+            const EXPORTING_FEEDBACK: &str = "正在后台导出诊断包…";
             let monitors = enumerate_monitors();
-            match export_diagnostics_zip(
-                sc.paths,
-                sc.gl_renderer,
-                &monitors,
-                sc.vm,
-                sc.audio_status,
-            ) {
-                Ok(zip_path) => {
-                    reveal_in_explorer(&zip_path);
-                    state.status_feedback = Some(format!("已导出：{}", zip_path.display()));
-                }
-                Err(err) => {
-                    tracing::error!(%err, "failed to export diagnostics zip from settings");
-                    state.status_feedback = Some(format!("导出失败：{err}"));
-                }
+            let paths = sc.paths.clone();
+            let gl_renderer = sc.gl_renderer.to_string();
+            let vm = sc.vm.clone();
+            let audio_status = sc.audio_status.clone();
+            let store = sc.store.clone();
+            let settings_state = Arc::clone(sc.settings_state);
+            state.status_feedback = Some(EXPORTING_FEEDBACK.to_string());
+            let spawn_res = std::thread::Builder::new()
+                .name("tj-diag-export".to_string())
+                .spawn(move || {
+                    let message = match export_diagnostics_zip(
+                        &paths,
+                        &gl_renderer,
+                        &monitors,
+                        &vm,
+                        &audio_status,
+                    ) {
+                        Ok(zip_path) => {
+                            reveal_in_explorer(&zip_path);
+                            format!("已导出诊断包：{}", zip_path.display())
+                        }
+                        Err(err) => {
+                            tracing::error!(%err, "failed to export diagnostics zip from settings");
+                            format!("导出诊断包失败：{err}")
+                        }
+                    };
+                    {
+                        let mut st = settings_state.lock().unwrap_or_else(|e| e.into_inner());
+                        // Only replace our own placeholder: if the user triggered a newer
+                        // action meanwhile, keep that message instead of clobbering it.
+                        if st.status_feedback.as_deref() == Some(EXPORTING_FEEDBACK) {
+                            st.status_feedback = Some(message.clone());
+                        }
+                    }
+                    store.notify_ui(UiNotify::Toast { message });
+                });
+            if spawn_res.is_err() {
+                state.status_feedback = Some("导出失败：无法启动后台线程".to_string());
             }
         }
         if ghost_button(ui, "打开日志文件夹", vec2(124.0, 36.0)) {

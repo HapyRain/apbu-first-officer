@@ -62,6 +62,7 @@ pub struct ReplayController {
     paused: AtomicBool,
     speed_x100: AtomicU32,
     restart_req: AtomicBool,
+    finished: AtomicBool,
     current_ms: AtomicU64,
     total_ms: AtomicU64,
     garbage_hazards: AtomicU64,
@@ -81,6 +82,7 @@ impl ReplayController {
             paused: AtomicBool::new(false),
             speed_x100: AtomicU32::new((clamped * 100.0).round() as u32),
             restart_req: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
             current_ms: AtomicU64::new(0),
             total_ms: AtomicU64::new(0),
             garbage_hazards: AtomicU64::new(0),
@@ -102,6 +104,7 @@ impl ReplayController {
             ReplayCommand::Restart => {
                 self.restart_req.store(true, Ordering::Relaxed);
                 self.paused.store(false, Ordering::Relaxed);
+                self.finished.store(false, Ordering::Relaxed);
             }
         }
     }
@@ -112,6 +115,15 @@ impl ReplayController {
 
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
+    }
+
+    /// True while a realtime replay is parked at EOF waiting for a `Restart` command.
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Relaxed)
+    }
+
+    pub fn set_finished(&self, finished: bool) {
+        self.finished.store(finished, Ordering::Relaxed);
     }
 
     pub fn garbage_hazards_filtered(&self) -> u64 {
@@ -128,6 +140,7 @@ impl ReplayController {
             total_sec: self.total_ms.load(Ordering::Relaxed) as f32 / 1000.0,
             speed: self.speed(),
             paused: self.is_paused(),
+            finished: self.is_finished(),
         }
     }
 }
@@ -229,6 +242,7 @@ impl SnapLogReplaySource {
     fn prepare_restart(&mut self) -> SourceEvent {
         self.cursor = self.start_index;
         self.prev_emitted_ms = None;
+        self.controller.set_finished(false);
         self.restart_count = self.restart_count.saturating_add(1);
         let (base_epoch, start_ms) = self
             .snapshots
@@ -303,7 +317,11 @@ impl SnapshotSource for SnapLogReplaySource {
             }
         }
 
-        let mut snap = self.snapshots.get(self.cursor)?.clone();
+        let Some(mut snap) = self.snapshots.get(self.cursor).cloned() else {
+            // EOF: Instant/test mode ends immediately (`None`, as before). Realtime mode parks
+            // the source thread at EOF so "从头重播" (ReplayCommand::Restart) can revive it.
+            return self.wait_after_eof();
+        };
 
         // Pace in realtime mode using 25 ms stop-responsive slices
         if matches!(self.speed, ReplaySpeed::Realtime(_)) {
@@ -346,6 +364,26 @@ impl SnapshotSource for SnapLogReplaySource {
         }
 
         Some(SourceEvent::Snapshot(snap))
+    }
+}
+
+impl SnapLogReplaySource {
+    /// Waits at EOF in realtime mode until `Restart` or stop. Instant mode returns `None`
+    /// immediately so golden/test loops terminate.
+    fn wait_after_eof(&mut self) -> Option<SourceEvent> {
+        if !matches!(self.speed, ReplaySpeed::Realtime(_)) {
+            return None;
+        }
+        self.controller.set_finished(true);
+        loop {
+            if self.stop_flag.load(Ordering::Relaxed) {
+                return None;
+            }
+            if self.controller.restart_req.swap(false, Ordering::Relaxed) {
+                return Some(self.prepare_restart());
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
     }
 }
 
@@ -1173,6 +1211,81 @@ mod tests {
             other => panic!("expected restarted snapshot, got {other:?}"),
         };
         assert_eq!(restarted_epoch, reset_epoch);
+
+        // Instant mode still terminates at EOF (never parks like realtime mode).
+        assert!(matches!(src.next_event(), Some(SourceEvent::Snapshot(_))));
+        assert!(src.next_event().is_none());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn realtime_replay_parks_at_eof_and_restarts_on_demand() {
+        let path = std::env::temp_dir().join(format!(
+            "tj_core_realtime_eof_test_{}.log",
+            std::process::id()
+        ));
+        let log = "\
+[12:00:00.000] Ph=Cruise(10.0) | seat=PilotSeat | Alt=500.0 Spd=100.0 Hdg=0.0 Pitch=0.0 Roll=0.0 VS=0.0 Thr=0.5 Fuel=0.8 Hull=100.0 IceL=0.0 IceR=0.0 Off=0.0 Dest=10000.0 X=1000.0 Y=0.0 | flags=Airborne,Power,Eng0,Eng1
+[12:00:00.500] Ph=Cruise(10.0) | seat=PilotSeat | Alt=500.0 Spd=100.0 Hdg=0.0 Pitch=0.0 Roll=0.0 VS=0.0 Thr=0.5 Fuel=0.8 Hull=100.0 IceL=0.0 IceR=0.0 Off=0.0 Dest=10000.0 X=1050.0 Y=0.0 | flags=Airborne,Power,Eng0,Eng1
+";
+        fs::write(&path, log).expect("write temp log");
+
+        let ctrl = Arc::new(ReplayController::new(16.0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut src = SnapLogReplaySource::new(
+            &path,
+            0.0,
+            ReplaySpeed::Realtime(16.0),
+            ReplayRoleOverride::Auto,
+            Arc::clone(&ctrl),
+            Arc::clone(&stop),
+        )
+        .expect("open temp replay");
+
+        assert!(matches!(
+            src.next_event(),
+            Some(SourceEvent::AttachStatus(AttachStatus::Replay { .. }))
+        ));
+        assert!(matches!(src.next_event(), Some(SourceEvent::Snapshot(_))));
+        assert!(matches!(src.next_event(), Some(SourceEvent::Snapshot(_))));
+        assert!(!ctrl.view_status().finished);
+
+        // EOF: next_event parks until Restart arrives from another thread.
+        let restarter = {
+            let ctrl = Arc::clone(&ctrl);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(80));
+                ctrl.apply_command(ReplayCommand::Restart);
+            })
+        };
+        let restarted = src.next_event();
+        restarter.join().expect("restarter thread");
+        assert!(
+            matches!(restarted, Some(SourceEvent::WorldUnloaded { .. })),
+            "parked replay should emit WorldUnloaded on Restart, got {restarted:?}"
+        );
+        assert!(!ctrl.view_status().finished, "Restart clears the finished flag");
+        // Restart replays the log from the top again: both snapshots are re-emitted.
+        assert!(matches!(src.next_event(), Some(SourceEvent::Snapshot(_))));
+        assert!(matches!(src.next_event(), Some(SourceEvent::Snapshot(_))));
+
+        // Reaching EOF again sets `finished`, and stop_flag releases the parked thread.
+        let watcher = {
+            let ctrl = Arc::clone(&ctrl);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(120));
+                let fin = ctrl.view_status().finished;
+                stop.store(true, Ordering::Relaxed);
+                fin
+            })
+        };
+        assert!(src.next_event().is_none(), "stop_flag must unblock EOF wait");
+        assert!(
+            watcher.join().expect("watcher thread"),
+            "finished flag should be true while parked at EOF"
+        );
 
         let _ = fs::remove_file(&path);
     }

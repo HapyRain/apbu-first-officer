@@ -44,8 +44,9 @@ dist/
 packaging/out/
 *.zip
 
-# Editor & OS junk
+# Editor, OS & local agent notes
 .vscode/
 .idea/
 Thumbs.db
 Desktop.ini
+AGENTS.md

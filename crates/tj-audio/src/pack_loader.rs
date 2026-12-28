@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crossbeam_channel::Sender;
 use rodio::buffer::SamplesBuffer;
@@ -27,6 +28,13 @@ impl PcmClip {
 
     pub fn byte_len(&self) -> usize {
         std::mem::size_of_val(self.samples.as_ref())
+    }
+
+    /// Exact playback duration of the decoded PCM buffer.
+    pub fn duration(&self) -> Duration {
+        let channels = u64::from(self.channels.max(1));
+        let frames = self.samples.len() as u64 / channels;
+        Duration::from_secs_f64(frames as f64 / f64::from(self.sample_rate.max(1)))
     }
 }
 
@@ -68,6 +76,9 @@ impl LoadedEarcons {
     }
 }
 
+/// Upper bound on cached token-splice PCM buffers per loaded voicepack (FIFO eviction).
+pub const MAX_TOKEN_CONCAT_CACHE: usize = 16;
+
 /// Fully loaded single voicepack ready for atomic swap on the audio thread.
 #[derive(Debug)]
 pub struct LoadedVoicePack {
@@ -77,6 +88,11 @@ pub struct LoadedVoicePack {
     pub tokens: HashMap<SpeechToken, PcmClip>,
     pub ram_bytes: usize,
     pub missing_clips_count: usize,
+    /// Manifest speech tokens whose `.ogg` is missing or failed to decode.
+    pub missing_tokens_count: usize,
+    /// Small FIFO cache of spliced token sequences so repeated dynamic lines do not re-mix
+    /// PCM on the audio thread every playback (see [`Self::concat_tokens`]).
+    pub(crate) token_cache: Mutex<Vec<(Vec<SpeechToken>, PcmClip)>>,
 }
 
 impl LoadedVoicePack {
@@ -94,10 +110,33 @@ impl LoadedVoicePack {
     /// Returns `None` if `seq` is empty, any token is absent (e.g. `meme_copilot`),
     /// or sample rate / channel count mismatches — allowing the caller to fall back
     /// cleanly to the full-sentence `ClipId`.
+    ///
+    /// Results are memoized in a small bounded FIFO cache keyed by the token sequence, so
+    /// repeated announcements reuse the spliced PCM instead of re-mixing it on the audio thread.
     pub fn concat_tokens(&self, seq: &[SpeechToken]) -> Option<PcmClip> {
         if seq.is_empty() || self.tokens.is_empty() {
             return None;
         }
+        if let Ok(cache) = self.token_cache.lock() {
+            if let Some((_, pcm)) = cache.iter().find(|(key, _)| key.as_slice() == seq) {
+                return Some(pcm.clone());
+            }
+        }
+        let spliced = self.concat_tokens_uncached(seq)?;
+        if let Ok(mut cache) = self.token_cache.lock() {
+            if cache.iter().any(|(key, _)| key.as_slice() == seq) {
+                // Another caller populated the same key while we were splicing.
+            } else {
+                if cache.len() >= MAX_TOKEN_CONCAT_CACHE {
+                    cache.remove(0);
+                }
+                cache.push((seq.to_vec(), spliced.clone()));
+            }
+        }
+        Some(spliced)
+    }
+
+    fn concat_tokens_uncached(&self, seq: &[SpeechToken]) -> Option<PcmClip> {
         let first = self.tokens.get(&seq[0])?;
         let channels = first.channels;
         let sample_rate = first.sample_rate;
@@ -291,16 +330,22 @@ impl VoicePackLoader {
         }
 
         let mut tokens = HashMap::with_capacity(manifest.tokens.len());
+        let mut missing_tokens_count = 0usize;
         for tok in &manifest.tokens {
             let path = self.token_path(pack, tok.id);
             let Ok(bytes) = fs::read(&path) else {
                 tracing::debug!(path = %path.display(), "speech token file missing");
+                missing_tokens_count += 1;
                 continue;
             };
             match decode_audio_bytes_to_pcm(&bytes) {
-                Ok(pcm) => {
+                Ok(pcm) if pcm.samples.len() >= pcm.channels.max(1) as usize => {
                     ram_bytes += pcm.byte_len();
                     tokens.insert(tok.id, pcm);
+                }
+                Ok(_) => {
+                    tracing::warn!(path = %path.display(), "speech token decoded to zero frames");
+                    missing_tokens_count += 1;
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -308,6 +353,7 @@ impl VoicePackLoader {
                         %err,
                         "failed to decode speech token; dynamic splicing will fall back to clip"
                     );
+                    missing_tokens_count += 1;
                 }
             }
         }
@@ -317,6 +363,7 @@ impl VoicePackLoader {
             loaded_clips = clips.len().saturating_sub(missing_clips_count),
             loaded_tokens = tokens.len(),
             missing_clips_count,
+            missing_tokens_count,
             ram_bytes,
             "voicepack loaded"
         );
@@ -328,6 +375,8 @@ impl VoicePackLoader {
             tokens,
             ram_bytes,
             missing_clips_count,
+            missing_tokens_count,
+            token_cache: Mutex::new(Vec::new()),
         }))
     }
 
@@ -403,6 +452,8 @@ mod tests {
             tokens,
             ram_bytes: 0,
             missing_clips_count: 0,
+            missing_tokens_count: 0,
+            token_cache: Mutex::new(Vec::new()),
         }
     }
 
@@ -436,6 +487,17 @@ mod tests {
         assert_eq!(merged.sample_rate, sr);
         assert_eq!(merged.samples.len(), expected_len);
         assert!(merged.samples.iter().all(|&s| s.is_finite() && s.abs() <= 0.98));
+
+        // Second request for the same sequence hits the bounded splice cache (same Arc buffer).
+        let cached = pack.concat_tokens(&seq).expect("cached splice");
+        assert!(Arc::ptr_eq(&merged.samples, &cached.samples));
+        assert_eq!(pack.token_cache.lock().unwrap().len(), 1);
+        // FIFO cache stays bounded at MAX_TOKEN_CONCAT_CACHE entries across many sequences.
+        for n in 1..=24usize {
+            let repeated = vec![SpeechToken::PAhead; n];
+            assert!(pack.concat_tokens(&repeated).is_some());
+        }
+        assert!(pack.token_cache.lock().unwrap().len() <= MAX_TOKEN_CONCAT_CACHE);
 
         // Missing token returns None -> caller cleanly falls back to ClipId
         assert!(pack

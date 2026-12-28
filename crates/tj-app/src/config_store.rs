@@ -57,10 +57,34 @@ struct SaveState {
     stop: bool,
 }
 
+/// Latest-slot hand-off for `ApplyConfig` when the bounded engine command channel is full:
+/// `(revision, config)`. T2 drains it at the top of every loop iteration, so the final config
+/// can never be lost.
+pub type LatestEngineConfig = Arc<Mutex<Option<(u64, UserConfig)>>>;
+
+/// Applies `new_cfg` to the engine's running config only when `revision` is newer than the last
+/// applied one. This closes the reorder window where a queued older `ApplyConfig` (rev N) could
+/// arrive from the bounded channel *after* a newer snapshot (rev N+1) was taken from the
+/// latest-slot, which would otherwise roll the engine back to stale settings.
+pub fn apply_engine_config(
+    applied_rev: &mut u64,
+    revision: u64,
+    new_cfg: UserConfig,
+    cfg: &mut UserConfig,
+) -> bool {
+    if revision <= *applied_rev {
+        return false;
+    }
+    *applied_rev = revision;
+    *cfg = new_cfg;
+    true
+}
+
 struct StoreInner {
     config: Mutex<ConfigState>,
     fanout_lock: Mutex<()>,
     engine_tx: crossbeam_channel::Sender<AppCommand>,
+    latest_engine_cfg: LatestEngineConfig,
     audio: Arc<dyn VoiceOutput>,
     save_slot: Arc<(Mutex<SaveState>, Condvar)>,
     saver_handle: Mutex<Option<JoinHandle<()>>>,
@@ -111,6 +135,7 @@ impl AppConfigStore {
                 }),
                 fanout_lock: Mutex::new(()),
                 engine_tx,
+                latest_engine_cfg: Arc::new(Mutex::new(None)),
                 audio,
                 save_slot,
                 saver_handle: Mutex::new(Some(saver_handle)),
@@ -146,6 +171,31 @@ impl AppConfigStore {
             .unwrap_or_else(|e| e.into_inner())
             .cfg
             .clone()
+    }
+
+    /// Atomically returns the config snapshot and the revision it belongs to under a single lock.
+    ///
+    /// Callers that seed a revision-guarded cache (e.g. the UI's `cfg_cache`/`cfg_rev`) must use
+    /// this instead of `snapshot()` followed by `revision()`: a mutation landing between the two
+    /// calls would pair config rev N with revision N+1 and pin the cache to stale config until
+    /// the next mutation.
+    pub fn snapshot_with_revision(&self) -> (UserConfig, u64) {
+        let guard = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.cfg.clone(), guard.revision)
+    }
+
+    /// Monotonic config revision (bumped on every [`Self::mutate_config`]).
+    pub fn revision(&self) -> u64 {
+        self.inner
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .revision
+    }
+
+    /// Shared latest-slot for deferred `ApplyConfig` delivery to the T2 engine thread.
+    pub fn engine_config_slot(&self) -> LatestEngineConfig {
+        Arc::clone(&self.inner.latest_engine_cfg)
     }
 
     pub fn is_hud_locked(&self) -> bool {
@@ -205,13 +255,35 @@ impl AppConfigStore {
         };
         tracing::trace!(revision = rev, debounce, hotkeys_changed, "config mutated");
 
-        // Fan out to T2 (Engine)
-        if let Err(err) = self
-            .inner
-            .engine_tx
-            .try_send(AppCommand::ApplyConfig(next.clone()))
-        {
-            tracing::warn!(%err, revision = rev, "dropped ApplyConfig command to T2");
+        // Fan out to T2 (Engine). If the bounded command queue is momentarily full, park the
+        // latest config in the shared slot so T2 picks it up on its next loop iteration instead
+        // of silently running with stale settings.
+        if let Err(err) = self.inner.engine_tx.try_send(AppCommand::ApplyConfig {
+            config: next.clone(),
+            revision: rev,
+        }) {
+            match err {
+                crossbeam_channel::TrySendError::Full(AppCommand::ApplyConfig {
+                    config,
+                    revision,
+                }) => {
+                    tracing::debug!(
+                        revision,
+                        "engine command queue full; deferring ApplyConfig to latest-slot"
+                    );
+                    *self
+                        .inner
+                        .latest_engine_cfg
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some((revision, config));
+                }
+                crossbeam_channel::TrySendError::Disconnected(_) => {
+                    tracing::debug!(revision = rev, "engine command channel closed; ApplyConfig not delivered");
+                }
+                crossbeam_channel::TrySendError::Full(_) => {
+                    tracing::warn!(revision = rev, "unexpected command type in engine fan-out");
+                }
+            }
         }
 
         // Fan out targeted AudioCommands to T3
@@ -716,6 +788,137 @@ mod tests {
         store.mutate_config(false, false, |c| c.audio.volume = 0.3);
         store.shutdown();
         assert!(!path.exists(), "persist_enabled=false must not write config.toml");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_engine_channel_defers_apply_config_to_latest_slot() {
+        let dir = temp_dir("engine_slot");
+        let path = dir.join("config.toml");
+        // Capacity 1, pre-filled: the next try_send(ApplyConfig) hits Full.
+        let (engine_tx, engine_rx) = crossbeam_channel::bounded::<AppCommand>(1);
+        engine_tx
+            .try_send(AppCommand::ApplyConfig {
+                config: UserConfig::default(),
+                revision: 0,
+            })
+            .unwrap();
+        let store = AppConfigStore::new(
+            path,
+            UserConfig::default(),
+            engine_tx,
+            Arc::new(tj_audio::NullVoiceOutput),
+            false,
+        );
+        let slot = store.engine_config_slot();
+
+        let rev_before = store.revision();
+        store.mutate_config(false, false, |c| c.audio.volume = 0.33);
+        assert_eq!(store.revision(), rev_before + 1);
+        assert!(
+            engine_rx.try_recv().is_ok(),
+            "the pre-filled command still drains from the channel"
+        );
+        let (deferred_rev, deferred) = slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("full channel must stash the latest ApplyConfig");
+        assert_eq!(deferred_rev, rev_before + 1);
+        assert!((deferred.audio.volume - 0.33).abs() < 1e-6);
+
+        // Once the channel has room again, mutate_config delivers directly (slot stays empty).
+        store.mutate_config(false, false, |c| c.audio.volume = 0.44);
+        assert!(slot.lock().unwrap().is_none());
+        match engine_rx.try_recv() {
+            Ok(AppCommand::ApplyConfig { config, revision }) => {
+                assert_eq!(revision, rev_before + 2);
+                assert!((config.audio.volume - 0.44).abs() < 1e-6);
+            }
+            other => panic!("expected direct ApplyConfig, got {other:?}"),
+        }
+        store.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_apply_config_revision_never_rolls_back_engine() {
+        let mut running = UserConfig::default();
+        let mut applied_rev = 0u64;
+
+        let mut rev9 = UserConfig::default();
+        rev9.audio.volume = 0.19;
+        let mut rev10 = UserConfig::default();
+        rev10.audio.volume = 0.77;
+
+        // The deferred newest snapshot (rev 10) lands first...
+        assert!(apply_engine_config(&mut applied_rev, 10, rev10.clone(), &mut running));
+        assert_eq!(applied_rev, 10);
+        assert!((running.audio.volume - 0.77).abs() < 1e-6);
+
+        // ...then the queued stale rev 9 drains from the channel: it must be ignored.
+        assert!(!apply_engine_config(&mut applied_rev, 9, rev9, &mut running));
+        assert_eq!(applied_rev, 10);
+        assert!((running.audio.volume - 0.77).abs() < 1e-6);
+
+        // Duplicate delivery of the same revision is also a no-op.
+        assert!(!apply_engine_config(&mut applied_rev, 10, UserConfig::default(), &mut running));
+        assert!((running.audio.volume - 0.77).abs() < 1e-6);
+
+        // A genuinely newer revision applies.
+        let mut rev11 = UserConfig::default();
+        rev11.audio.volume = 0.5;
+        assert!(apply_engine_config(&mut applied_rev, 11, rev11, &mut running));
+        assert!((running.audio.volume - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn snapshot_with_revision_is_atomic_under_concurrent_mutations() {
+        let dir = temp_dir("snapshot_atomic");
+        let path = dir.join("config.toml");
+        let (engine_tx, _engine_rx) = crossbeam_channel::bounded::<AppCommand>(256);
+        let mut initial = UserConfig::default();
+        initial.audio.volume = 0.0; // matches revision 0
+        let store = AppConfigStore::new(
+            path,
+            initial,
+            engine_tx,
+            Arc::new(tj_audio::NullVoiceOutput),
+            false,
+        );
+
+        // Writer encodes the revision into the config: rev N always has volume == N / 1000.
+        let writer = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                for i in 1..=400u32 {
+                    store.mutate_config(true, false, |c| c.audio.volume = i as f32 / 1000.0);
+                }
+            })
+        };
+
+        // Every atomically-read (config, revision) pair must agree. The old split
+        // snapshot()+revision() calls could pair rev N's config with revision N+1.
+        let mut checks = 0usize;
+        loop {
+            let (cfg, rev) = store.snapshot_with_revision();
+            let encoded = (cfg.audio.volume * 1000.0).round() as u64;
+            assert_eq!(
+                encoded, rev,
+                "config (encoded rev {encoded}) paired with revision {rev}"
+            );
+            checks += 1;
+            if checks >= 200 && writer.is_finished() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        writer.join().expect("writer thread");
+
+        let (cfg, rev) = store.snapshot_with_revision();
+        assert_eq!(rev, 400);
+        assert!((cfg.audio.volume - 0.4).abs() < 1e-6);
+        store.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
 }

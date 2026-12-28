@@ -15,7 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use crossbeam_channel::{bounded, Receiver, Sender};
+use crossbeam_channel::{after, bounded, never, Receiver, Sender};
 use tj_audio::{AudioCommand, NullVoiceOutput, RodioVoiceOutput, VoiceOutput};
 use tj_core::{
     AppCommand, AttachStatus, ChecklistDots, CopilotEngine, EngineDiagnostics, FlightPhase,
@@ -24,7 +24,9 @@ use tj_core::{
 };
 
 use crate::cli::{attach_parent_console_if_cli, CliArgs};
-use crate::config_store::{load_config, AppConfigStore};
+use crate::config_store::{
+    apply_engine_config, load_config, AppConfigStore, LatestEngineConfig,
+};
 use crate::paths::AppPaths;
 use crate::shell::{ShellAction, ShellCommand, ShellHandle, SingleInstanceGuard};
 use crate::ui::{make_ui_notify_channel, AppUiWake, ApbuFirstOfficerApp};
@@ -79,13 +81,23 @@ fn main() {
 
     // 3. Load config (with corrupt backup & schema migration).
     let mut initial_cfg = load_config(&paths.config_file);
+    // `--reset-hud` must survive restarts, not just this session: remember whether the loaded
+    // config actually differed from the top-center default before overriding it in memory.
+    let reset_hud_needs_persist = args.reset_hud
+        && (initial_cfg.hud.anchor != tj_core::HudAnchor::TopCenter
+            || initial_cfg.hud.pos_x != 0
+            || initial_cfg.hud.pos_y != 0
+            || !initial_cfg.hud.visible);
     if args.reset_hud {
         initial_cfg.hud.anchor = tj_core::HudAnchor::TopCenter;
         initial_cfg.hud.pos_x = 0;
         initial_cfg.hud.pos_y = 0;
         initial_cfg.hud.visible = true;
     }
-    startup::sync_path_if_enabled(initial_cfg.general.launch_on_startup);
+    // Replay mode is strictly side-effect free: never touch the HKCU Run key from QA replays.
+    if !is_replay {
+        startup::sync_path_if_enabled(initial_cfg.general.launch_on_startup);
+    }
 
     // 4. Shared shutdown flag & channels.
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -117,6 +129,12 @@ fn main() {
         Arc::clone(&audio),
         !is_replay,
     );
+    if reset_hud_needs_persist && !is_replay {
+        // Persist the reset (anchor/pos/visible) once so the next normal launch starts at
+        // top-center instead of snapping back to the old custom position.
+        store.reset_hud_pos();
+    }
+    let engine_cfg_slot = store.engine_config_slot();
 
     // 7. Shared UI wake state.
     let settings_open = Arc::new(AtomicBool::new(
@@ -183,11 +201,13 @@ fn main() {
     let t2_stop = Arc::clone(&stop_flag);
     let t2_cfg = initial_cfg.clone();
     let t2_ctrl = replay_controller;
+    let t2_latest_cfg = engine_cfg_slot;
     let t2_handle = thread::Builder::new()
         .name("tj-engine".to_string())
         .spawn(move || {
             run_engine_thread(
                 t2_cfg,
+                t2_latest_cfg,
                 source_rx,
                 engine_cmd_rx,
                 t2_vm,
@@ -322,6 +342,7 @@ fn run_source_thread(
 #[allow(clippy::too_many_arguments)]
 fn run_engine_thread(
     mut cfg: tj_core::UserConfig,
+    latest_cfg: LatestEngineConfig,
     source_rx: Receiver<SourceEvent>,
     cmd_rx: Receiver<AppCommand>,
     view_model: Arc<RwLock<UiViewModel>>,
@@ -336,15 +357,42 @@ fn run_engine_thread(
     let mut prev_p0_wake = false;
     let mut prev_role = RoleMode::Standby;
     let mut source_done = false;
+    let mut last_replay_status: Option<tj_core::ReplayViewStatus> = None;
+    // Highest config revision applied to the engine. Both the bounded command queue and the
+    // latest-slot carry a revision, so an older queued ApplyConfig can never roll back a newer one.
+    let mut applied_rev: u64 = 0;
 
     while !stop_flag.load(Ordering::Relaxed) {
         let mut dirty = false;
 
+        // Config updates deferred by AppConfigStore when the bounded command channel was full.
+        if let Some((revision, new_cfg)) = latest_cfg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            if apply_engine_config(&mut applied_rev, revision, new_cfg, &mut cfg) {
+                dirty = true;
+            }
+        }
+
+        // Replay EOF parks the source thread without emitting snapshots; poll the controller here
+        // so `ReplayViewStatus::finished` (and pause/speed changes) still reach the settings UI.
+        if let Some(ctrl) = &replay_ctrl {
+            let status = ctrl.view_status();
+            if last_replay_status != Some(status) {
+                last_replay_status = Some(status);
+                engine.set_replay_status(Some(status));
+                dirty = true;
+            }
+        }
+
         if source_done {
             match cmd_rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(AppCommand::ApplyConfig(new_cfg)) => {
-                    cfg = new_cfg;
-                    dirty = true;
+                Ok(AppCommand::ApplyConfig { config, revision }) => {
+                    if apply_engine_config(&mut applied_rev, revision, config, &mut cfg) {
+                        dirty = true;
+                    }
                 }
                 Ok(AppCommand::ReplayControl(rc)) => {
                     if let Some(ctrl) = &replay_ctrl {
@@ -361,13 +409,27 @@ fn run_engine_thread(
                 Ok(AppCommand::Shutdown) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
             }
-        } else {
+        } else if !dirty {
+            // A loop-top refresh (newer config or replay status change) is already pending:
+            // skip waiting in `select!` so it reaches the view model immediately instead of
+            // sitting through another wait first.
+            //
+            // Replay-only wake-up: once T1 parks at EOF there are no more source events, so
+            // without this 200 ms tick T2 would stay parked in `select!` and never poll
+            // `ctrl.view_status()` to publish `finished = true` (the "回放结束" UI state).
+            let replay_tick = if replay_ctrl.is_some() {
+                after(Duration::from_millis(200))
+            } else {
+                never::<Instant>()
+            };
             crossbeam_channel::select! {
+                recv(replay_tick) -> _ => {}
                 recv(cmd_rx) -> msg => {
                     match msg {
-                        Ok(AppCommand::ApplyConfig(new_cfg)) => {
-                            cfg = new_cfg;
-                            dirty = true;
+                        Ok(AppCommand::ApplyConfig { config, revision }) => {
+                            if apply_engine_config(&mut applied_rev, revision, config, &mut cfg) {
+                                dirty = true;
+                            }
                         }
                         Ok(AppCommand::ReplayControl(rc)) => {
                             if let Some(ctrl) = &replay_ctrl {

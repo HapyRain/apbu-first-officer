@@ -1,6 +1,6 @@
 # APBU First Officer · 《ALL PASSENGERS BUCKLE UP》飞行副驾
 
-**v0.1.0** · **MIT License** · Rust 桌面飞行导航副驾
+**v0.1.1** · **MIT License** · Rust 桌面飞行导航副驾
 
 **APBU First Officer** 是为《ALL PASSENGERS BUCKLE UP》Demo（开发商 / 发行商 **Bonkworks**，UE 5.8）打造的**非官方**语音与 HUD 副驾：玻璃座舱风格迷你悬浮条 + 中文语音播报（起降检查单、航线前瞻与偏航导航、巡航定时控速、进近规划、险情预警与着陆评价）。
 
@@ -32,8 +32,8 @@
 
 ## 2 分钟快速上手
 
-1. 解压绿色版 `APBU-First-Officer-v0.1.0-win64-portable.zip`（内含 `apbu-first-officer.exe`、`assets\`、`portable.flag`、`README.txt`、`LICENSE`、`THIRD_PARTY_LICENSES.md`；配置与日志保存在同目录 `data\`）。请保持 `assets\` 与 `apbu-first-officer.exe` 同目录，否则语音包无法加载（设置页会提示「语音包异常」）。
-   - 若发布页同时提供 `APBU-First-Officer-v0.1.0-win64-setup.exe`，也可使用安装程序（由仓库内 `packaging\installer.iss` 通过 Inno Setup 6.5+ 构建；未随附时可用下面的脚本自行生成）。
+1. 解压绿色版 `APBU-First-Officer-v0.1.1-win64-portable.zip`（内含 `apbu-first-officer.exe`、`assets\`、`portable.flag`、`README.txt`、`LICENSE`、`THIRD_PARTY_LICENSES.md`；配置与日志保存在同目录 `data\`）。请保持 `assets\` 与 `apbu-first-officer.exe` 同目录，否则语音包无法加载（设置页会提示「语音包异常」）。
+   - 若发布页同时提供 `APBU-First-Officer-v0.1.1-win64-setup.exe`，也可使用安装程序（由仓库内 `packaging\installer.iss` 通过 Inno Setup 6.5+ 构建；未随附时可用下面的脚本自行生成）。
 2. 首次启动按 3 步向导完成设置（功能介绍 → 显示准备 → 风格与起飞）。
 3. 在游戏中将显示模式设为 **「无边框窗口化」**（游戏设置 → 显示 → 窗口模式）。全屏独占会遮盖悬浮窗（语音播报不受影响）。
 4. 进入游戏坐上主驾 / 副驾位，悬浮条自动浮出并开始播报。
@@ -45,13 +45,13 @@
 - 游戏需运行在「无边框窗口化」模式；游戏若以管理员身份启动，请参考下方「提示权限不足」。
 - 技术说明：助手自动识别并只读附着游戏进程 `TrashJet-Win64-Shipping.exe`（游戏内虚构航司「Trash Jets」得名，非开发商名）；当前反射/校验针对《ALL PASSENGERS BUCKLE UP》Demo（UE 5.8）构建，游戏更新后若结构不匹配会提示「当前游戏版本暂未适配」并停止播报，不会乱报。
 
-### 发布资产说明（v0.1.0）
+### 发布资产说明（v0.1.1）
 
 | 文件 | 说明 |
 |---|---|
-| `APBU-First-Officer-v0.1.0-win64-portable.zip` | 绿色版，已内置 318 条预生成语音与 35 个动态词元（共 353 个音频文件，详见音频说明） |
+| `APBU-First-Officer-v0.1.1-win64-portable.zip` | 绿色版，已内置 318 条预生成语音与 35 个动态词元（共 353 个音频文件，详见音频说明） |
 | `SHA256SUMS.txt` | 发布包校验和：`*.zip` 与（若构建）`*-setup.exe` 的文件哈希，以及 zip 内 `apbu-first-officer.exe` 的哈希 |
-| `APBU-First-Officer-v0.1.0-win64-setup.exe`（可选） | 仅当维护者本机装有 Inno Setup 6.5+ 时由 `packaging\build_release.ps1` 生成 |
+| `APBU-First-Officer-v0.1.1-win64-setup.exe`（可选） | 仅当维护者本机装有 Inno Setup 6.5+ 时由 `packaging\build_release.ps1` 生成 |
 
 ## 默认全局快捷键
 
@@ -77,7 +77,7 @@ apbu-first-officer.exe --replay logs\run5_multi2_snap.log --speed 3.0 --start-se
 
 ```text
 apbu-first-officer/
-├─ Cargo.toml / Cargo.lock     # Rust 2021 workspace（统一版本 0.1.0，MSRV 1.89；crate 名沿用 tj-*）
+├─ Cargo.toml / Cargo.lock     # Rust 2021 workspace（统一版本 0.1.1，MSRV 1.89；crate 名沿用 tj-*）
 ├─ crates/
 │  ├─ tj-core/                 # 纯领域逻辑、遥测契约、导航/检查单/险情检测器、回放器、语音词元
 │  ├─ tj-reader/               # Windows 遥测采样与 UE 5.8 反射定位
@@ -123,7 +123,12 @@ cargo run -p tj-voicegen -- build --pack all --provider doubao-3
 - **听不到声音 / 设置页显示「语音包异常」**：确认 `assets\` 与 `apbu-first-officer.exe` 同目录且完整（`assets\voicepacks\pro_nav\manifest.toml` 等存在）；检查是否静音（托盘 / `Ctrl+Alt+Shift+M`）、音量、系统默认输出设备；设置页可点「重连音频」。
 - **提示「游戏版本暂未适配」**：等待更新，并在设置页「导出诊断包 (.zip)」反馈。诊断包包含 `system_info.txt` 环境摘要、脱敏后的 `config.toml`、移除 `by_pid` 表的 `scan_cache.json`，以及最近 1–3 份 `.log` 尾部；导出时会自动脱敏用户目录、用户名、计算机名、本地路径前缀、UNC 共享路径、IPv4 地址，以及进程 / 线程 / 窗口 / 句柄编号和内存地址数值（`pid=`、`tid=`、`base=0x…` 等）。
 - **提示「权限不足」**：游戏以管理员身份运行，而本程序以普通权限（asInvoker）启动。请优先以普通权限重启游戏/Steam；若无法重启，也可右键以管理员身份运行 APBU First Officer。
-- **Windows SmartScreen 提示**：未签名的新程序首次运行可能被拦截，点击「更多信息 → 仍要运行」。校验方式：下载后的 zip 哈希应与发布页 `SHA256SUMS.txt` 中的 `APBU-First-Officer-v0.1.0-win64-portable.zip` 行一致；解压出的 `apbu-first-officer.exe` 哈希应与 `SHA256SUMS.txt` 中的 `apbu-first-officer.exe` 行、以及程序内「设置 → 关于」显示的 EXE SHA-256 指纹一致。
+- **Windows SmartScreen 提示**：未签名的新程序首次运行可能被拦截，点击「更多信息 → 仍要运行」。校验方式：下载后的 zip 哈希应与发布页 `SHA256SUMS.txt` 中的 `APBU-First-Officer-v0.1.1-win64-portable.zip` 行一致；解压出的 `apbu-first-officer.exe` 哈希应与 `SHA256SUMS.txt` 中的 `apbu-first-officer.exe` 行、以及程序内「设置 → 关于」显示的 EXE SHA-256 指纹一致。
+
+
+## 关于反馈
+
+- **如果你在使用过程中发现问题或 BUG**：欢迎提 Issues，或发送邮箱：949140960@qq.com
 
 ## 开源许可与致谢
 

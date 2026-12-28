@@ -28,6 +28,7 @@ pub use queue::{
     should_preempt, PreemptAction, PriorityAudioQueue, VariantSelector, MAX_QUEUE_LEN,
 };
 pub use types::{
-    perceptual_gain, AudioCommand, AudioConfig, AudioDeviceState, AudioStatus, VoiceOutput,
+    perceptual_gain, AudioCommand, AudioConfig, AudioDeviceState, AudioStatus, NowPlaying,
+    VoiceOutput,
 };
 pub use wasapi_watch::{DeviceEvent, WasapiWatcher};

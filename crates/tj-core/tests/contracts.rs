@@ -308,6 +308,7 @@ fn ui_view_model_and_app_command_round_trip() {
             total_sec: 1655.2,
             speed: 3.0,
             paused: false,
+            finished: false,
         }),
         role: RoleMode::Pilot,
         session: SessionMode::Multi,
@@ -387,7 +388,10 @@ fn ui_view_model_and_app_command_round_trip() {
     assert_eq!(back, vm);
 
     let cmds = vec![
-        AppCommand::ApplyConfig(UserConfig::default()),
+        AppCommand::ApplyConfig {
+            config: UserConfig::default(),
+            revision: 7,
+        },
         AppCommand::ReplayControl(ReplayCommand::TogglePause),
         AppCommand::ReplayControl(ReplayCommand::SetSpeed(2.0)),
         AppCommand::ReplayControl(ReplayCommand::Restart),

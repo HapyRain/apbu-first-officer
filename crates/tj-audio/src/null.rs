@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tj_core::VoiceRequest;
 
 use crate::types::{AudioCommand, AudioDeviceState, AudioStatus, VoiceOutput};
@@ -15,7 +15,7 @@ impl VoiceOutput for NullVoiceOutput {
     fn status(&self) -> AudioStatus {
         AudioStatus {
             device_state: AudioDeviceState::Unavailable {
-                reason: "null voice output".to_string(),
+                reason: Arc::from("null voice output"),
             },
             ..AudioStatus::default()
         }
@@ -36,7 +36,7 @@ impl Default for RecorderState {
             commands: Vec::new(),
             status: AudioStatus {
                 device_state: AudioDeviceState::Ready {
-                    device_name: "recording-test-device".to_string(),
+                    device_name: Arc::from("recording-test-device"),
                 },
                 ..AudioStatus::default()
             },

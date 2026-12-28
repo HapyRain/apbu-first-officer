@@ -15,8 +15,8 @@ use crossbeam_channel::{bounded, Receiver, Sender};
 use eframe::glow::HasContext;
 use egui::{Context, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use tj_audio::VoiceOutput;
-use tj_core::{AppCommand, AttachStatus, RoleMode, UiViewModel};
+use tj_audio::{AudioStatus, VoiceOutput};
+use tj_core::{AppCommand, AttachStatus, CaptionPill, ClipId, RoleMode, UiViewModel};
 
 use crate::config_store::{AppConfigStore, UiNotify, UiWakeSink};
 use crate::diagnostics::{export_diagnostics_zip, reveal_in_explorer};
@@ -35,6 +35,8 @@ use crate::win32::{
 
 const STANDBY_HIDE_DEBOUNCE: Duration = Duration::from_millis(1500);
 const UNSUPPORTED_BANNER_DURATION: Duration = Duration::from_secs(10);
+/// How long a caption pill lingers after its audio clip finished playing.
+const CAPTION_HOLD_TAIL: Duration = Duration::from_millis(700);
 
 /// Canonical user-facing guidance for `AttachStatus::AccessDenied` (Settings hero, tray, README).
 pub const ACCESS_DENIED_GUIDANCE: &str =
@@ -49,6 +51,9 @@ pub struct AppUiWake {
     settings_open: Arc<AtomicBool>,
     onboarding_open: Arc<AtomicBool>,
     hud_visible_state: Arc<AtomicBool>,
+    /// Coalesces repeated `UiNotify::ConfigChanged` (slider drags) so they cannot fill the
+    /// bounded notify channel and crowd out one-shot events like `OpenSettings`.
+    config_dirty: Arc<AtomicBool>,
 }
 
 impl AppUiWake {
@@ -65,7 +70,14 @@ impl AppUiWake {
             settings_open,
             onboarding_open,
             hud_visible_state: Arc::new(AtomicBool::new(true)),
+            config_dirty: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Called by the UI thread once a queued `ConfigChanged` has been observed, re-arming
+    /// coalescing for the next mutation.
+    pub fn clear_config_dirty(&self) {
+        self.config_dirty.store(false, Ordering::Release);
     }
 
     pub fn bind_context(&self, ctx: Context) {
@@ -100,6 +112,12 @@ impl AppUiWake {
 
 impl UiWakeSink for AppUiWake {
     fn notify(&self, event: UiNotify) {
+        // ConfigChanged fires on every slider tick; once one is queued, later ones are no-ops
+        // until the UI drains it. Other events always go through so they are never crowded out.
+        let is_config = matches!(event, UiNotify::ConfigChanged);
+        if is_config && self.config_dirty.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let needs_wake = matches!(
             event,
             UiNotify::OpenSettings
@@ -109,13 +127,107 @@ impl UiWakeSink for AppUiWake {
                 | UiNotify::Toast { .. }
                 | UiNotify::ConfigChanged
         );
-        let _ = self.notify_tx.try_send(event);
+        if self.notify_tx.try_send(event).is_err() && is_config {
+            // The coalescing token was claimed but the message was dropped (channel full or UI
+            // gone). Release the latch so the next ConfigChanged is not swallowed forever.
+            self.config_dirty.store(false, Ordering::Release);
+        }
         if needs_wake {
             self.wake_root_no_activate();
         } else {
             self.request_repaint_root();
         }
     }
+}
+
+/// Per-app state for [`resolve_caption_pill`].
+#[derive(Default)]
+struct CaptionFollow {
+    /// Last audio-tracked pill and the instant its post-playback fade tail ends.
+    hold: Option<(CaptionPill, Instant)>,
+    /// T2 estimate that was actually spoken: `(clip_id, expires_at_ms)`. Matched by clip id (not
+    /// text) so a slightly different T2 wording / queued-swap moment still suppresses the old
+    /// estimate; `expires_at_ms` keeps a newer request of the same clip from being swallowed.
+    /// While unmuted the estimate must not resurrect after the fade tail (T2's 4 s guess outlives
+    /// short clips).
+    played_estimate: Option<(ClipId, u64)>,
+    /// Extrapolation base for T2's clock: `(updated_at_ms, local instant)`.
+    vm_clock: Option<(u64, Instant)>,
+}
+
+/// Resolves the caption pill shown on the HUD for this frame.
+///
+/// Priority order:
+/// 1. The clip actually being spoken right now (`AudioStatus::now_playing`) — caption text,
+///    icon and priority come from the real playback, and the pill survives as long as the audio
+///    runs (even for 8 s dynamic sentences that outlive T2's 4 s estimate).
+/// 2. A short [`CAPTION_HOLD_TAIL`] grace period after that clip finished, so the pill fades
+///    out instead of vanishing on the last syllable.
+/// 3. Muted / `--no-audio` / clips without audio: fall back to T2's estimated 4 s lifetime,
+///    extrapolating T2's snapshot clock from the last received [`UiViewModel`]. A caption that
+///    was already spoken and faded is not resurrected from that estimate.
+fn resolve_caption_pill(
+    vm: &UiViewModel,
+    audio: &AudioStatus,
+    now: Instant,
+    st: &mut CaptionFollow,
+) -> Option<CaptionPill> {
+    // 1. Follow the real audio playback state.
+    if !vm.muted {
+        if let Some(np) = audio.now_playing.as_ref() {
+            let pill = CaptionPill {
+                text: np.caption.to_string(),
+                priority: np.priority,
+                icon: np.icon,
+                clip_id: np.clip_id,
+                extra_active_count: vm.active_alerts.len().saturating_sub(1).min(255) as u8,
+                shown_at_ms: vm.updated_at_ms,
+                expires_at_ms: u64::MAX,
+            };
+            // Remember which T2 estimate this clip owns so step 3 can't revive it later. Only the
+            // clip id + expiry are compared: wording may differ (dynamic captions, queued swap,
+            // audition overriding the pill) yet it is still the same clip that just finished.
+            st.played_estimate = vm
+                .caption_pill
+                .as_ref()
+                .filter(|p| p.clip_id == np.clip_id)
+                .map(|p| (p.clip_id, p.expires_at_ms));
+            st.hold = Some((pill.clone(), now + CAPTION_HOLD_TAIL));
+            return Some(pill);
+        }
+    } else {
+        st.hold = None;
+    }
+
+    // 2. Tail grace after playback ended (refreshed every frame while the clip was playing).
+    if !vm.muted {
+        if let Some((pill, until)) = st.hold.as_ref() {
+            if now < *until {
+                return Some(pill.clone());
+            }
+            st.hold = None;
+        }
+    }
+
+    // 3. Muted / silent fallback: T2's estimated pill lifetime on the extrapolated T2 clock.
+    let (base_ms, base_at) = match st.vm_clock {
+        Some((ms, at)) if ms == vm.updated_at_ms => (ms, at),
+        _ => {
+            st.vm_clock = Some((vm.updated_at_ms, now));
+            (vm.updated_at_ms, now)
+        }
+    };
+    let est_now_ms =
+        base_ms.saturating_add(now.saturating_duration_since(base_at).as_millis() as u64);
+    let est = vm.caption_pill.as_ref().filter(|p| est_now_ms < p.expires_at_ms);
+    if !vm.muted {
+        if let (Some(p), Some((clip, expires))) = (est, st.played_estimate.as_ref()) {
+            if p.clip_id == *clip && p.expires_at_ms == *expires {
+                return None;
+            }
+        }
+    }
+    est.cloned()
 }
 
 pub fn make_ui_notify_channel() -> (Sender<UiNotify>, Receiver<UiNotify>) {
@@ -157,6 +269,11 @@ pub struct ApbuFirstOfficerApp {
     toast: Option<ToastBanner>,
     drag: HudDragState,
     is_replay: bool,
+
+    // P5/B1 caches
+    cfg_cache: tj_core::UserConfig,
+    cfg_rev: u64,
+    caption_follow: CaptionFollow,
 }
 
 impl ApbuFirstOfficerApp {
@@ -195,7 +312,9 @@ impl ApbuFirstOfficerApp {
         tracing::info!(gl_renderer = %gl_renderer, "glow renderer initialized");
 
         // Extract Win32 HWND, harden styles, and clamp/place on active monitor.
-        let cfg = store.snapshot();
+        // Snapshot + revision must come from one lock: T5 (tray/hotkeys) may mutate concurrently
+        // during UI init, and a mismatched pair would make `update()` skip refreshing cfg_cache.
+        let (cfg, store_rev) = store.snapshot_with_revision();
         let initial_want_hud = cfg.hud.visible && (!cfg.hud.auto_show_cockpit_only || is_replay);
         let initial_child_open =
             settings_open.load(Ordering::Acquire) || onboarding_open.load(Ordering::Acquire);
@@ -283,13 +402,18 @@ impl ApbuFirstOfficerApp {
             toast: None,
             drag: HudDragState::default(),
             is_replay,
+            cfg_rev: store_rev,
+            cfg_cache: cfg,
+            caption_follow: CaptionFollow::default(),
         }
     }
 
     fn drain_notifications(&mut self, ctx: &Context) {
         while let Ok(ev) = self.notify_rx.try_recv() {
             match ev {
-                UiNotify::ConfigChanged => {}
+                UiNotify::ConfigChanged => {
+                    self.wake.clear_config_dirty();
+                }
                 UiNotify::Toast { message } => {
                     self.toast = Some(make_toast(message));
                 }
@@ -324,24 +448,40 @@ impl ApbuFirstOfficerApp {
         while let Ok(act) = self.shell_action_rx.try_recv() {
             match act {
                 ShellAction::ExportDiagnostics => {
+                    // Export on a background thread (reads/sanitizes multi-MB logs) and report via toast.
                     let vm = self.view_model.read().unwrap_or_else(|e| e.into_inner()).clone();
                     let audio_st = self.audio.status();
                     let monitors = enumerate_monitors();
-                    match export_diagnostics_zip(
-                        &self.paths,
-                        &self.gl_renderer,
-                        &monitors,
-                        &vm,
-                        &audio_st,
-                    ) {
-                        Ok(zip_path) => {
-                            reveal_in_explorer(&zip_path);
-                            self.toast = Some(make_toast("已导出诊断包至桌面"));
-                        }
-                        Err(err) => {
-                            tracing::error!(%err, "failed to export diagnostics zip from tray");
-                            self.toast = Some(make_toast("导出诊断包失败，请查看日志"));
-                        }
+                    let paths = self.paths.clone();
+                    let gl_renderer = self.gl_renderer.clone();
+                    let store = self.store.clone();
+                    self.toast = Some(make_toast("正在后台导出诊断包…"));
+                    let spawn_res = std::thread::Builder::new()
+                        .name("tj-diag-export".to_string())
+                        .spawn(move || {
+                            match export_diagnostics_zip(
+                                &paths,
+                                &gl_renderer,
+                                &monitors,
+                                &vm,
+                                &audio_st,
+                            ) {
+                                Ok(zip_path) => {
+                                    reveal_in_explorer(&zip_path);
+                                    store.notify_ui(UiNotify::Toast {
+                                        message: format!("已导出诊断包：{}", zip_path.display()),
+                                    });
+                                }
+                                Err(err) => {
+                                    tracing::error!(%err, "failed to export diagnostics zip from tray");
+                                    store.notify_ui(UiNotify::Toast {
+                                        message: "导出诊断包失败，请查看日志".to_string(),
+                                    });
+                                }
+                            }
+                        });
+                    if spawn_res.is_err() {
+                        self.toast = Some(make_toast("导出诊断包失败，请查看日志"));
                     }
                 }
                 ShellAction::RequestQuit => {
@@ -433,10 +573,20 @@ impl eframe::App for ApbuFirstOfficerApp {
 
         self.drain_notifications(ctx);
 
-        let cfg = self.store.snapshot();
+        // P5: only re-snapshot the config when its revision changed. The pair is read atomically
+        // so cfg_cache can never be older than the cfg_rev that hides its staleness.
+        if self.store.revision() != self.cfg_rev {
+            let (cfg, rev) = self.store.snapshot_with_revision();
+            self.cfg_cache = cfg;
+            self.cfg_rev = rev;
+        }
+        let cfg = self.cfg_cache.clone();
         self.sync_physical_size_if_needed(ctx, &cfg);
 
-        let vm = self.view_model.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut vm = self.view_model.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let audio_status = self.audio.status();
+        // B1: caption pill follows the real audio playback (falls back to T2's estimate when muted).
+        vm.caption_pill = resolve_caption_pill(&vm, &audio_status, now, &mut self.caption_follow);
 
         // Track UnsupportedVersion 10s HUD notice
         let unsupported_banner_active = if matches!(vm.attach_status, AttachStatus::UnsupportedVersion { .. }) {
@@ -577,7 +727,6 @@ impl eframe::App for ApbuFirstOfficerApp {
         if self.settings_open.load(Ordering::Acquire) {
             let open_flag = Arc::clone(&self.settings_open);
             let vm_clone = vm.clone();
-            let audio_status = self.audio.status();
             let audio = Arc::clone(&self.audio);
             let store = self.store.clone();
             let shell = self.shell.clone();
@@ -626,6 +775,7 @@ impl eframe::App for ApbuFirstOfficerApp {
                     gl_renderer: &gl_renderer,
                     hotkey_statuses: &hotkey_statuses,
                     on_reopen_onboarding: &mut reopen_onboarding,
+                    settings_state: &state_arc,
                 };
                 render_settings(child_ctx, &mut st, &mut sc);
                 if reopen_onboarding {
@@ -709,5 +859,309 @@ impl eframe::App for ApbuFirstOfficerApp {
         } else if self.hud_alpha > 0.005 {
             ctx.request_repaint_after(Duration::from_millis(66));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tj_audio::NowPlaying;
+    use tj_core::{
+        AlertIconKind, ClipId, EngineDiagnostics, FlightPhase, GuidanceTier, NavViewModel,
+        Priority, SessionMode, VoicePackId,
+    };
+
+    fn test_vm(muted: bool, updated_at_ms: u64, caption: Option<CaptionPill>) -> UiViewModel {
+        UiViewModel {
+            updated_at_ms,
+            attach_status: AttachStatus::Searching,
+            replay: None,
+            role: RoleMode::Standby,
+            session: SessionMode::Solo,
+            crew_count: 1,
+            phase: FlightPhase::Lobby,
+            guidance_tier: GuidanceTier::Standard,
+            active_voice_pack: VoicePackId::ProNav,
+            muted,
+            nav: NavViewModel::default(),
+            telemetry: None,
+            checklist: Default::default(),
+            active_alerts: Vec::new(),
+            caption_pill: caption,
+            standby_p0_wakeup: false,
+            diagnostics: EngineDiagnostics::default(),
+        }
+    }
+
+    fn pill(text: &str, clip: ClipId, expires_at_ms: u64) -> CaptionPill {
+        CaptionPill {
+            text: text.to_string(),
+            priority: Priority::P2Normal,
+            icon: AlertIconKind::Nav,
+            clip_id: clip,
+            extra_active_count: 0,
+            shown_at_ms: 0,
+            expires_at_ms,
+        }
+    }
+
+    fn now_playing(clip: ClipId, caption: &str, duration_ms: u64) -> NowPlaying {
+        NowPlaying {
+            seq: 1,
+            clip_id: clip,
+            caption: Arc::from(caption),
+            priority: Priority::P0Critical,
+            icon: AlertIconKind::Gpws,
+            started_at: Instant::now(),
+            duration: Duration::from_millis(duration_ms),
+        }
+    }
+
+    #[test]
+    fn caption_follows_real_playback_and_holds_after_end() {
+        let now = Instant::now();
+        // T2's 4 s estimate is already gone (e.g. an 8 s sentence or a queued request).
+        let vm = test_vm(false, 1_000, None);
+        let mut audio = AudioStatus {
+            now_playing: Some(now_playing(
+                ClipId::GpwsPullUp,
+                "近地警告 · 立即拉起！",
+                8_000,
+            )),
+            ..AudioStatus::default()
+        };
+        let mut follow = CaptionFollow::default();
+
+        let shown = resolve_caption_pill(&vm, &audio, now, &mut follow)
+            .expect("the actually playing clip must show its caption");
+        assert_eq!(shown.text, "近地警告 · 立即拉起！");
+        assert_eq!(shown.priority, Priority::P0Critical);
+        assert_eq!(shown.icon, AlertIconKind::Gpws);
+        assert_eq!(shown.clip_id, ClipId::GpwsPullUp);
+
+        // Still playing 7.5 s later: caption stays (well past the 4 s estimate).
+        let late = now + Duration::from_millis(7_500);
+        assert!(resolve_caption_pill(&vm, &audio, late, &mut follow).is_some());
+
+        // Playback ended: held for the 700 ms fade tail, then gone.
+        audio.now_playing = None;
+        assert!(resolve_caption_pill(
+            &vm,
+            &audio,
+            late + Duration::from_millis(500),
+            &mut follow
+        )
+        .is_some());
+        assert!(resolve_caption_pill(
+            &vm,
+            &audio,
+            late + Duration::from_millis(701),
+            &mut follow
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn playing_clip_caption_beats_newer_queued_estimate() {
+        let now = Instant::now();
+        let vm = test_vm(
+            false,
+            5_000,
+            Some(pill("queued line B", ClipId::NavRem50km, 9_000)),
+        );
+        let audio = AudioStatus {
+            now_playing: Some(now_playing(
+                ClipId::GpwsPullUp,
+                "近地警告 · 立即拉起！",
+                3_000,
+            )),
+            ..AudioStatus::default()
+        };
+        let mut follow = CaptionFollow::default();
+        let shown = resolve_caption_pill(&vm, &audio, now, &mut follow).unwrap();
+        assert_eq!(shown.text, "近地警告 · 立即拉起！");
+        assert_eq!(shown.clip_id, ClipId::GpwsPullUp);
+    }
+
+    #[test]
+    fn muted_mode_uses_estimated_pill_lifetime_only() {
+        let now = Instant::now();
+        let mut vm = test_vm(
+            true,
+            10_000,
+            Some(pill("静音字幕", ClipId::NavRem50km, 14_000)),
+        );
+        // Ignored while muted: captions follow T2's estimate instead of playback status.
+        let audio = AudioStatus {
+            now_playing: Some(now_playing(ClipId::GpwsPullUp, "不应显示", 5_000)),
+            ..AudioStatus::default()
+        };
+        let mut follow = CaptionFollow::default();
+
+        let shown = resolve_caption_pill(&vm, &audio, now, &mut follow).unwrap();
+        assert_eq!(shown.text, "静音字幕");
+        // est clock = 10_000 + elapsed: 3.9 s later still valid, 4.1 s later expired.
+        assert!(resolve_caption_pill(
+            &vm,
+            &audio,
+            now + Duration::from_millis(3_900),
+            &mut follow
+        )
+        .is_some());
+        assert!(resolve_caption_pill(
+            &vm,
+            &audio,
+            now + Duration::from_millis(4_100),
+            &mut follow
+        )
+        .is_none());
+
+        // A newer snapshot restarts the estimate from that snapshot's clock.
+        vm.updated_at_ms = 14_500;
+        vm.caption_pill = Some(pill("新字幕", ClipId::NavRem40km, 18_500));
+        let shown = resolve_caption_pill(
+            &vm,
+            &audio,
+            now + Duration::from_millis(4_200),
+            &mut follow,
+        )
+        .unwrap();
+        assert_eq!(shown.text, "新字幕");
+    }
+
+    #[test]
+    fn short_clip_fades_out_once_after_audio_ends_instead_of_reviving_from_estimate() {
+        let now = Instant::now();
+        // Real case: a 1.9 s turn clip whose T2 estimate lives 4 s. The T2 estimate wording
+        // deliberately differs from the actual spoken caption (queued swap / dynamic text): the
+        // estimate is still owned by the same clip id and must not flash back after the tail.
+        let mut vm = test_vm(
+            false,
+            0,
+            Some(pill("前方右转（T2 估算）", ClipId::NavUpcomingTurnRight, 4_000)),
+        );
+        let mut audio = AudioStatus {
+            now_playing: Some(now_playing(
+                ClipId::NavUpcomingTurnRight,
+                "前方约 1.5 km 准备右转",
+                1_900,
+            )),
+            ..AudioStatus::default()
+        };
+        let mut follow = CaptionFollow::default();
+        assert_eq!(
+            resolve_caption_pill(&vm, &audio, now, &mut follow)
+                .unwrap()
+                .text,
+            "前方约 1.5 km 准备右转"
+        );
+        // Keep refreshing the hold until the clip ends at 1.9 s.
+        assert!(resolve_caption_pill(
+            &vm,
+            &audio,
+            now + Duration::from_millis(1_900),
+            &mut follow
+        )
+        .is_some());
+
+        // Tail: visible at +500 ms, gone at +701 ms even though T2's estimate runs to 4 s.
+        audio.now_playing = None;
+        assert!(resolve_caption_pill(
+            &vm,
+            &audio,
+            now + Duration::from_millis(2_400),
+            &mut follow
+        )
+        .is_some());
+        assert!(resolve_caption_pill(
+            &vm,
+            &audio,
+            now + Duration::from_millis(2_601),
+            &mut follow
+        )
+        .is_none());
+        // T2 keeps emitting snapshots with the same (still unexpired) estimate: stays hidden.
+        vm.updated_at_ms = 2_700;
+        assert!(resolve_caption_pill(
+            &vm,
+            &audio,
+            now + Duration::from_millis(3_000),
+            &mut follow
+        )
+        .is_none());
+
+        // A genuinely new caption still shows through the estimate fallback.
+        vm.caption_pill = Some(pill("前方左转", ClipId::NavUpcomingTurnLeft, 7_000));
+        assert_eq!(
+            resolve_caption_pill(&vm, &audio, now + Duration::from_millis(3_100), &mut follow)
+                .unwrap()
+                .text,
+            "前方左转"
+        );
+
+        // Muted mode ignores playback and only uses the estimate lifetime.
+        vm.muted = true;
+        vm.caption_pill = Some(pill("静音字幕", ClipId::NavRem40km, 8_000));
+        assert_eq!(
+            resolve_caption_pill(&vm, &audio, now + Duration::from_millis(3_200), &mut follow)
+                .unwrap()
+                .text,
+            "静音字幕"
+        );
+    }
+
+    #[test]
+    fn config_changed_notifications_are_coalesced() {
+        let (tx, rx) = bounded(8);
+        let wake = AppUiWake::new(
+            Arc::new(HudHwnd::new()),
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        wake.notify(UiNotify::ConfigChanged);
+        wake.notify(UiNotify::ConfigChanged);
+        wake.notify(UiNotify::ConfigChanged);
+        assert!(matches!(rx.try_recv(), Ok(UiNotify::ConfigChanged)));
+        assert!(
+            rx.try_recv().is_err(),
+            "repeated ConfigChanged must be coalesced until drained"
+        );
+
+        // Other events still pass through while ConfigChanged is armed.
+        wake.notify(UiNotify::Toast {
+            message: "hi".to_string(),
+        });
+        assert!(matches!(rx.try_recv(), Ok(UiNotify::Toast { .. })));
+
+        wake.clear_config_dirty();
+        wake.notify(UiNotify::ConfigChanged);
+        assert!(matches!(rx.try_recv(), Ok(UiNotify::ConfigChanged)));
+    }
+
+    #[test]
+    fn config_changed_latch_resets_when_notify_channel_is_full() {
+        let (tx, rx) = bounded(1);
+        let wake = AppUiWake::new(
+            Arc::new(HudHwnd::new()),
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        // Fill the single slot with an unrelated event so the next try_send fails.
+        wake.notify(UiNotify::Toast {
+            message: "fill".to_string(),
+        });
+        wake.notify(UiNotify::ConfigChanged);
+        assert!(matches!(rx.try_recv(), Ok(UiNotify::Toast { .. })));
+        assert!(
+            rx.try_recv().is_err(),
+            "the ConfigChanged dropped on a full channel must not be queued"
+        );
+
+        // The coalescing latch must have been released when the send failed, otherwise every
+        // future ConfigChanged would be swallowed forever.
+        wake.notify(UiNotify::ConfigChanged);
+        assert!(matches!(rx.try_recv(), Ok(UiNotify::ConfigChanged)));
     }
 }

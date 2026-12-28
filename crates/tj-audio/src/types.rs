@@ -1,5 +1,7 @@
 use std::path::PathBuf;
-use tj_core::{ClipId, VoicePackId, VoiceRequest};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tj_core::{AlertIconKind, ClipId, Priority, VoicePackId, VoiceRequest};
 
 /// Unified voice output boundary used by `tj-core` (engine thread) and `tj-app` (UI/shell threads).
 pub trait VoiceOutput: Send + Sync {
@@ -41,10 +43,27 @@ pub enum AudioCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioDeviceState {
-    Ready { device_name: String },
+    Ready { device_name: Arc<str> },
     Reconnecting,
     /// No active render endpoint (e.g., headphones unplugged); engine stays silent without panicking.
-    Unavailable { reason: String },
+    Unavailable { reason: Arc<str> },
+}
+
+/// The announcement currently being spoken by the audio engine.
+///
+/// Published through [`AudioStatus::now_playing`] so the HUD can keep a caption pill visible for
+/// the real spoken duration (instead of guessing from the request emission time) and show the
+/// caption of the clip that is actually playing rather than a queued one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NowPlaying {
+    /// Monotonic playback sequence (increments every time a voice clip starts).
+    pub seq: u64,
+    pub clip_id: ClipId,
+    pub caption: Arc<str>,
+    pub priority: Priority,
+    pub icon: AlertIconKind,
+    pub started_at: Instant,
+    pub duration: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -54,7 +73,7 @@ pub struct AudioStatus {
     pub pack_loading: bool,
     /// Last voicepack load failure (missing/corrupt manifest, unreadable assets). Cleared on
     /// the next successful load or when a new switch starts.
-    pub pack_error: Option<String>,
+    pub pack_error: Option<Arc<str>>,
     pub device_state: AudioDeviceState,
     pub muted: bool,
     pub volume: f32,
@@ -64,6 +83,10 @@ pub struct AudioStatus {
     pub preempted_total: u64,
     pub cache_ram_bytes: usize,
     pub missing_clips_count: usize,
+    /// Manifest speech tokens (dynamic number splicing) that were missing or failed to decode.
+    pub missing_tokens_count: usize,
+    /// Currently playing voice announcement, if any.
+    pub now_playing: Option<NowPlaying>,
 }
 
 impl Default for AudioStatus {
@@ -73,7 +96,7 @@ impl Default for AudioStatus {
             pack_loading: false,
             pack_error: None,
             device_state: AudioDeviceState::Unavailable {
-                reason: "audio backend not initialized".to_string(),
+                reason: Arc::from("audio backend not initialized"),
             },
             muted: false,
             volume: 0.85,
@@ -83,6 +106,8 @@ impl Default for AudioStatus {
             preempted_total: 0,
             cache_ram_bytes: 0,
             missing_clips_count: 0,
+            missing_tokens_count: 0,
+            now_playing: None,
         }
     }
 }

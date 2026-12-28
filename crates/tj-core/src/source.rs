@@ -96,4 +96,7 @@ pub struct ReplayViewStatus {
     pub total_sec: f32,
     pub speed: f32,
     pub paused: bool,
+    /// True when the replay reached EOF and is waiting for "从头重播" (`ReplayCommand::Restart`).
+    #[serde(default)]
+    pub finished: bool,
 }

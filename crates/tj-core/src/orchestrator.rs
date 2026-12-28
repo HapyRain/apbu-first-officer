@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use crate::clip_id::ClipId;
+use crate::clip_id::{ClipId, ClipPolicy};
 use crate::detectors::{
     checklist::{checklist_dots, unbuckled_pax, ChecklistTracker},
     ApproachCoach, FuelMonitor, HazardTracker, KitchenFireDetector, SystemsTracker,
@@ -15,9 +15,9 @@ use crate::nav::{is_final_approach_mute, severity_rank, NavTracker};
 use crate::snapshot::{FlightFlags, FlightPhase, GameSnapshot, HazardKind, WeatherKind};
 use crate::source::{AttachStatus, ReplayViewStatus, SourceEvent};
 use crate::speech_tokens::{
-    tokens_cruise_speed_periodic, tokens_cruise_speed_too_fast, tokens_cruise_speed_too_slow,
-    tokens_pre_approach_descend, tokens_pre_approach_slow_down, tokens_upcoming_ridge,
-    tokens_upcoming_turn, tokens_upcoming_weather, SpeechToken,
+    round_half_km, tokens_cruise_speed_periodic, tokens_cruise_speed_too_fast,
+    tokens_cruise_speed_too_slow, tokens_pre_approach_descend, tokens_pre_approach_slow_down,
+    tokens_upcoming_ridge, tokens_upcoming_turn, tokens_upcoming_weather, SpeechToken,
 };
 use crate::ui_contract::{
     ActiveAlertLamp, AlertIconKind, CaptionPill, ChecklistDots, EngineDiagnostics, NavViewModel,
@@ -199,7 +199,11 @@ impl CopilotEngine {
 
     /// Processes a single [`SourceEvent`] under the active [`UserConfig`].
     pub fn process_event(&mut self, event: SourceEvent, config: &UserConfig) -> EngineStepOutput {
-        self.last_config = config.clone();
+        // Snapshots arrive at 10 Hz with the same config most of the time: only clone when the
+        // config actually changed instead of allocating fresh Strings on every event.
+        if self.last_config != *config {
+            self.last_config = config.clone();
+        }
         self.last_domain_events.clear();
         let mut step = EngineStepOutput::default();
 
@@ -653,17 +657,20 @@ impl CopilotEngine {
                 } else {
                     ClipId::NavUpcomingTurnRight
                 };
-                let caption = format!(
-                    "前方约 {:.1} km 准备{}",
-                    dist_km,
-                    if left { "左转" } else { "右转" }
-                );
-                let tokens = tokens_upcoming_turn(*dist_km, left);
+                // Caption and speech use the same 0.5 km-rounded distance spoken by the tokens.
+                let shown_km = round_half_km(*dist_km);
                 self.try_emit_clip_dynamic(
                     clip,
                     "nav_upcoming_turn",
-                    caption,
-                    tokens,
+                    || {
+                        (
+                            format!(
+                                "前方约 {shown_km:.1} km 准备{}",
+                                if left { "左转" } else { "右转" }
+                            ),
+                            tokens_upcoming_turn(shown_km, left),
+                        )
+                    },
                     config,
                     now_ms,
                     step,
@@ -677,13 +684,17 @@ impl CopilotEngine {
             } => {
                 let target = recommended_alt_m.clamp(0.0, 9999.0).round() as u32;
                 let cur = current_alt_m.clamp(0.0, 9999.0).round() as u32;
-                let caption = format!("前方 {dist_km:.1} km 山脊 · 建议拉升至 {target}m（当前 {cur}m）");
-                let tokens = tokens_upcoming_ridge(target, cur);
                 self.try_emit_clip_dynamic(
                     ClipId::NavUpcomingRidgeClimb,
                     "nav_upcoming_ridge",
-                    caption,
-                    tokens,
+                    || {
+                        (
+                            format!(
+                                "前方 {dist_km:.1} km 山脊 · 建议拉升至 {target}m（当前 {cur}m）"
+                            ),
+                            tokens_upcoming_ridge(target, cur),
+                        )
+                    },
                     config,
                     now_ms,
                     step,
@@ -697,13 +708,17 @@ impl CopilotEngine {
                     WeatherKind::AirPockets => (ClipId::NavUpcomingWeatherAirPockets, "气穴区"),
                     WeatherKind::Clear => return,
                 };
-                let caption = format!("前方 {dist_km:.1} km {label} · 请提前规划");
-                let tokens = tokens_upcoming_weather(*dist_km, *kind).unwrap_or_default();
+                let shown_km = round_half_km(*dist_km);
+                let kind = *kind;
                 self.try_emit_clip_dynamic(
                     clip,
                     "nav_upcoming_weather",
-                    caption,
-                    tokens,
+                    || {
+                        (
+                            format!("前方 {shown_km:.1} km {label} · 请提前规划"),
+                            tokens_upcoming_weather(shown_km, kind).unwrap_or_default(),
+                        )
+                    },
                     config,
                     now_ms,
                     step,
@@ -720,50 +735,48 @@ impl CopilotEngine {
                     if !self.active_alerts.is_empty() {
                         return;
                     }
-                    let caption =
-                        format!("巡航正常 · 当前空速 {current_mps} m/s · 高度 {alt_m}m");
-                    let tokens = tokens_cruise_speed_periodic(*current_mps as u32);
+                    let (cur, alt) = (*current_mps as u32, *alt_m);
                     self.try_emit_clip_dynamic(
                         ClipId::CruiseSpeedPeriodic,
                         "cruise_speed_periodic",
-                        caption,
-                        tokens,
+                        || {
+                            (
+                                format!("巡航正常 · 当前空速 {cur} m/s · 高度 {alt}m"),
+                                tokens_cruise_speed_periodic(cur),
+                            )
+                        },
                         config,
                         now_ms,
                         step,
                     );
                 }
                 SpeedAdvisoryKind::TooFast => {
-                    let caption = format!(
-                        "当前空速 {current_mps} m/s 偏快 · 建议巡航 {suggested_mps} m/s"
-                    );
-                    let tokens = tokens_cruise_speed_too_fast(
-                        *current_mps as u32,
-                        *suggested_mps as u32,
-                    );
+                    let (cur, sug) = (*current_mps as u32, *suggested_mps as u32);
                     self.try_emit_clip_dynamic(
                         ClipId::CruiseSpeedTooFast,
                         "cruise_speed_too_fast",
-                        caption,
-                        tokens,
+                        || {
+                            (
+                                format!("当前空速 {cur} m/s 偏快 · 建议巡航 {sug} m/s"),
+                                tokens_cruise_speed_too_fast(cur, sug),
+                            )
+                        },
                         config,
                         now_ms,
                         step,
                     );
                 }
                 SpeedAdvisoryKind::TooSlow => {
-                    let caption = format!(
-                        "当前空速 {current_mps} m/s 偏低 · 建议提速至 {suggested_mps} m/s"
-                    );
-                    let tokens = tokens_cruise_speed_too_slow(
-                        *current_mps as u32,
-                        *suggested_mps as u32,
-                    );
+                    let (cur, sug) = (*current_mps as u32, *suggested_mps as u32);
                     self.try_emit_clip_dynamic(
                         ClipId::CruiseSpeedTooSlow,
                         "cruise_speed_too_slow",
-                        caption,
-                        tokens,
+                        || {
+                            (
+                                format!("当前空速 {cur} m/s 偏低 · 建议提速至 {sug} m/s"),
+                                tokens_cruise_speed_too_slow(cur, sug),
+                            )
+                        },
                         config,
                         now_ms,
                         step,
@@ -777,30 +790,34 @@ impl CopilotEngine {
                 current_alt_m,
             } => match kind {
                 ApproachPlanKind::PreSlowDown => {
-                    let caption = format!(
-                        "即将进近 · 空速 {current_mps} m/s 偏快，建议减速至 {target_mps} m/s"
-                    );
-                    let tokens =
-                        tokens_pre_approach_slow_down(*current_mps as u32, *target_mps as u32);
+                    let (cur, target) = (*current_mps as u32, *target_mps as u32);
                     self.try_emit_clip_dynamic(
                         ClipId::ApproachPreSlowDown,
                         "approach_pre_slow_down",
-                        caption,
-                        tokens,
+                        || {
+                            (
+                                format!(
+                                    "即将进近 · 空速 {cur} m/s 偏快，建议减速至 {target} m/s"
+                                ),
+                                tokens_pre_approach_slow_down(cur, target),
+                            )
+                        },
                         config,
                         now_ms,
                         step,
                     );
                 }
                 ApproachPlanKind::PreDescend => {
-                    let caption =
-                        format!("即将进近 · 高度 {current_alt_m}m 偏高，请提前规划下降");
-                    let tokens = tokens_pre_approach_descend(*current_alt_m as u32);
+                    let alt = *current_alt_m as u32;
                     self.try_emit_clip_dynamic(
                         ClipId::ApproachPreDescend,
                         "approach_pre_descend",
-                        caption,
-                        tokens,
+                        || {
+                            (
+                                format!("即将进近 · 高度 {alt}m 偏高，请提前规划下降"),
+                                tokens_pre_approach_descend(alt),
+                            )
+                        },
                         config,
                         now_ms,
                         step,
@@ -1115,28 +1132,28 @@ impl CopilotEngine {
         self.try_emit_clip_opts(clip_id, event_key, config, now_ms, step, false, false)
     }
 
+    /// Dynamic announcements build their caption + token splice lazily via `build`, so a request
+    /// that is rejected by tier/category/standby/latch/cooldown gates allocates nothing.
     #[allow(clippy::too_many_arguments)]
-    fn try_emit_clip_dynamic(
+    fn try_emit_clip_dynamic<F>(
         &mut self,
         clip_id: ClipId,
         event_key: &'static str,
-        caption: String,
-        spoken_tokens: Vec<SpeechToken>,
+        build: F,
         config: &UserConfig,
         now_ms: u64,
         step: &mut EngineStepOutput,
-    ) -> bool {
-        self.try_emit_clip_full(
-            clip_id,
-            event_key,
-            Some(caption),
-            spoken_tokens,
-            config,
-            now_ms,
-            step,
-            false,
-            false,
-        )
+    ) -> bool
+    where
+        F: FnOnce() -> (String, Vec<SpeechToken>),
+    {
+        let Some(policy) = self.admit_clip(clip_id, event_key, config, now_ms, false, false)
+        else {
+            return false;
+        };
+        let (caption, spoken_tokens) = build();
+        self.push_voice(policy, clip_id, event_key, caption, spoken_tokens, now_ms, step);
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1150,81 +1167,96 @@ impl CopilotEngine {
         bypass_standby: bool,
         bypass_cooldown: bool,
     ) -> bool {
-        self.try_emit_clip_full(
+        let Some(policy) =
+            self.admit_clip(clip_id, event_key, config, now_ms, bypass_standby, bypass_cooldown)
+        else {
+            return false;
+        };
+        self.push_voice(
+            policy,
             clip_id,
             event_key,
-            None,
+            policy.default_caption.to_owned(),
             Vec::new(),
-            config,
             now_ms,
             step,
-            bypass_standby,
-            bypass_cooldown,
-        )
+        );
+        true
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn try_emit_clip_full(
+    /// Runs the tier / category / standby / latch / cooldown gates. On success the latch or
+    /// cooldown timestamp is recorded and the clip policy is returned.
+    fn admit_clip(
         &mut self,
         clip_id: ClipId,
         event_key: &'static str,
-        custom_caption: Option<String>,
-        spoken_tokens: Vec<SpeechToken>,
         config: &UserConfig,
         now_ms: u64,
-        step: &mut EngineStepOutput,
         bypass_standby: bool,
         bypass_cooldown: bool,
-    ) -> bool {
+    ) -> Option<ClipPolicy> {
         let policy = clip_id.policy();
 
         // 1. Tier gate
         if policy.min_tier > config.audio.tier {
-            return false;
+            return None;
         }
 
         // 2. Category toggle gate
         if !config.categories.is_enabled(policy.category) {
-            return false;
+            return None;
         }
 
         // 3. Standby role gate
         if self.role == RoleMode::Standby && !bypass_standby {
             if !policy.allow_in_standby {
-                return false;
+                return None;
             }
             if policy.standby_crash_gated && !config.audio.announce_crash_in_standby {
-                return false;
+                return None;
             }
         }
 
         // 4. Latch / Cooldown gate
         if policy.latched {
             if self.latched_keys.contains(event_key) {
-                return false;
+                return None;
             }
             self.latched_keys.insert(event_key.to_owned());
         } else if !bypass_cooldown && policy.cooldown_ms > 0 {
             if let Some(&last_ms) = self.cooldowns.get(event_key) {
                 if now_ms.saturating_sub(last_ms) < policy.cooldown_ms as u64 {
-                    return false;
+                    return None;
                 }
             }
         }
 
         self.cooldowns.insert(event_key.to_owned(), now_ms);
+        Some(policy)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_voice(
+        &mut self,
+        policy: ClipPolicy,
+        clip_id: ClipId,
+        event_key: &'static str,
+        caption: String,
+        spoken_tokens: Vec<SpeechToken>,
+        now_ms: u64,
+        step: &mut EngineStepOutput,
+    ) {
         self.voice_requests_emitted = self.voice_requests_emitted.saturating_add(1);
         step.voices.push(VoiceRequest {
             clip_id,
             priority: policy.priority,
             ttl_ms: policy.ttl_ms,
-            caption: custom_caption.unwrap_or_else(|| policy.default_caption.to_owned()),
+            caption,
             category: policy.category,
             event_key: Cow::Borrowed(event_key),
             created_at_ms: now_ms,
             spoken_tokens,
         });
-        true
     }
 
     fn update_view_state(
@@ -1362,7 +1394,9 @@ impl CopilotEngine {
     }
 }
 
-fn icon_for_clip(clip: ClipId) -> AlertIconKind {
+/// HUD icon classification for a clip (shared by the orchestrator's caption pill and the
+/// audio engine's live `NowPlaying` status).
+pub fn icon_for_clip(clip: ClipId) -> AlertIconKind {
     match clip {
         ClipId::GpwsPullUp | ClipId::Crashed | ClipId::DitchedWater => AlertIconKind::Gpws,
         ClipId::StallRecover => AlertIconKind::Stall,

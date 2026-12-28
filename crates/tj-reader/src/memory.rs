@@ -196,4 +196,12 @@ pub trait MemoryAccess: Send {
         let mut buf = vec![0u8; len];
         self.read_bytes(addr, &mut buf).then_some(buf)
     }
+
+    /// Reads `len` bytes into a caller-owned buffer, reusing its allocation across calls.
+    /// On failure the buffer contents are unspecified (callers must check the return value).
+    fn read_into(&self, addr: u64, len: usize, buf: &mut Vec<u8>) -> bool {
+        buf.clear();
+        buf.resize(len, 0);
+        self.read_bytes(addr, buf)
+    }
 }

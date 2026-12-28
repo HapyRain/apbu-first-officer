@@ -25,6 +25,11 @@ pub const MIN_BOOT_ELEMENTS: i32 = 15_000;
 pub const MAX_BOOT_ELEMENTS: i32 = 500_000;
 pub const MIN_VALID_CLASS_RATE: f64 = 0.98;
 
+/// Header-read coalescing granularity: try one RPM per 64 KB block, fall back to 4 KB pages,
+/// then to individual `0x28`-byte reads.
+const HEADER_BLOCK_SIZE: usize = 0x10000;
+const HEADER_PAGE_SIZE: usize = 0x1000;
+
 pub const RF_CLASS_DEFAULT_OBJECT: u32 = 0x0000_0010;
 pub const RF_ARCHETYPE_OBJECT: u32 = 0x0000_0020;
 pub const RF_BEGIN_DESTROYED: u32 = 0x0000_8000;
@@ -192,14 +197,22 @@ impl GObjects {
 
     /// Reads all non-null `(index, obj_addr)` pairs from `GUObjectArray`.
     pub fn read_all_items(&self, mem: &dyn MemoryAccess) -> Result<Vec<(u32, u64)>, ReaderError> {
-        self.read_items(mem, false)
+        let mut items = Vec::new();
+        let mut chunk_buf = Vec::new();
+        self.read_items_into(mem, false, &mut items, &mut chunk_buf)?;
+        Ok(items)
     }
 
-    fn read_items(
+    /// Fills `out` (cleared first; capacity and `chunk_buf` are reused across 1 Hz rescans) with
+    /// every non-null `(index, obj_addr)` pair from `GUObjectArray`.
+    pub fn read_items_into(
         &self,
         mem: &dyn MemoryAccess,
         allow_partial: bool,
-    ) -> Result<Vec<(u32, u64)>, ReaderError> {
+        out: &mut Vec<(u32, u64)>,
+        chunk_buf: &mut Vec<u8>,
+    ) -> Result<(), ReaderError> {
+        out.clear();
         let tbl_bytes = self.num_chunks * 8;
         let tbl = mem
             .read_vec(self.chunk_table, tbl_bytes)
@@ -208,7 +221,6 @@ impl GObjects {
                 len: tbl_bytes,
             })?;
 
-        let mut out = Vec::with_capacity((self.num_elements as usize).min(65536));
         let mut chunks_read = 0usize;
         for ci in 0..self.num_chunks {
             let start_idx = ci * ITEMS_PER_CHUNK;
@@ -222,7 +234,7 @@ impl GObjects {
             let items_in_chunk =
                 (self.num_elements as usize - start_idx).min(ITEMS_PER_CHUNK);
             let read_len = items_in_chunk * FUOBJECT_ITEM_SIZE;
-            let Some(chunk) = mem.read_vec(cbase, read_len) else {
+            if !mem.read_into(cbase, read_len, chunk_buf) {
                 if !allow_partial || ci == 0 {
                     return Err(ReaderError::MemoryReadFailed {
                         addr: cbase,
@@ -236,11 +248,11 @@ impl GObjects {
                     "skipping unreadable non-critical GUObjectArray chunk"
                 );
                 continue;
-            };
+            }
             chunks_read += 1;
             for j in 0..items_in_chunk {
                 let off = j * FUOBJECT_ITEM_SIZE + FUOBJECT_ITEM_OBJECT_OFF;
-                let obj = u64::from_le_bytes(chunk[off..off + 8].try_into().unwrap());
+                let obj = u64::from_le_bytes(chunk_buf[off..off + 8].try_into().unwrap());
                 if is_canonical_ptr(obj) {
                     out.push(((start_idx + j) as u32, obj));
                 }
@@ -252,63 +264,54 @@ impl GObjects {
                 len: tbl_bytes,
             });
         }
-        Ok(out)
+        Ok(())
     }
 
-    /// Reads `UObject` headers using 4 KB page-coalesced RPM batches.
-    /// If a coalesced page read fails, falls back to individual `0x28`-byte reads on that page.
+    /// Reads `UObject` headers using 64 KB block-coalesced RPM batches, falling back to 4 KB page
+    /// batches (and finally individual `0x28`-byte reads) whenever a larger read fails — heap
+    /// regions often have guard/unmapped holes, so a 64 KB span is not always fully readable.
     pub fn read_headers_coalesced(
         &self,
         mem: &dyn MemoryAccess,
         mut items: Vec<(u32, u64)>,
     ) -> Vec<RawObjHeader> {
+        let mut out = Vec::with_capacity(items.len());
+        let mut block_buf = Vec::new();
+        self.read_headers_coalesced_into(mem, &mut items, &mut out, &mut block_buf);
+        out
+    }
+
+    /// Allocation-reusing variant of [`Self::read_headers_coalesced`]: `items` is sorted in place,
+    /// `out` is cleared and refilled, and `block_buf` is grown once to 64 KB and reused.
+    pub fn read_headers_coalesced_into(
+        &self,
+        mem: &dyn MemoryAccess,
+        items: &mut [(u32, u64)],
+        out: &mut Vec<RawObjHeader>,
+        block_buf: &mut Vec<u8>,
+    ) {
+        out.clear();
         items.sort_unstable_by_key(|&(_, addr)| addr);
-        let sorted = items;
+        if block_buf.len() < HEADER_BLOCK_SIZE {
+            block_buf.resize(HEADER_BLOCK_SIZE, 0);
+        }
 
-        let mut out = Vec::with_capacity(sorted.len());
-        let mut page_buf = vec![0u8; 0x1000];
         let mut i = 0usize;
-
-        while i < sorted.len() {
-            let page_base = sorted[i].1 & !0xFFF;
+        while i < items.len() {
+            let block_base = items[i].1 & !(HEADER_BLOCK_SIZE as u64 - 1);
             let mut j = i + 1;
-            while j < sorted.len() && (sorted[j].1 & !0xFFF) == page_base {
+            while j < items.len() && (items[j].1 & !(HEADER_BLOCK_SIZE as u64 - 1)) == block_base {
                 j += 1;
             }
-            let group = &sorted[i..j];
+            let group = &items[i..j];
 
-            if group.len() >= 2 && mem.read_bytes(page_base, &mut page_buf) {
-                for &(idx, addr) in group {
-                    let rel = (addr - page_base) as usize;
-                    if rel + UOBJECT_HEADER_SIZE <= page_buf.len() {
-                        if let Some(h) =
-                            RawObjHeader::from_bytes(addr, idx, &page_buf[rel..rel + UOBJECT_HEADER_SIZE])
-                        {
-                            out.push(h);
-                        }
-                    } else {
-                        // Header crosses page boundary; read directly.
-                        let mut one = [0u8; UOBJECT_HEADER_SIZE];
-                        if mem.read_bytes(addr, &mut one) {
-                            if let Some(h) = RawObjHeader::from_bytes(addr, idx, &one) {
-                                out.push(h);
-                            }
-                        }
-                    }
-                }
+            if group.len() >= 2 && mem.read_into(block_base, HEADER_BLOCK_SIZE, block_buf) {
+                parse_headers_from_span(mem, group, block_base, &block_buf[..HEADER_BLOCK_SIZE], out);
             } else {
-                let mut one = [0u8; UOBJECT_HEADER_SIZE];
-                for &(idx, addr) in group {
-                    if mem.read_bytes(addr, &mut one) {
-                        if let Some(h) = RawObjHeader::from_bytes(addr, idx, &one) {
-                            out.push(h);
-                        }
-                    }
-                }
+                read_headers_page_fallback(mem, group, block_buf, out);
             }
             i = j;
         }
-        out
     }
 
     /// Evaluates the cold-boot Startup Health Gate:
@@ -383,9 +386,12 @@ impl GObjects {
         Ok((report, headers, cls_names))
     }
 
-    /// Fast 1 Hz Tier-C rescan filtered strictly by `ExpectedClassPtrs` (zero FName lookups
+    /// Fast Tier-C rescan filtered strictly by `ExpectedClassPtrs` (zero FName lookups
     /// for the 99%+ non-`TJ*` objects!). Only resolves `NamePrivate` on retained `TJ*` hits
     /// to reject `Default__*` CDOs.
+    ///
+    /// Convenience wrapper that allocates fresh scratch buffers; the 1 Hz sampler path calls
+    /// [`Self::scan_filtered_reusing`] instead so those buffers survive across rescans.
     pub fn scan_filtered(
         &self,
         mem: &dyn MemoryAccess,
@@ -393,11 +399,46 @@ impl GObjects {
         fname: &mut FNamePool,
         expected: &ExpectedClassPtrs,
     ) -> Result<FilteredWorldObjects, ReaderError> {
-        let items = self.read_items(mem, true)?;
-        let headers = self.read_headers_coalesced(mem, items);
-
+        let mut items = Vec::new();
+        let mut headers = Vec::new();
+        let mut chunk_buf = Vec::new();
+        let mut block_buf = Vec::new();
         let mut out = FilteredWorldObjects::default();
-        for h in headers {
+        self.scan_filtered_reusing(
+            mem,
+            pe,
+            fname,
+            expected,
+            &mut items,
+            &mut headers,
+            &mut chunk_buf,
+            &mut block_buf,
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
+    /// Allocation-reusing variant of [`Self::scan_filtered`]. `out` is cleared first; the caller
+    /// owns all scratch buffers and can keep them for the next rescan.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_filtered_reusing(
+        &self,
+        mem: &dyn MemoryAccess,
+        pe: &PeInfo,
+        fname: &mut FNamePool,
+        expected: &ExpectedClassPtrs,
+        items: &mut Vec<(u32, u64)>,
+        headers: &mut Vec<RawObjHeader>,
+        chunk_buf: &mut Vec<u8>,
+        block_buf: &mut Vec<u8>,
+        out: &mut FilteredWorldObjects,
+    ) -> Result<(), ReaderError> {
+        out.clear();
+        self.read_items_into(mem, true, items, chunk_buf)?;
+        self.read_headers_coalesced_into(mem, items.as_mut_slice(), headers, block_buf);
+
+        // `drain(..)` keeps the headers Vec capacity for the next scan.
+        for h in headers.drain(..) {
             if !expected.matches_any(h.class_private) {
                 continue;
             }
@@ -433,7 +474,85 @@ impl GObjects {
                 out.items.push(pair);
             }
         }
-        Ok(out)
+        Ok(())
+    }
+}
+
+impl FilteredWorldObjects {
+    /// Clears all entity sets while keeping their allocated capacity for the next rescan.
+    pub fn clear(&mut self) {
+        self.game_states.clear();
+        self.planes.clear();
+        self.player_controllers.clear();
+        self.crews.clear();
+        self.stations.clear();
+        self.hazards.clear();
+        self.passengers.clear();
+        self.items.clear();
+    }
+}
+
+/// Parses headers in `group` (all addresses inside the span `[span_base, span_base + span.len())`).
+/// Entries whose header crosses the span end are re-read directly with a `0x28`-byte RPM.
+fn parse_headers_from_span(
+    mem: &dyn MemoryAccess,
+    group: &[(u32, u64)],
+    span_base: u64,
+    span: &[u8],
+    out: &mut Vec<RawObjHeader>,
+) {
+    for &(idx, addr) in group {
+        let rel = addr.saturating_sub(span_base) as usize;
+        if rel + UOBJECT_HEADER_SIZE <= span.len() {
+            if let Some(h) =
+                RawObjHeader::from_bytes(addr, idx, &span[rel..rel + UOBJECT_HEADER_SIZE])
+            {
+                out.push(h);
+            }
+        } else {
+            read_one_header(mem, idx, addr, out);
+        }
+    }
+}
+
+fn read_one_header(
+    mem: &dyn MemoryAccess,
+    idx: u32,
+    addr: u64,
+    out: &mut Vec<RawObjHeader>,
+) {
+    let mut one = [0u8; UOBJECT_HEADER_SIZE];
+    if mem.read_bytes(addr, &mut one) {
+        if let Some(h) = RawObjHeader::from_bytes(addr, idx, &one) {
+            out.push(h);
+        }
+    }
+}
+
+/// Fallback when a 64 KB block read fails (unmapped guard pages / region boundary inside the
+/// block): retry in 4 KB page groups and finally as individual `0x28`-byte reads.
+fn read_headers_page_fallback(
+    mem: &dyn MemoryAccess,
+    group: &[(u32, u64)],
+    buf: &mut Vec<u8>,
+    out: &mut Vec<RawObjHeader>,
+) {
+    let mut i = 0usize;
+    while i < group.len() {
+        let page_base = group[i].1 & !(HEADER_PAGE_SIZE as u64 - 1);
+        let mut j = i + 1;
+        while j < group.len() && (group[j].1 & !(HEADER_PAGE_SIZE as u64 - 1)) == page_base {
+            j += 1;
+        }
+        let sub = &group[i..j];
+        if sub.len() >= 2 && mem.read_into(page_base, HEADER_PAGE_SIZE, buf) {
+            parse_headers_from_span(mem, sub, page_base, &buf[..HEADER_PAGE_SIZE], out);
+        } else {
+            for &(idx, addr) in sub {
+                read_one_header(mem, idx, addr, out);
+            }
+        }
+        i = j;
     }
 }
 

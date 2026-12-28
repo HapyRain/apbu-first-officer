@@ -4,8 +4,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{after, bounded, never, select, Receiver, Sender, TryRecvError};
-use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink};
-use tj_core::{ClipId, EarconKind, Priority, VoicePackId, VoiceRequest};
+use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
+use tj_core::{icon_for_clip, ClipId, EarconKind, Priority, VoicePackId, VoiceRequest};
 
 use crate::earcon_synth::earcon_lead_in_ms;
 use crate::pack_loader::{
@@ -13,7 +13,8 @@ use crate::pack_loader::{
 };
 use crate::queue::{should_preempt, PreemptAction, PriorityAudioQueue, VariantSelector};
 use crate::types::{
-    perceptual_gain, AudioCommand, AudioConfig, AudioDeviceState, AudioStatus, VoiceOutput,
+    perceptual_gain, AudioCommand, AudioConfig, AudioDeviceState, AudioStatus, NowPlaying,
+    VoiceOutput,
 };
 use crate::wasapi_watch::{DeviceEvent, WasapiWatcher};
 
@@ -136,16 +137,35 @@ struct AudioBackend {
     voice_sink: Sink,
 }
 
-enum PreparedVoice {
+enum VoiceSource {
     Pcm(PcmClip),
     Ogg(Decoder<Cursor<Arc<[u8]>>>),
 }
 
+/// A validated, ready-to-play voice clip plus the duration used for caption lifetime tracking.
+struct PreparedVoice {
+    source: VoiceSource,
+    duration: Duration,
+}
+
 fn prepare_voice(variant: &CachedVariant) -> Option<PreparedVoice> {
     match variant {
-        CachedVariant::Pcm(pcm) => Some(PreparedVoice::Pcm(pcm.clone())),
+        CachedVariant::Pcm(pcm) => Some(PreparedVoice {
+            duration: pcm.duration(),
+            source: VoiceSource::Pcm(pcm.clone()),
+        }),
         CachedVariant::CompressedOgg(bytes) => match Decoder::new(Cursor::new(Arc::clone(bytes))) {
-            Ok(decoder) => Some(PreparedVoice::Ogg(decoder)),
+            Ok(decoder) => {
+                // Exact Vorbis duration when the container exposes it; otherwise a conservative
+                // bitrate estimate (~16 KB/s average for our normalized OGG clips).
+                let duration = decoder.total_duration().unwrap_or_else(|| {
+                    Duration::from_secs_f32((bytes.len() as f32 / 16_000.0).clamp(1.0, 12.0))
+                });
+                Some(PreparedVoice {
+                    source: VoiceSource::Ogg(decoder),
+                    duration,
+                })
+            }
             Err(err) => {
                 tracing::warn!(%err, "failed to decode compressed voice clip");
                 None
@@ -205,6 +225,7 @@ enum PlaybackState {
     EarconLeadIn {
         priority: Priority,
         clip_id: ClipId,
+        caption: Arc<str>,
         pending_voice: PreparedVoice,
         deadline: Instant,
     },
@@ -228,9 +249,11 @@ struct AudioEngine {
     muted: bool,
     earcon_enabled: bool,
     pack_loading: bool,
-    pack_error: Option<String>,
+    pack_error: Option<Arc<str>>,
     pack_load_gen: u64,
     preempted_total: u64,
+    now_playing: Option<NowPlaying>,
+    playback_seq: u64,
     pending_rebuild_at: Option<Instant>,
     last_reconnect_attempt: Option<Instant>,
     status: Arc<Mutex<AudioStatus>>,
@@ -278,6 +301,8 @@ impl AudioEngine {
             pack_error: None,
             pack_load_gen: 1,
             preempted_total: 0,
+            now_playing: None,
+            playback_seq: 0,
             pending_rebuild_at: None,
             last_reconnect_attempt: None,
             status,
@@ -400,17 +425,22 @@ impl AudioEngine {
         match classify_tick(&self.playback, now, self.backend.is_some(), voice_sink_empty) {
             TickPhase::Stay => {}
             TickPhase::StartVoice { priority, clip_id } => {
-                if let PlaybackState::EarconLeadIn { pending_voice, .. } =
-                    std::mem::replace(&mut self.playback, PlaybackState::Idle)
+                if let PlaybackState::EarconLeadIn {
+                    caption,
+                    pending_voice,
+                    ..
+                } = std::mem::replace(&mut self.playback, PlaybackState::Idle)
                 {
+                    let duration = pending_voice.duration;
                     if self.play_prepared_voice(pending_voice) {
-                        tracing::info!(clip = clip_id.as_str(), priority = ?priority, "voice playback started");
+                        self.begin_now_playing(clip_id, priority, caption, duration, now);
                         self.playback = PlaybackState::Speaking { priority, clip_id };
                     }
                 }
             }
             TickPhase::FinishVoice => {
                 self.playback = PlaybackState::Idle;
+                self.now_playing = None;
             }
         }
 
@@ -432,6 +462,7 @@ impl AudioEngine {
         // Drop old sinks/stream completely before opening the new default endpoint.
         self.backend = None;
         self.playback = PlaybackState::Idle;
+        self.now_playing = None;
         self.last_reconnect_attempt = Some(Instant::now());
 
         let new_state = match OutputStreamBuilder::open_default_stream() {
@@ -448,16 +479,16 @@ impl AudioEngine {
                     voice_sink,
                 });
                 #[cfg(windows)]
-                let device_name = "Windows 默认音频设备".to_string();
+                let device_name: Arc<str> = Arc::from("Windows 默认音频设备");
                 #[cfg(not(windows))]
-                let device_name = "默认音频设备".to_string();
+                let device_name: Arc<str> = Arc::from("默认音频设备");
                 tracing::info!("WASAPI audio output stream ready");
                 AudioDeviceState::Ready { device_name }
             }
             Err(err) => {
                 tracing::warn!(%err, "no audio output device available; entering silent fallback");
                 AudioDeviceState::Unavailable {
-                    reason: err.to_string(),
+                    reason: Arc::from(err.to_string()),
                 }
             }
         };
@@ -481,6 +512,34 @@ impl AudioEngine {
             backend.voice_sink.clear();
         }
         self.playback = PlaybackState::Idle;
+        self.now_playing = None;
+    }
+
+    /// Marks a voice clip as actually playing (starts the caption lifetime clock).
+    fn begin_now_playing(
+        &mut self,
+        clip_id: ClipId,
+        priority: Priority,
+        caption: Arc<str>,
+        duration: Duration,
+        now: Instant,
+    ) {
+        self.playback_seq = self.playback_seq.wrapping_add(1);
+        tracing::info!(
+            clip = clip_id.as_str(),
+            priority = ?priority,
+            duration_ms = duration.as_millis() as u64,
+            "voice playback started"
+        );
+        self.now_playing = Some(NowPlaying {
+            seq: self.playback_seq,
+            clip_id,
+            caption,
+            priority,
+            icon: icon_for_clip(clip_id),
+            started_at: now,
+            duration,
+        });
     }
 
     fn handle_pack_loaded(&mut self, load_gen: u64, res: Result<Arc<LoadedVoicePack>, String>) {
@@ -501,7 +560,7 @@ impl AudioEngine {
             }
             Err(err) => {
                 tracing::error!(%err, "failed to load voicepack; keeping previous pack");
-                self.pack_error = Some(err);
+                self.pack_error = Some(Arc::from(err));
             }
         }
         self.publish_status();
@@ -581,7 +640,13 @@ impl AudioEngine {
         self.queue.clear_all();
         self.clear_sinks();
         let policy = clip.policy();
-        self.start_playback(policy.priority, clip, prepared, Instant::now());
+        self.start_playback(
+            policy.priority,
+            clip,
+            Arc::from(policy.default_caption),
+            prepared,
+            Instant::now(),
+        );
     }
 
     fn handle_voice_request(&mut self, req: VoiceRequest) {
@@ -615,11 +680,14 @@ impl AudioEngine {
             }
             PreemptAction::PreemptNow => {
                 // Validate incoming audio and backend availability before interrupting active playback.
+                // Validation + preparation happens BEFORE cutting the current clip so a missing
+                // or corrupt replacement never interrupts an active announcement.
                 if let Some(prepared) = self.resolve_and_prepare(&req) {
                     self.queue.prune_expired(now);
                     self.preempted_total += 1;
                     self.clear_sinks();
-                    self.start_playback(req.priority, req.clip_id, prepared, now);
+                    let caption: Arc<str> = Arc::from(req.caption);
+                    self.start_playback(req.priority, req.clip_id, caption, prepared, now);
                 }
             }
             PreemptAction::Enqueue => {
@@ -659,7 +727,10 @@ impl AudioEngine {
             self.active_pack
                 .as_ref()
                 .and_then(|p| p.concat_tokens(&req.spoken_tokens))
-                .map(PreparedVoice::Pcm)
+                .map(|pcm| PreparedVoice {
+                    duration: pcm.duration(),
+                    source: VoiceSource::Pcm(pcm),
+                })
                 .or_else(|| self.resolve_playable_variant(req.clip_id))?
         } else {
             self.resolve_playable_variant(req.clip_id)?
@@ -673,7 +744,8 @@ impl AudioEngine {
 
     fn dispatch_play_now(&mut self, req: VoiceRequest, now: Instant) {
         if let Some(prepared) = self.resolve_and_prepare(&req) {
-            self.start_playback(req.priority, req.clip_id, prepared, now);
+            let caption: Arc<str> = Arc::from(req.caption);
+            self.start_playback(req.priority, req.clip_id, caption, prepared, now);
         }
     }
 
@@ -681,12 +753,14 @@ impl AudioEngine {
         &mut self,
         priority: Priority,
         clip_id: ClipId,
+        caption: Arc<str>,
         prepared: PreparedVoice,
         now: Instant,
     ) {
         let Some(backend) = &self.backend else {
             return;
         };
+        self.now_playing = None;
 
         // Play tiered zero-latency aviation cue (A1 Chime / B2 Alert / C1 Alarm).
         if self.earcon_enabled {
@@ -700,14 +774,16 @@ impl AudioEngine {
             self.playback = PlaybackState::EarconLeadIn {
                 priority,
                 clip_id,
+                caption,
                 pending_voice: prepared,
                 deadline,
             };
             return;
         }
 
+        let duration = prepared.duration;
         if self.play_prepared_voice(prepared) {
-            tracing::info!(clip = clip_id.as_str(), priority = ?priority, "voice playback started");
+            self.begin_now_playing(clip_id, priority, caption, duration, now);
             self.playback = PlaybackState::Speaking { priority, clip_id };
         }
     }
@@ -717,11 +793,11 @@ impl AudioEngine {
             return false;
         };
         backend.voice_sink.clear();
-        match prepared {
-            PreparedVoice::Pcm(pcm) => {
+        match prepared.source {
+            VoiceSource::Pcm(pcm) => {
                 backend.voice_sink.append(pcm.to_samples_buffer());
             }
-            PreparedVoice::Ogg(decoder) => {
+            VoiceSource::Ogg(decoder) => {
                 backend.voice_sink.append(decoder);
             }
         }
@@ -735,9 +811,13 @@ impl AudioEngine {
             st.active_pack = pack.pack_id;
             st.cache_ram_bytes = pack.ram_bytes + self.earcons.ram_bytes();
             st.missing_clips_count = pack.missing_clips_count;
+            st.missing_tokens_count = pack.missing_tokens_count;
         } else {
             st.cache_ram_bytes = self.earcons.ram_bytes();
+            st.missing_clips_count = 0;
+            st.missing_tokens_count = 0;
         }
+        st.now_playing = self.now_playing.clone();
         st.pack_loading = self.pack_loading;
         st.pack_error = self.pack_error.clone();
         st.muted = self.muted;
@@ -798,6 +878,8 @@ mod tests {
             tokens: HashMap::new(),
             ram_bytes: 0,
             missing_clips_count: 0,
+            missing_tokens_count: 0,
+            token_cache: Mutex::new(Vec::new()),
         })
     }
 
@@ -826,6 +908,8 @@ mod tests {
             pack_error: None,
             pack_load_gen: 1,
             preempted_total: 0,
+            now_playing: None,
+            playback_seq: 0,
             pending_rebuild_at: None,
             last_reconnect_attempt: Some(Instant::now()),
             status: Arc::new(Mutex::new(AudioStatus::default())),
@@ -965,7 +1049,11 @@ mod tests {
         let lead_in = PlaybackState::EarconLeadIn {
             priority: Priority::P1High,
             clip_id: ClipId::GpwsPullUp,
-            pending_voice: PreparedVoice::Pcm(dummy_pcm()),
+            caption: Arc::from("近地警告 · 立即拉起！"),
+            pending_voice: PreparedVoice {
+                source: VoiceSource::Pcm(dummy_pcm()),
+                duration: Duration::from_millis(900),
+            },
             deadline,
         };
 
@@ -1004,5 +1092,78 @@ mod tests {
             classify_tick(&PlaybackState::Idle, now, true, true),
             TickPhase::Stay
         );
+    }
+
+    #[test]
+    fn now_playing_publishes_live_clip_and_clears_when_done() {
+        // Backend None lets us drive the Speaking -> FinishVoice transition without WASAPI.
+        let mut eng = test_engine(None, false);
+        let now = Instant::now();
+
+        // Starting a voice clip publishes the real caption, icon, duration and a fresh seq.
+        eng.playback = PlaybackState::Speaking {
+            priority: Priority::P0Critical,
+            clip_id: ClipId::GpwsPullUp,
+        };
+        eng.begin_now_playing(
+            ClipId::GpwsPullUp,
+            Priority::P0Critical,
+            Arc::from("近地警告 · 立即拉起！"),
+            Duration::from_millis(8_290),
+            now,
+        );
+        eng.publish_status();
+        let np = eng
+            .status
+            .lock()
+            .unwrap()
+            .now_playing
+            .clone()
+            .expect("now_playing must be published while speaking");
+        assert_eq!(np.seq, 1);
+        assert_eq!(np.clip_id, ClipId::GpwsPullUp);
+        assert_eq!(&*np.caption, "近地警告 · 立即拉起！");
+        assert_eq!(np.priority, Priority::P0Critical);
+        assert_eq!(np.icon, icon_for_clip(ClipId::GpwsPullUp));
+        assert_eq!(np.started_at, now);
+        assert_eq!(np.duration, Duration::from_millis(8_290));
+
+        // A second clip gets a monotonically increasing sequence.
+        eng.begin_now_playing(
+            ClipId::NavRem50km,
+            Priority::P2Normal,
+            Arc::from("50 公里"),
+            Duration::from_secs(1),
+            now,
+        );
+        eng.publish_status();
+        assert_eq!(eng.status.lock().unwrap().now_playing.as_ref().unwrap().seq, 2);
+
+        // The backend is gone, so the next tick finishes the voice and clears now_playing.
+        eng.on_tick(now + Duration::from_millis(50));
+        assert!(matches!(eng.playback, PlaybackState::Idle));
+        assert!(
+            eng.status.lock().unwrap().now_playing.is_none(),
+            "finishing playback must clear the published now_playing"
+        );
+
+        // Interrupting the current clip also clears it immediately.
+        eng.playback = PlaybackState::Speaking {
+            priority: Priority::P1High,
+            clip_id: ClipId::GpwsPullUp,
+        };
+        eng.begin_now_playing(
+            ClipId::GpwsPullUp,
+            Priority::P1High,
+            Arc::from("拉起"),
+            Duration::from_secs(2),
+            now,
+        );
+        eng.publish_status();
+        assert!(eng.status.lock().unwrap().now_playing.is_some());
+        eng.handle_command(AudioCommand::ClearQueue {
+            interrupt_current: true,
+        });
+        assert!(eng.status.lock().unwrap().now_playing.is_none());
     }
 }

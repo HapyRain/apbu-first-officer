@@ -1,3 +1,4 @@
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use egui::{
@@ -1300,6 +1301,24 @@ fn draw_mini_bar(painter: &Painter, rect: Rect, frac: f32, color: Color32, alpha
     }
 }
 
+const TRUNC_CACHE_CAP: usize = 8;
+
+#[derive(Clone)]
+struct TruncCacheEntry {
+    text: String,
+    max_width_bits: u32,
+    font_size_bits: u32,
+    value: String,
+}
+
+/// Last few `(text, max_width, font.size)` → truncated-string results. A caption stays unchanged
+/// for many frames (or seconds while speaking), so this hits on virtually every HUD frame.
+///
+/// The key intentionally omits the font family: this cache is **only valid for [`bold_family`]**
+/// text (the sole caller, the HUD caption). If another family/weight ever calls
+/// [`truncate_with_ellipsis`], add the family to the key first (see the `debug_assert` below).
+static TRUNC_CACHE: Mutex<Vec<TruncCacheEntry>> = Mutex::new(Vec::new());
+
 fn truncate_with_ellipsis(
     painter: &Painter,
     text: &str,
@@ -1309,35 +1328,79 @@ fn truncate_with_ellipsis(
     if max_width <= 0.0 {
         return String::new();
     }
-    let full_w = painter
-        .layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE)
-        .size()
-        .x;
-    if full_w <= max_width {
+    debug_assert_eq!(
+        font.family,
+        bold_family(),
+        "TRUNC_CACHE key has no font family; only bold_family() text is supported"
+    );
+    let width_bits = max_width.to_bits();
+    let font_bits = font.size.to_bits();
+    if let Ok(cache) = TRUNC_CACHE.lock() {
+        if let Some(entry) = cache.iter().find(|e| {
+            e.max_width_bits == width_bits && e.font_size_bits == font_bits && e.text == text
+        }) {
+            return entry.value.clone();
+        }
+    }
+
+    let value = compute_truncated_with_ellipsis(painter, text, font, max_width);
+    if let Ok(mut cache) = TRUNC_CACHE.lock() {
+        if cache.len() >= TRUNC_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push(TruncCacheEntry {
+            text: text.to_owned(),
+            max_width_bits: width_bits,
+            font_size_bits: font_bits,
+            value: value.clone(),
+        });
+    }
+    value
+}
+
+/// Measures the full text once; if it overflows, binary-searches the longest prefix (on UTF-8
+/// char boundaries) that fits together with the ellipsis — O(log n) layouts instead of O(n).
+fn compute_truncated_with_ellipsis(
+    painter: &Painter,
+    text: &str,
+    font: &FontId,
+    max_width: f32,
+) -> String {
+    let measure = |s: &str| {
+        painter
+            .layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+    };
+    if measure(text) <= max_width {
         return text.to_owned();
     }
     let ellipsis = "…";
-    let ell_w = painter
-        .layout_no_wrap(ellipsis.to_owned(), font.clone(), Color32::WHITE)
-        .size()
-        .x;
+    let ell_w = measure(ellipsis);
     if ell_w >= max_width {
         return ellipsis.to_owned();
     }
-    let mut kept = String::new();
-    for ch in text.chars() {
-        kept.push(ch);
-        let w = painter
-            .layout_no_wrap(kept.clone(), font.clone(), Color32::WHITE)
-            .size()
-            .x;
-        if w + ell_w > max_width {
-            kept.pop();
-            break;
+    // boundaries[k] = byte offset just past the first k chars.
+    let boundaries: Vec<usize> = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    let total_chars = boundaries.len() - 1;
+    let mut lo = 0usize;
+    let mut hi = total_chars;
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if measure(&text[..boundaries[mid]]) + ell_w <= max_width {
+            lo = mid;
+        } else {
+            hi = mid - 1;
         }
     }
-    kept.push_str(ellipsis);
-    kept
+    let mut out = String::with_capacity(boundaries[lo] + ellipsis.len());
+    out.push_str(&text[..boundaries[lo]]);
+    out.push_str(ellipsis);
+    out
 }
 
 fn draw_unlock_toolbar(ui: &mut Ui, rect: Rect, scale: f32, alpha: f32) -> HudAction {
