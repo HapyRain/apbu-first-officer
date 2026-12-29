@@ -146,7 +146,7 @@ const HUD_TOP_OFFSET_LOGICAL: f32 = 86.0;
 /// Computes the physical top-center HUD position on the given monitor work area.
 pub fn top_center_pos(w_phys: i32, work: PhysRect, dpi: u32) -> (i32, i32) {
     let top_offset = ((HUD_TOP_OFFSET_LOGICAL * dpi as f32) / 96.0).round() as i32;
-    let x = work.left + (work.width() - w_phys) / 2;
+    let x = (work.left + (work.width() - w_phys) / 2).max(work.left);
     let y = work.top + top_offset;
     (x, y)
 }

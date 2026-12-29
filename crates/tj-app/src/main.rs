@@ -25,7 +25,7 @@ use tj_core::{
 
 use crate::cli::{attach_parent_console_if_cli, CliArgs};
 use crate::config_store::{
-    apply_engine_config, load_config, AppConfigStore, LatestEngineConfig,
+    apply_engine_config, AppConfigStore, LatestEngineConfig,
 };
 use crate::paths::AppPaths;
 use crate::shell::{ShellAction, ShellCommand, ShellHandle, SingleInstanceGuard};
@@ -79,8 +79,8 @@ fn main() {
         "APBU First Officer starting"
     );
 
-    // 3. Load config (with corrupt backup & schema migration).
-    let mut initial_cfg = load_config(&paths.config_file);
+    // 3. Load config (skip corrupt-file backup rename in --replay mode to stay strictly read-only).
+    let mut initial_cfg = crate::config_store::load_config_with_backup(&paths.config_file, !is_replay);
     let startup_lang = initial_cfg.general.language;
     // `--reset-hud` must survive restarts, not just this session: remember whether the loaded
     // config actually differed from the top-center default before overriding it in memory.
@@ -118,6 +118,8 @@ fn main() {
             volume: initial_cfg.audio.volume,
             muted: initial_cfg.audio.muted,
             earcon_enabled: initial_cfg.audio.earcon_enabled,
+            mic_broadcast_device: initial_cfg.audio.mic_broadcast_device.clone(),
+            mic_broadcast_volume: initial_cfg.audio.mic_broadcast_volume,
         };
         Arc::new(RodioVoiceOutput::spawn(audio_cfg))
     };
@@ -325,7 +327,7 @@ fn run_source_thread(
             Err(err) => {
                 tracing::error!(path = %path.display(), %err, "failed to open replay log");
                 let _ = source_tx.try_send(SourceEvent::AttachStatus(AttachStatus::Disconnected {
-                    reason: format!("回放文件打开失败：{err}"),
+                    reason: format!("REPLAY_OPEN_FAILED:{err}"),
                 }));
                 return;
             }
@@ -368,7 +370,7 @@ fn run_engine_thread(
     audio: Arc<dyn VoiceOutput>,
     shell: ShellHandle,
     wake: AppUiWake,
-    replay_ctrl: Option<Arc<ReplayController>>,
+    mut replay_ctrl: Option<Arc<ReplayController>>,
     stop_flag: Arc<AtomicBool>,
 ) {
     let mut engine = CopilotEngine::new();
@@ -475,6 +477,16 @@ fn run_engine_thread(
                 recv(source_rx) -> msg => {
                     match msg {
                         Ok(ev) => {
+                            if let SourceEvent::AttachStatus(AttachStatus::Disconnected {
+                                reason,
+                            }) = &ev
+                            {
+                                if reason.starts_with("REPLAY_OPEN_FAILED:") {
+                                    replay_ctrl = None;
+                                    last_replay_status = None;
+                                    engine.set_replay_status(None);
+                                }
+                            }
                             if let Some(ctrl) = &replay_ctrl {
                                 engine.set_replay_status(Some(ctrl.view_status()));
                                 engine.set_garbage_counts(

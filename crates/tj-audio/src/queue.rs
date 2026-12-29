@@ -77,8 +77,11 @@ impl QueuedRequest {
     }
 
     fn matches_dedup(&self, other: &VoiceRequest) -> bool {
-        self.req.clip_id == other.clip_id
-            || (!self.req.event_key.is_empty() && self.req.event_key == other.event_key)
+        if !self.req.event_key.is_empty() && !other.event_key.is_empty() {
+            self.req.event_key == other.event_key
+        } else {
+            self.req.clip_id == other.clip_id
+        }
     }
 }
 

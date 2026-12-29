@@ -166,13 +166,18 @@ pub fn page_title(ui: &mut Ui, title: &str, subtitle: &str) {
 
 /// Soft tinted pill badge without harsh wireframe borders.
 pub fn signal_pill(ui: &mut Ui, text: &str, color: Color32) {
+    let text_color = if palette().is_light && color == palette().accent {
+        palette().accent_text
+    } else {
+        color
+    };
     Frame::new()
         .fill(color_with_alpha(color, 0.13))
         .stroke(Stroke::new(1.0_f32, color_with_alpha(color, 0.28)))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.5).strong().color(color));
+            ui.label(RichText::new(text).size(11.5).strong().color(text_color));
         });
 }
 
@@ -219,21 +224,19 @@ pub fn ghost_button(ui: &mut Ui, label: &str, min_size: egui::Vec2) -> bool {
     };
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(8), fill);
-    if resp.hovered() || palette().is_light {
-        p.rect_stroke(
-            rect,
-            CornerRadius::same(8),
-            Stroke::new(
-                1.0_f32,
-                if resp.hovered() {
-                    palette().hairline_strong
-                } else {
-                    palette().hairline
-                },
-            ),
-            egui::StrokeKind::Inside,
-        );
-    }
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(
+            1.0_f32,
+            if resp.hovered() {
+                palette().hairline_strong
+            } else {
+                palette().hairline
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
     p.text(
         rect.center(),
         Align2::CENTER_CENTER,

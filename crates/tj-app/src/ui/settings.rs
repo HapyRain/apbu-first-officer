@@ -5,7 +5,10 @@ use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Rect, RichText,
     ScrollArea, Sense, Stroke, Ui,
 };
-use tj_audio::{AudioCommand, AudioDeviceState, AudioStatus, VoiceOutput};
+use tj_audio::{
+    enumerate_output_devices, AudioCommand, AudioDeviceState, AudioStatus, OutputDeviceInfo,
+    VoiceOutput,
+};
 use tj_core::{
     AlertIconKind, AppCommand, AttachStatus, CaptionPill, ChecklistDotStatus, ChecklistDots,
     ClipId, EngineDiagnostics, FlightPhase, GuidanceTier, HudAnchor, NavViewModel, OffRouteSeverity,
@@ -56,6 +59,8 @@ pub struct SettingsState {
     pub export_gen: u64,
     pub show_diagnostics: bool,
     pub show_fingerprints: bool,
+    pub output_devices: Option<Vec<OutputDeviceInfo>>,
+    pub prev_tab: Option<SettingsTab>,
 }
 
 pub struct SettingsContext<'a> {
@@ -80,6 +85,10 @@ pub fn render_settings(ctx: &egui::Context, state: &mut SettingsState, sc: &mut 
     let lang = cfg.general.language;
     let theme = cfg.general.theme;
     apply_settings_visuals(ctx, theme);
+    if state.tab == SettingsTab::Voice && state.prev_tab != Some(SettingsTab::Voice) {
+        state.output_devices = Some(enumerate_output_devices());
+    }
+    state.prev_tab = Some(state.tab);
 
     // Handle active hotkey capture strictly while on the Hotkeys & General tab.
     if state.tab == SettingsTab::HotkeysGeneral {
@@ -268,7 +277,7 @@ pub fn render_settings(ctx: &egui::Context, state: &mut SettingsState, sc: &mut 
                     ui.set_max_width(content_w);
                     match state.tab {
                         SettingsTab::Connection => render_tab_connection(ui, state, sc),
-                        SettingsTab::Voice => render_tab_voice(ui, sc),
+                        SettingsTab::Voice => render_tab_voice(ui, state, sc),
                         SettingsTab::Hud => render_tab_hud(ui, state, sc),
                         SettingsTab::HotkeysGeneral => render_tab_hotkeys(ui, state, sc),
                         SettingsTab::About => render_tab_about(ui, state, sc),
@@ -469,7 +478,7 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
                 "Voice and HUD alerts are paused to prevent false calls. Export diagnostics below to report this build.",
             ),
         ),
-        AttachStatus::Disconnected { reason } if reason.starts_with("回放文件打开失败") => (
+        AttachStatus::Disconnected { reason } if reason.starts_with("REPLAY_OPEN_FAILED:") => (
             palette().signal_crit,
             tr(lang, "回放文件打开失败", "Failed to Open Replay Log"),
             tr(lang, "无法读取日志", "Error"),
@@ -604,7 +613,7 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
         AttachStatus::AccessDenied { .. } | AttachStatus::UnsupportedVersion { .. } => {
             (tr(lang, "异常", "Error"), palette().signal_crit)
         }
-        AttachStatus::Disconnected { reason } if reason.starts_with("回放文件打开失败") => {
+        AttachStatus::Disconnected { reason } if reason.starts_with("REPLAY_OPEN_FAILED:") => {
             (tr(lang, "回放失败", "Failed"), palette().signal_crit)
         }
         AttachStatus::Disconnected { .. } => (tr(lang, "已断开", "Offline"), palette().signal_warn),
@@ -689,11 +698,25 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
     }
 
     let mut muted = cfg.audio.muted;
+    let mute_sub = if lang.is_en() {
+        if cfg.hotkeys.toggle_mute.trim().is_empty() {
+            "Keep HUD captions while muting audio".to_string()
+        } else {
+            format!("Keep HUD captions while muting audio ({})", cfg.hotkeys.toggle_mute)
+        }
+    } else if cfg.hotkeys.toggle_mute.trim().is_empty() {
+        "保留屏幕字幕，仅静音语音与提示音".to_string()
+    } else {
+        format!(
+            "保留屏幕字幕，仅静音语音与提示音（快捷键 {}）",
+            cfg.hotkeys.toggle_mute
+        )
+    };
     if toggle_row(
         ui,
         "ov_muted",
         tr(lang, "静音语音播报", "Mute Voice Callouts"),
-        tr(lang, "保留屏幕字幕，仅静音语音与提示音（快捷键 Ctrl+Alt+Shift+M）", "Keep HUD captions while muting audio (Ctrl+Alt+Shift+M)"),
+        &mute_sub,
         None,
         &mut muted,
         true,
@@ -832,7 +855,22 @@ fn render_diagnostics_drawer_body(
             hairline_kv(ui, tr(lang, "不匹配原因", "Mismatch Reason"), reason, palette().signal_crit, true);
         }
         AttachStatus::Disconnected { reason } => {
-            hairline_kv(ui, tr(lang, "断开原因", "Disconnect Reason"), reason, palette().signal_warn, true);
+            let localized = if let Some(detail) = reason.strip_prefix("REPLAY_OPEN_FAILED:") {
+                if lang.is_en() {
+                    format!("Failed to open replay log: {detail}")
+                } else {
+                    format!("回放文件打开失败：{detail}")
+                }
+            } else {
+                reason.clone()
+            };
+            hairline_kv(
+                ui,
+                tr(lang, "断开原因", "Disconnect Reason"),
+                &localized,
+                palette().signal_warn,
+                true,
+            );
         }
         AttachStatus::Replay {
             file_name,
@@ -945,8 +983,8 @@ fn render_diagnostics_drawer_body(
             let audio_status = sc.audio_status.clone();
             let store = sc.store.clone();
             let settings_state = Arc::clone(sc.settings_state);
-            state.export_gen = state.export_gen.wrapping_add(1);
-            let export_gen = state.export_gen;
+            let export_gen = crate::diagnostics::begin_diagnostics_export();
+            state.export_gen = export_gen;
             state.status_feedback = Some(exporting_feedback.to_string());
             let spawn_res = std::thread::Builder::new()
                 .name("tj-diag-export".to_string())
@@ -983,15 +1021,19 @@ fn render_diagnostics_drawer_body(
                             .to_string()
                         }
                     };
+                    let is_latest = crate::diagnostics::is_latest_diagnostics_export(export_gen);
                     {
                         let mut st = settings_state.lock().unwrap_or_else(|e| e.into_inner());
-                        if st.export_gen == export_gen
+                        if is_latest
+                            && st.export_gen == export_gen
                             && st.status_feedback.as_deref() == Some(exporting_feedback)
                         {
                             st.status_feedback = Some(message.clone());
                         }
                     }
-                    store.notify_ui(UiNotify::Toast { message });
+                    if is_latest {
+                        store.notify_ui(UiNotify::Toast { message });
+                    }
                 });
             if spawn_res.is_err() {
                 state.status_feedback = Some(
@@ -1036,7 +1078,7 @@ fn render_diagnostics_drawer_body(
 // Tab 2: Voice & Broadcast
 // ---------------------------------------------------------------------------
 
-fn render_tab_voice(ui: &mut Ui, sc: &mut SettingsContext<'_>) {
+fn render_tab_voice(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsContext<'_>) {
     let cfg = sc.store.snapshot();
     let lang = cfg.general.language;
 
@@ -1093,10 +1135,17 @@ fn render_tab_voice(ui: &mut Ui, sc: &mut SettingsContext<'_>) {
     ui.add_space(26.0);
 
     // Segmented Tier Control
+    let tier_hk = if cfg.hotkeys.cycle_guidance_tier.trim().is_empty() {
+        tr(lang, "可在快捷键页绑定", "Bind in Hotkeys").to_string()
+    } else if lang.is_en() {
+        format!("Hotkey: {}", cfg.hotkeys.cycle_guidance_tier)
+    } else {
+        format!("也可随时按 {} 切换", cfg.hotkeys.cycle_guidance_tier)
+    };
     section_heading(
         ui,
         tr(lang, "播报详略档位", "Guidance Tier"),
-        Some(tr(lang, "也可随时按 Ctrl+Alt+G 切换", "Hotkey: Ctrl+Alt+G")),
+        Some(&tier_hk),
     );
     let tier_idx = match cfg.audio.tier {
         GuidanceTier::Minimal => 0,
@@ -1212,6 +1261,212 @@ fn render_tab_voice(ui: &mut Ui, sc: &mut SettingsContext<'_>) {
     ) {
         sc.store
             .mutate_config(false, false, |c| c.audio.announce_crash_in_standby = crash_sb);
+    }
+
+    ui.add_space(26.0);
+
+    // Public Mic Broadcast (virtual audio cable auxiliary output)
+    let hk_label = cfg.hotkeys.toggle_mic_broadcast.as_str();
+    let mic_hint = if hk_label.trim().is_empty() {
+        tr(lang, "可在快捷键页绑定热键", "Bind hotkey in Hotkeys tab").to_string()
+    } else if lang.is_en() {
+        format!("Hotkey: {hk_label}")
+    } else {
+        format!("热键：{hk_label}")
+    };
+    section_heading(
+        ui,
+        tr(lang, "公麦播报（虚拟麦克风）", "Mic Broadcast (Virtual Mic)"),
+        Some(&mic_hint),
+    );
+    if state.output_devices.is_none() {
+        state.output_devices = Some(enumerate_output_devices());
+    }
+    let devices = state.output_devices.as_deref().unwrap_or(&[]);
+    // Count virtual cables even if currently set as Windows default so the tip never contradicts the dropdown.
+    let has_virtual = devices.iter().any(|d| d.is_virtual_hint);
+
+    let mut mic_on = sc.store.is_mic_broadcast_enabled();
+    let mic_sub = match (sc.audio.is_null(), mic_on, &sc.audio_status.mic_device_state) {
+        (true, _, _) => tr(
+            lang,
+            "当前处于 --no-audio 无音频模式，无法开启公麦播报",
+            "Audio is disabled (--no-audio); mic broadcast is unavailable",
+        )
+        .to_string(),
+        (false, false, _) => tr(
+            lang,
+            "独立于本地静音；每次启动默认关闭（提示音阶段开启可能直接并入当前句）",
+            "Independent from local mute; always boots OFF (during lead-in cue, applies immediately)",
+        )
+        .to_string(),
+        (false, true, AudioDeviceState::Ready { device_name }) => {
+            if lang.is_en() {
+                format!("Live → {device_name}")
+            } else {
+                format!("推流中 → {device_name}")
+            }
+        }
+        (false, true, AudioDeviceState::Unavailable { reason })
+            if reason.as_ref() == "same_as_default" =>
+        {
+            tr(
+                lang,
+                "所选设备与默认播放设备相同，已阻止推流以防回声",
+                "Matches default playback device — blocked to prevent echo",
+            )
+            .to_string()
+        }
+        (false, true, AudioDeviceState::Unavailable { reason })
+            if reason.as_ref() == "device_not_found" =>
+        {
+            tr(
+                lang,
+                "未找到所选虚拟麦克风设备，请刷新或重选",
+                "Selected virtual device not found — refresh or pick another",
+            )
+            .to_string()
+        }
+        (false, true, AudioDeviceState::Unavailable { reason })
+            if reason.as_ref() != "disabled" && reason.as_ref() != "no_device_selected" =>
+        {
+            if lang.is_en() {
+                format!("Unavailable: {reason}")
+            } else {
+                format!("虚拟麦不可用：{reason}")
+            }
+        }
+        (false, true, _) => tr(
+            lang,
+            "等待虚拟麦克风设备就绪…",
+            "Waiting for virtual mic endpoint…",
+        )
+        .to_string(),
+    };
+    if toggle_row(
+        ui,
+        "sw_mic_broadcast",
+        tr(lang, "开启公麦播报（走游戏公开麦）", "Broadcast to Game Mic"),
+        &mic_sub,
+        if mic_on {
+            Some(match &sc.audio_status.mic_device_state {
+                AudioDeviceState::Ready { .. } => palette().signal_ok,
+                _ => palette().signal_warn,
+            })
+        } else {
+            None
+        },
+        &mut mic_on,
+        true,
+    ) {
+        sc.store.set_mic_broadcast_enabled(mic_on);
+    }
+
+    ui.add_space(6.0);
+    let current_dev = cfg.audio.mic_broadcast_device.clone();
+    let selected_label = match current_dev.as_deref() {
+        Some(name) => name.to_string(),
+        None => tr(lang, "未选择输出设备", "No device selected").to_string(),
+    };
+    let mut refresh_devices = false;
+    ui.horizontal(|ui| {
+        ui.allocate_ui(vec2(104.0, 28.0), |ui| {
+            ui.label(
+                RichText::new(tr(lang, "虚拟声卡设备", "Output Device"))
+                    .size(13.0)
+                    .color(palette().text_primary),
+            );
+        });
+        let combo_w = (ui.available_width() - 96.0).clamp(160.0, 380.0);
+        egui::ComboBox::from_id_salt("mic_dev_combo")
+            .width(combo_w)
+            .selected_text(selected_label)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(
+                        current_dev.is_none(),
+                        tr(lang, "（不绑定设备）", "(None)"),
+                    )
+                    .clicked()
+                {
+                    if sc.store.is_mic_broadcast_enabled() {
+                        sc.store.set_mic_broadcast_enabled(false);
+                    }
+                    sc.store.mutate_config(false, false, |c| {
+                        c.audio.mic_broadcast_device = None;
+                    });
+                }
+                for dev in devices {
+                    let is_sel = current_dev
+                        .as_deref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&dev.name));
+                    let suffix = if dev.is_default {
+                        tr(lang, " [默认 · 防回声禁用]", " [Default · blocked]")
+                    } else if dev.is_virtual_hint {
+                        tr(lang, " [推荐]", " [Virtual]")
+                    } else {
+                        ""
+                    };
+                    let lbl = format!("{}{suffix}", dev.name);
+                    if ui
+                        .add_enabled(!dev.is_default, egui::Button::selectable(is_sel, lbl))
+                        .clicked()
+                    {
+                        sc.store.mutate_config(false, false, |c| {
+                            c.audio.mic_broadcast_device = Some(dev.name.clone());
+                        });
+                    }
+                }
+            });
+        if ghost_button(ui, tr(lang, "刷新设备", "Refresh"), vec2(84.0, 28.0)) {
+            refresh_devices = true;
+        }
+    });
+    if refresh_devices {
+        state.output_devices = Some(enumerate_output_devices());
+        sc.store.retry_mic_broadcast_if_enabled();
+    }
+
+    ui.add_space(6.0);
+    let mut mic_vol_pct = (cfg.audio.mic_broadcast_volume * 100.0).round();
+    let mic_vol_txt = format!("{mic_vol_pct:.0}%");
+    ui.horizontal(|ui| {
+        ui.allocate_ui(vec2(104.0, 26.0), |ui| {
+            ui.label(
+                RichText::new(tr(lang, "公麦音量", "Mic Volume"))
+                    .size(13.0)
+                    .color(palette().text_primary),
+            );
+        });
+        if slim_slider(
+            ui,
+            "mic_vol_slider",
+            &mut mic_vol_pct,
+            0.0,
+            100.0,
+            1.0,
+            &mic_vol_txt,
+        ) {
+            let v = (mic_vol_pct / 100.0).clamp(0.0, 1.0);
+            sc.store
+                .mutate_config(true, false, |c| c.audio.mic_broadcast_volume = v);
+        }
+    });
+
+    if !has_virtual {
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(tr(
+                    lang,
+                    "未检测到虚拟声卡。如需将副驾语音送入公开麦，请先安装免费 VB-CABLE 并在上方选择 CABLE Input（游戏麦克风选 CABLE Output；自己的人声可用 Windows「侦听此设备」或 Voicemeeter 混入）。",
+                    "No virtual audio cable detected. Install VB-CABLE, pick CABLE Input above, set game mic to CABLE Output, and route your own mic via Windows 'Listen to this device' or Voicemeeter.",
+                ))
+                .size(11.5)
+                .color(palette().text_tertiary),
+            )
+            .wrap(),
+        );
     }
 
     ui.add_space(26.0);
@@ -1362,7 +1617,18 @@ fn voice_spotlight_card(
                     store.mutate_config(false, false, |c| c.audio.voice_pack = pack);
                 }
                 if ghost_button(ui, tr(lang, "试听一句", "Audition"), vec2(92.0, 32.0)) {
-                    store.audition_next_clip(pack);
+                    if store.snapshot().audio.muted {
+                        store.notify_ui(UiNotify::Toast {
+                            message: tr(
+                                lang,
+                                "当前已静音，请先取消静音再试听",
+                                "Voice is muted — unmute to audition",
+                            )
+                            .to_string(),
+                        });
+                    } else {
+                        store.audition_next_clip(pack);
+                    }
                 }
             });
         });
@@ -1479,14 +1745,21 @@ fn render_tab_hud(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsConte
                 &preview_cfg,
                 1.0,
                 locked,
+                sc.store.is_mic_broadcast_enabled(),
+                matches!(
+                    sc.audio_status.mic_device_state,
+                    AudioDeviceState::Ready { .. }
+                ),
                 None,
                 ui.ctx().input(|i| i.time),
                 false,
             )
         })
         .inner;
-    // Keep the preview's scan sheen, wave chevrons, and speaking waveform animated inside Settings.
-    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    // Keep preview animations running only while Settings is visible (avoid background 30 fps churn).
+    if ui.ctx().input(|i| !i.viewport().minimized.unwrap_or(false)) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    }
     match act {
         HudAction::ResetPosition => {
             sc.store.reset_hud_pos();
@@ -1706,21 +1979,23 @@ fn render_tab_hotkeys(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsC
                 let defaults = tj_core::HotkeyConfig::default();
                 state.status_feedback = Some(if lang.is_en() {
                     format!(
-                        "Defaults restored: Mute {} / HUD {} / Drag {} / Voice {} / Tier {}",
+                        "Defaults restored: Mute {} / HUD {} / Drag {} / Voice {} / Tier {} / Mic {}",
                         defaults.toggle_mute,
                         defaults.toggle_hud,
                         defaults.toggle_drag_lock,
                         defaults.cycle_voice_pack,
-                        defaults.cycle_guidance_tier
+                        defaults.cycle_guidance_tier,
+                        defaults.toggle_mic_broadcast
                     )
                 } else {
                     format!(
-                        "已恢复默认快捷键：静音 {} / 悬浮条 {} / 解锁 {} / 风格 {} / 档位 {}",
+                        "已恢复默认快捷键：静音 {} / 悬浮条 {} / 解锁 {} / 风格 {} / 档位 {} / 公麦 {}",
                         defaults.toggle_mute,
                         defaults.toggle_hud,
                         defaults.toggle_drag_lock,
                         defaults.cycle_voice_pack,
-                        defaults.cycle_guidance_tier
+                        defaults.cycle_guidance_tier,
+                        defaults.toggle_mic_broadcast
                     )
                 });
             }

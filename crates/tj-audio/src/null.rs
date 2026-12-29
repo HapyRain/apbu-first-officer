@@ -20,6 +20,10 @@ impl VoiceOutput for NullVoiceOutput {
             ..AudioStatus::default()
         }
     }
+
+    fn is_null(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug)]
@@ -96,11 +100,16 @@ impl VoiceOutput for RecordingVoiceOutput {
                 }
             }
             AudioCommand::SetMuted(muted) => state.status.muted = *muted,
+            AudioCommand::SetMicBroadcastEnabled(enabled) => {
+                state.status.mic_broadcast_enabled = *enabled;
+            }
+            AudioCommand::SetMicBroadcastDevice(_) | AudioCommand::SetMicBroadcastVolume(_) => {}
             AudioCommand::SwitchPack(pack) => state.status.active_pack = *pack,
             AudioCommand::SetEarconEnabled(enabled) => state.status.earcon_enabled = *enabled,
             AudioCommand::AuditionClip { .. }
             | AudioCommand::ClearQueue { .. }
             | AudioCommand::ForceReconnectDevice
+            | AudioCommand::ForceReconnectMic
             | AudioCommand::Shutdown => {}
         }
         state.commands.push(cmd);

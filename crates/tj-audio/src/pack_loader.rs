@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -81,6 +82,7 @@ pub const MAX_TOKEN_CONCAT_CACHE: usize = 16;
 const MAX_TOKEN_CACHE_BYTES: usize = 16 * 1024 * 1024;
 /// Upper bound on decoded PCM samples (~30 s stereo @ 48 kHz ≈ 11.5 MB) to block OGG bombs.
 const MAX_DECODED_SAMPLES: usize = 30 * 2 * 48_000;
+const MAX_SAMPLE_RATE: u32 = 192_000;
 
 /// Fully loaded single voicepack ready for atomic swap on the audio thread.
 #[derive(Debug)]
@@ -96,6 +98,7 @@ pub struct LoadedVoicePack {
     /// Small FIFO cache of spliced token sequences so repeated dynamic lines do not re-mix
     /// PCM on the audio thread every playback (see [`Self::concat_tokens`]).
     pub(crate) token_cache: Mutex<Vec<(Vec<SpeechToken>, PcmClip)>>,
+    pub(crate) token_cache_bytes: AtomicUsize,
 }
 
 impl LoadedVoicePack {
@@ -109,14 +112,7 @@ impl LoadedVoicePack {
 
     /// Total cached RAM including lazily decoded token-splice PCM buffers.
     pub fn total_ram_bytes(&self) -> usize {
-        let token_cache_bytes: usize = self
-            .token_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|(_, pcm)| pcm.byte_len())
-            .sum();
-        self.ram_bytes + token_cache_bytes
+        self.ram_bytes + self.token_cache_bytes.load(Ordering::Relaxed)
     }
 
     /// Resolves a single zero-seam sentence clip or joins 2+ natural clauses with a soft
@@ -149,8 +145,10 @@ impl LoadedVoicePack {
         };
         {
             let mut cache = self.token_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if !cache.iter().any(|(key, _)| key.as_slice() == seq) {
-                let new_bytes = spliced.byte_len();
+            let new_bytes = spliced.byte_len();
+            if new_bytes <= MAX_TOKEN_CACHE_BYTES
+                && !cache.iter().any(|(key, _)| key.as_slice() == seq)
+            {
                 let mut cur_bytes: usize = cache.iter().map(|(_, p)| p.byte_len()).sum();
                 while !cache.is_empty()
                     && (cache.len() >= MAX_TOKEN_CONCAT_CACHE
@@ -159,9 +157,9 @@ impl LoadedVoicePack {
                     let (_, removed) = cache.remove(0);
                     cur_bytes = cur_bytes.saturating_sub(removed.byte_len());
                 }
-                if new_bytes <= MAX_TOKEN_CACHE_BYTES {
-                    cache.push((seq.to_vec(), spliced.clone()));
-                }
+                cache.push((seq.to_vec(), spliced.clone()));
+                cur_bytes = cur_bytes.saturating_add(new_bytes);
+                self.token_cache_bytes.store(cur_bytes, Ordering::Relaxed);
             }
         }
         Some(spliced)
@@ -234,13 +232,39 @@ impl LoadedVoicePack {
     }
 }
 
+/// Validates that encoded audio bytes are non-empty, expose a valid header, and decode at least
+/// one sample (catches truncated-after-header `.ogg` files during pack load).
+pub fn validate_audio_bytes_header(bytes: &Arc<[u8]>) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("audio file is empty".to_string());
+    }
+    let mut decoder =
+        Decoder::new(Cursor::new(Arc::clone(bytes))).map_err(|e| format!("decode failed: {e}"))?;
+    let channels = decoder.channels();
+    let sample_rate = decoder.sample_rate();
+    if channels == 0 || sample_rate == 0 || sample_rate > MAX_SAMPLE_RATE {
+        return Err(format!(
+            "invalid audio format: channels={channels}, sample_rate={sample_rate}"
+        ));
+    }
+    if decoder.next().is_none() {
+        return Err("audio file decoded zero samples".to_string());
+    }
+    Ok(())
+}
+
 /// Decode encoded audio bytes (`.ogg` Vorbis) into a [`PcmClip`].
 pub fn decode_audio_bytes_to_pcm(bytes: &[u8]) -> Result<PcmClip, String> {
-    let cursor = Cursor::new(bytes.to_vec());
+    decode_audio_arc_to_pcm(Arc::from(bytes))
+}
+
+/// Decode shared encoded audio bytes (`.ogg` Vorbis) without copying the compressed buffer.
+pub fn decode_audio_arc_to_pcm(bytes: Arc<[u8]>) -> Result<PcmClip, String> {
+    let cursor = Cursor::new(bytes);
     let decoder = Decoder::new(cursor).map_err(|e| format!("decode failed: {e}"))?;
     let channels = decoder.channels();
     let sample_rate = decoder.sample_rate();
-    if channels == 0 || sample_rate == 0 {
+    if channels == 0 || sample_rate == 0 || sample_rate > MAX_SAMPLE_RATE {
         return Err(format!(
             "invalid audio format: channels={channels}, sample_rate={sample_rate}"
         ));
@@ -361,7 +385,16 @@ impl VoicePackLoader {
                         }
                     }
                 } else {
-                    CachedVariant::CompressedOgg(Arc::from(bytes))
+                    let shared: Arc<[u8]> = Arc::from(bytes);
+                    if let Err(err) = validate_audio_bytes_header(&shared) {
+                        tracing::warn!(
+                            path = %path.display(),
+                            %err,
+                            "corrupt or empty voice clip; skipping variant"
+                        );
+                        continue;
+                    }
+                    CachedVariant::CompressedOgg(shared)
                 };
                 ram_bytes += variant.byte_len();
                 loaded_variants.push(variant);
@@ -382,13 +415,14 @@ impl VoicePackLoader {
                 missing_tokens_count += 1;
                 continue;
             };
-            if bytes.is_empty() {
-                tracing::warn!(path = %path.display(), "speech token file is empty");
+            let shared: Arc<[u8]> = Arc::from(bytes);
+            if let Err(err) = validate_audio_bytes_header(&shared) {
+                tracing::warn!(path = %path.display(), %err, "speech token file is empty or corrupt");
                 missing_tokens_count += 1;
                 continue;
             }
-            ram_bytes += bytes.len();
-            tokens.insert(tok.id.clone(), CachedVariant::CompressedOgg(Arc::from(bytes)));
+            ram_bytes += shared.len();
+            tokens.insert(tok.id.clone(), CachedVariant::CompressedOgg(shared));
         }
 
         tracing::info!(
@@ -410,6 +444,7 @@ impl VoicePackLoader {
             missing_clips_count,
             missing_tokens_count,
             token_cache: Mutex::new(Vec::new()),
+            token_cache_bytes: AtomicUsize::new(0),
         }))
     }
 
@@ -487,6 +522,7 @@ mod tests {
             missing_clips_count: 0,
             missing_tokens_count: 0,
             token_cache: Mutex::new(Vec::new()),
+            token_cache_bytes: AtomicUsize::new(0),
         }
     }
 

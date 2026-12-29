@@ -308,7 +308,11 @@ fn drain_commands(
         match cmd {
             ShellCommand::SyncConfig(cfg) => {
                 if let Some(t) = tray {
-                    t.sync_config(&cfg, store.is_hud_locked());
+                    t.sync_config(
+                        &cfg,
+                        store.is_hud_locked(),
+                        store.is_mic_broadcast_enabled(),
+                    );
                 }
             }
             ShellCommand::SyncStatus {
@@ -383,6 +387,9 @@ fn drain_internal_events(
                         store.mutate_config(false, false, |c| c.audio.tier = tier);
                     }
                     TrayAction::ToggleMute => store.toggle_mute(),
+                    TrayAction::ToggleMicBroadcast => {
+                        store.toggle_mic_broadcast();
+                    }
                     TrayAction::ExportDiagnostics => {
                         let tx = shared
                             .lock()
@@ -413,6 +420,9 @@ fn drain_internal_events(
                         }
                         HotkeyAction::CycleVoicePack => store.cycle_voice_pack(),
                         HotkeyAction::CycleGuidanceTier => store.cycle_guidance_tier(),
+                        HotkeyAction::ToggleMicBroadcast => {
+                            store.toggle_mic_broadcast();
+                        }
                     }
                 }
             }

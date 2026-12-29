@@ -111,9 +111,22 @@ pub fn poll_capture_event_lang(
         let binding = format_combo(*modifiers, key_name);
         let no_mods = !modifiers.ctrl && !modifiers.alt && !modifiers.shift;
 
-        // Check internal duplicates.
+        // Check internal duplicates using canonical HotKey IDs so equivalent spellings
+        // (e.g. "Control+Alt+V" vs "Ctrl+Alt+V" vs "Alt+Ctrl+V") are caught before T5 registration.
+        let binding_id = crate::shell::hotkeys::parse_hotkey(&binding).ok().map(|hk| hk.id());
         let conflict_with = HotkeyAction::ALL.into_iter().find(|&other| {
-            other != target && other.get(cfg).eq_ignore_ascii_case(&binding)
+            if other == target {
+                return false;
+            }
+            let existing = other.get(cfg);
+            if existing.trim().is_empty() {
+                return false;
+            }
+            let existing_id = crate::shell::hotkeys::parse_hotkey(existing).ok().map(|hk| hk.id());
+            match (binding_id, existing_id) {
+                (Some(a), Some(b)) => a == b,
+                _ => existing.eq_ignore_ascii_case(&binding),
+            }
         });
         if let Some(other) = conflict_with {
             let lbl = other.label_for(lang);

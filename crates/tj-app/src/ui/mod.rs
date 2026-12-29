@@ -363,7 +363,7 @@ impl ApbuFirstOfficerApp {
                             );
                             if was_reset {
                                 tracing::info!(cx, cy, "HUD monitor missing; reset to primary top-center");
-                                store.set_custom_hud_pos(cx, cy);
+                                store.reset_hud_anchor_silent();
                             }
                             (cx, cy)
                         }
@@ -380,7 +380,7 @@ impl ApbuFirstOfficerApp {
 
         let initial_onboarding = OnboardingState {
             step: 0,
-            launch_on_startup: cfg.general.launch_on_startup,
+            launch_on_startup: cfg.general.launch_on_startup || crate::startup::read_entry().is_some(),
             error_msg: None,
         };
 
@@ -427,10 +427,11 @@ impl ApbuFirstOfficerApp {
     }
 
     fn drain_notifications(&mut self, ctx: &Context) {
+        let mut saw_config = false;
         while let Ok(ev) = self.notify_rx.try_recv() {
             match ev {
                 UiNotify::ConfigChanged => {
-                    self.wake.clear_config_dirty();
+                    saw_config = true;
                 }
                 UiNotify::Toast { message } => {
                     self.toast = Some(make_toast(message));
@@ -450,7 +451,7 @@ impl ApbuFirstOfficerApp {
                     if self.store.is_hud_locked() && self.drag.is_dragging() {
                         self.drag.cancel();
                     }
-                    self.sync_click_through();
+                    self.sync_click_through(self.hud_alpha > 0.005);
                 }
                 UiNotify::HudVisibilityChanged { visible } => {
                     if visible {
@@ -460,6 +461,15 @@ impl ApbuFirstOfficerApp {
                         }
                     }
                 }
+            }
+        }
+        if saw_config {
+            // Clear coalescing latch and re-check revision so a mid-drain mutation is never missed.
+            self.wake.clear_config_dirty();
+            if self.store.revision() != self.cfg_rev {
+                let (cfg, rev) = self.store.snapshot_with_revision();
+                self.cfg_cache = cfg;
+                self.cfg_rev = rev;
             }
         }
 
@@ -474,6 +484,7 @@ impl ApbuFirstOfficerApp {
                     let gl_renderer = self.gl_renderer.clone();
                     let store = self.store.clone();
                     let lang = self.cfg_cache.general.language;
+                    let export_gen = crate::diagnostics::begin_diagnostics_export();
                     self.toast = Some(make_toast(i18n::tr(
                         lang,
                         "正在后台导出诊断包…",
@@ -495,27 +506,31 @@ impl ApbuFirstOfficerApp {
                                         .file_name()
                                         .map(|n| n.to_string_lossy().into_owned())
                                         .unwrap_or_else(|| "diagnostics.zip".to_string());
-                                    store.notify_ui(UiNotify::Toast {
-                                        message: if lang.is_en() {
-                                            format!("Diagnostics exported: {file_name}")
-                                        } else {
-                                            format!("已导出诊断包：{file_name}")
-                                        },
-                                    });
+                                    if crate::diagnostics::is_latest_diagnostics_export(export_gen) {
+                                        store.notify_ui(UiNotify::Toast {
+                                            message: if lang.is_en() {
+                                                format!("Diagnostics exported: {file_name}")
+                                            } else {
+                                                format!("已导出诊断包：{file_name}")
+                                            },
+                                        });
+                                    }
                                 }
                                 Err(err) => {
                                     tracing::error!(
                                         err = %crate::diagnostics::sanitize_text(&err.to_string()),
                                         "failed to export diagnostics zip from tray"
                                     );
-                                    store.notify_ui(UiNotify::Toast {
-                                        message: i18n::tr(
-                                            lang,
-                                            "导出诊断包失败，请查看日志",
-                                            "Diagnostics export failed — check log",
-                                        )
-                                        .to_string(),
-                                    });
+                                    if crate::diagnostics::is_latest_diagnostics_export(export_gen) {
+                                        store.notify_ui(UiNotify::Toast {
+                                            message: i18n::tr(
+                                                lang,
+                                                "导出诊断包失败，请查看日志",
+                                                "Diagnostics export failed — check log",
+                                            )
+                                            .to_string(),
+                                        });
+                                    }
                                 }
                             }
                         });
@@ -545,11 +560,11 @@ impl ApbuFirstOfficerApp {
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 
-    fn sync_click_through(&self) {
+    fn sync_click_through(&self, want_hud: bool) {
         let locked = self.store.is_hud_locked();
-        // Force click-through whenever the HUD is invisible (`hud_alpha <= 0.005`) so a hidden
-        // unlocked HUD kept alive for a child window never intercepts desktop clicks.
-        let effective_locked = locked || self.hud_alpha <= 0.005;
+        // Force click-through whenever the HUD is hidden or fading out so an unlocked HUD never
+        // intercepts clicks while disappearing.
+        let effective_locked = locked || !want_hud || self.hud_alpha <= 0.005;
         // winit 应用 viewport 属性时会整体重写 GWL_EXSTYLE（把 NOACTIVATE/TOOLWINDOW/TRANSPARENT
         // 冲掉），所以每帧做一次幂等校验；正常只有一次 GetWindowLongPtrW，不会反复 SetWindowPos。
         if let Some(h) = self.hwnd.get() {
@@ -643,6 +658,24 @@ impl eframe::App for ApbuFirstOfficerApp {
                 "breach" => Some(if is_en { "BRCH" } else { "失压" }),
                 "power" => Some(if is_en { "PWR" } else { "跳闸" }),
                 "ice" => Some(if is_en { "ICE" } else { "结冰" }),
+                "engine" => {
+                    let cur = lamp.label.as_str();
+                    if cur == "双发" || cur == "ENG L+R" {
+                        Some(if is_en { "ENG L+R" } else { "双发" })
+                    } else if cur == "左发" || cur == "ENG L" {
+                        Some(if is_en { "ENG L" } else { "左发" })
+                    } else if cur == "右发" || cur == "ENG R" {
+                        Some(if is_en { "ENG R" } else { "右发" })
+                    } else {
+                        None
+                    }
+                }
+                "threat" => Some(match (lamp.icon == tj_core::AlertIconKind::BirdThreat, is_en) {
+                    (true, true) => "BIRD",
+                    (true, false) => "鸟群",
+                    (false, true) => "THRT",
+                    (false, false) => "威胁",
+                }),
                 _ => None,
             };
             if let Some(txt) = translated {
@@ -722,7 +755,7 @@ impl eframe::App for ApbuFirstOfficerApp {
             self.hud_alpha = (self.hud_alpha - dt * fade_rate).max(target_alpha);
         }
 
-        self.sync_click_through();
+        self.sync_click_through(want_hud);
 
         let child_open = self.settings_open.load(Ordering::Acquire)
             || self.onboarding_open.load(Ordering::Acquire);
@@ -745,6 +778,11 @@ impl eframe::App for ApbuFirstOfficerApp {
                         &cfg,
                         self.hud_alpha,
                         locked,
+                        self.store.is_mic_broadcast_enabled(),
+                        matches!(
+                            audio_status.mic_device_state,
+                            tj_audio::AudioDeviceState::Ready { .. }
+                        ),
                         self.toast.as_ref(),
                         ctx.input(|i| i.time),
                         unsupported_banner_active,

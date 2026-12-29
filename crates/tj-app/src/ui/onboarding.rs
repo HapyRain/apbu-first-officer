@@ -214,8 +214,8 @@ pub fn render_onboarding(
         )
         .show(ctx, |ui| match state.step {
             0 => render_step_safety(ui, lang),
-            1 => render_step_display(ui, lang),
-            _ => render_step_voice(ui, state, lang, &cfg.audio.voice_pack, &cfg.audio.tier, store),
+            1 => render_step_display(ui, lang, &cfg.hotkeys),
+            _ => render_step_voice(ui, state, lang, &cfg.audio.voice_pack, &cfg.audio.tier, &cfg.hotkeys, store),
         });
 
     outcome
@@ -380,7 +380,7 @@ fn feature_pillar(ui: &mut Ui, icon: NavIconKind, title: &str, body: &str, accen
     });
 }
 
-fn render_step_display(ui: &mut Ui, lang: UiLanguage) {
+fn render_step_display(ui: &mut Ui, lang: UiLanguage, hotkeys: &tj_core::HotkeyConfig) {
     ui.vertical_centered(|ui| {
         ui.label(
             RichText::new(tr(lang, "设置无边框窗口化", "Use Borderless Windowed"))
@@ -408,6 +408,17 @@ fn render_step_display(ui: &mut Ui, lang: UiLanguage) {
     ui.add_space(16.0);
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 5.0;
+        let drag_tip = if lang.is_en() {
+            format!(
+                "•  Multi-monitor: press {} anytime to unlock and drag the HUD.",
+                hotkeys.toggle_drag_lock
+            )
+        } else {
+            format!(
+                "•  双屏玩家可随时按 {} 解锁拖动至副屏。",
+                hotkeys.toggle_drag_lock
+            )
+        };
         for line in [
             tr(
                 lang,
@@ -419,11 +430,7 @@ fn render_step_display(ui: &mut Ui, lang: UiLanguage) {
                 "•  独占全屏会遮盖悬浮条，切回「无边框窗口化」即可显示。",
                 "•  Exclusive fullscreen hides overlays — switch to Borderless Windowed.",
             ),
-            tr(
-                lang,
-                "•  双屏玩家可随时按 Ctrl+Alt+L 解锁拖动至副屏。",
-                "•  Multi-monitor: press Ctrl+Alt+L anytime to unlock and drag the HUD.",
-            ),
+            drag_tip.as_str(),
         ] {
             ui.label(
                 RichText::new(line)
@@ -440,6 +447,7 @@ fn render_step_voice(
     lang: UiLanguage,
     active_pack: &VoicePackId,
     active_tier: &GuidanceTier,
+    hotkeys: &tj_core::HotkeyConfig,
     store: &AppConfigStore,
 ) {
     ui.label(
@@ -521,26 +529,20 @@ fn render_step_voice(
 
     ui.add_space(14.0);
     ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(tr(lang, "静音", "Mute"))
-                .size(11.5)
-                .color(palette().text_tertiary),
-        );
-        draw_single_keycap(ui, "Ctrl+Alt+Shift+M");
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(tr(lang, "其余 Ctrl+Alt+", "Others Ctrl+Alt+"))
-                .size(11.5)
-                .color(palette().text_tertiary),
-        );
-        let shortcuts = if lang.is_en() {
-            [("H", "HUD"), ("L", "Drag"), ("V", "Voice"), ("G", "Tier")]
-        } else {
-            [("H", "显隐"), ("L", "拖动"), ("V", "风格"), ("G", "档位")]
-        };
-        for (k, desc) in shortcuts {
-            draw_single_keycap(ui, k);
-            ui.label(RichText::new(desc).size(11.5).color(palette().text_secondary));
+        let items = [
+            (tr(lang, "静音", "Mute"), hotkeys.toggle_mute.as_str()),
+            (tr(lang, "公麦", "Mic"), hotkeys.toggle_mic_broadcast.as_str()),
+            (tr(lang, "显隐", "HUD"), hotkeys.toggle_hud.as_str()),
+            (tr(lang, "拖动", "Drag"), hotkeys.toggle_drag_lock.as_str()),
+            (tr(lang, "风格", "Voice"), hotkeys.cycle_voice_pack.as_str()),
+            (tr(lang, "档位", "Tier"), hotkeys.cycle_guidance_tier.as_str()),
+        ];
+        for (desc, combo) in items {
+            if combo.trim().is_empty() {
+                continue;
+            }
+            ui.label(RichText::new(desc).size(11.0).color(palette().text_tertiary));
+            draw_single_keycap(ui, combo);
             ui.add_space(4.0);
         }
     });

@@ -13,15 +13,17 @@ pub enum HotkeyAction {
     ToggleDragLock,
     CycleVoicePack,
     CycleGuidanceTier,
+    ToggleMicBroadcast,
 }
 
 impl HotkeyAction {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::ToggleMute,
         Self::ToggleHud,
         Self::ToggleDragLock,
         Self::CycleVoicePack,
         Self::CycleGuidanceTier,
+        Self::ToggleMicBroadcast,
     ];
 
     pub const fn label_for(self, lang: UiLanguage) -> &'static str {
@@ -31,11 +33,13 @@ impl HotkeyAction {
             (Self::ToggleDragLock, UiLanguage::ZhCn) => "解锁/锁定拖动",
             (Self::CycleVoicePack, UiLanguage::ZhCn) => "切换语音风格",
             (Self::CycleGuidanceTier, UiLanguage::ZhCn) => "切换播报档位",
+            (Self::ToggleMicBroadcast, UiLanguage::ZhCn) => "公麦播报开关",
             (Self::ToggleMute, UiLanguage::EnUs) => "Toggle Mute",
             (Self::ToggleHud, UiLanguage::EnUs) => "Toggle HUD",
             (Self::ToggleDragLock, UiLanguage::EnUs) => "Lock / Unlock Drag",
             (Self::CycleVoicePack, UiLanguage::EnUs) => "Cycle Voice Pack",
             (Self::CycleGuidanceTier, UiLanguage::EnUs) => "Cycle Guidance Tier",
+            (Self::ToggleMicBroadcast, UiLanguage::EnUs) => "Toggle Mic Broadcast",
         }
     }
 
@@ -46,6 +50,7 @@ impl HotkeyAction {
             Self::ToggleDragLock => &cfg.toggle_drag_lock,
             Self::CycleVoicePack => &cfg.cycle_voice_pack,
             Self::CycleGuidanceTier => &cfg.cycle_guidance_tier,
+            Self::ToggleMicBroadcast => &cfg.toggle_mic_broadcast,
         }
     }
 
@@ -56,6 +61,7 @@ impl HotkeyAction {
             Self::ToggleDragLock => cfg.toggle_drag_lock = value,
             Self::CycleVoicePack => cfg.cycle_voice_pack = value,
             Self::CycleGuidanceTier => cfg.cycle_guidance_tier = value,
+            Self::ToggleMicBroadcast => cfg.toggle_mic_broadcast = value,
         }
     }
 }

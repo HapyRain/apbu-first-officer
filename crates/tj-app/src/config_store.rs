@@ -91,6 +91,7 @@ struct StoreInner {
     shell_sink: Mutex<Option<Arc<dyn ShellSyncSink>>>,
     ui_sink: Mutex<Option<Arc<dyn UiWakeSink>>>,
     hud_locked: AtomicBool,
+    mic_broadcast_enabled: AtomicBool,
     audition_cursor: Mutex<[usize; 3]>,
     persist_enabled: bool,
 }
@@ -142,6 +143,7 @@ impl AppConfigStore {
                 shell_sink: Mutex::new(None),
                 ui_sink: Mutex::new(None),
                 hud_locked: AtomicBool::new(true), // ALWAYS boot click-through locked.
+                mic_broadcast_enabled: AtomicBool::new(false), // ALWAYS boot OFF to prevent open-mic leaks.
                 audition_cursor: Mutex::new([0; 3]),
                 persist_enabled,
             }),
@@ -200,6 +202,79 @@ impl AppConfigStore {
 
     pub fn is_hud_locked(&self) -> bool {
         self.inner.hud_locked.load(Ordering::Relaxed)
+    }
+
+    pub fn is_mic_broadcast_enabled(&self) -> bool {
+        self.inner.mic_broadcast_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_mic_broadcast_enabled(&self, enabled: bool) {
+        let _fanout_guard = self
+            .inner
+            .fanout_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cfg = self.snapshot();
+        let is_en = cfg.general.language.is_en();
+        if enabled && self.inner.audio.is_null() {
+            self.inner.mic_broadcast_enabled.store(false, Ordering::Relaxed);
+            self.notify_ui(UiNotify::Toast {
+                message: if is_en {
+                    "Audio disabled (--no-audio); mic broadcast unavailable"
+                } else {
+                    "当前处于 --no-audio 无音频模式，无法开启公麦播报"
+                }
+                .to_string(),
+            });
+            self.notify_ui(UiNotify::ConfigChanged);
+            self.sync_shell(&cfg);
+            return;
+        }
+        if enabled && cfg.audio.mic_broadcast_device.is_none() {
+            self.inner.mic_broadcast_enabled.store(false, Ordering::Relaxed);
+            self.notify_ui(UiNotify::Toast {
+                message: if is_en {
+                    "Select a virtual mic device in Settings → Voice first"
+                } else {
+                    "请先在「设置 → 语音与播报」选择虚拟麦克风设备"
+                }
+                .to_string(),
+            });
+            self.notify_ui(UiNotify::ConfigChanged);
+            self.sync_shell(&cfg);
+            return;
+        }
+        self.inner
+            .mic_broadcast_enabled
+            .store(enabled, Ordering::Relaxed);
+        self.inner
+            .audio
+            .send_command(AudioCommand::SetMicBroadcastEnabled(enabled));
+        self.notify_ui(UiNotify::Toast {
+            message: match (enabled, is_en) {
+                (true, true) => "Mic Broadcast ON",
+                (true, false) => "公麦播报已开启",
+                (false, true) => "Mic Broadcast OFF",
+                (false, false) => "公麦播报已关闭",
+            }
+            .to_string(),
+        });
+        self.notify_ui(UiNotify::ConfigChanged);
+        self.sync_shell(&cfg);
+    }
+
+    pub fn toggle_mic_broadcast(&self) -> bool {
+        let next = !self.is_mic_broadcast_enabled();
+        self.set_mic_broadcast_enabled(next);
+        self.is_mic_broadcast_enabled()
+    }
+
+    /// Forces T3 to rebuild the virtual-mic stream (even if the device friendly name is unchanged).
+    pub fn retry_mic_broadcast_if_enabled(&self) {
+        if !self.is_mic_broadcast_enabled() {
+            return;
+        }
+        self.inner.audio.send_command(AudioCommand::ForceReconnectMic);
     }
 
     pub fn set_hud_locked(&self, locked: bool) {
@@ -310,6 +385,27 @@ impl AppConfigStore {
                 .audio
                 .send_command(AudioCommand::SetEarconEnabled(next.audio.earcon_enabled));
         }
+        if next.audio.mic_broadcast_device != prev.audio.mic_broadcast_device {
+            if next.audio.mic_broadcast_device.is_none()
+                && self.inner.mic_broadcast_enabled.swap(false, Ordering::Relaxed)
+            {
+                self.inner
+                    .audio
+                    .send_command(AudioCommand::SetMicBroadcastEnabled(false));
+            }
+            self.inner
+                .audio
+                .send_command(AudioCommand::SetMicBroadcastDevice(
+                    next.audio.mic_broadcast_device.clone(),
+                ));
+        }
+        if (next.audio.mic_broadcast_volume - prev.audio.mic_broadcast_volume).abs() > f32::EPSILON {
+            self.inner
+                .audio
+                .send_command(AudioCommand::SetMicBroadcastVolume(
+                    next.audio.mic_broadcast_volume,
+                ));
+        }
 
         // Fan out to T5 (Shell)
         self.sync_shell(&next);
@@ -386,6 +482,13 @@ impl AppConfigStore {
     }
 
     pub fn cycle_voice_pack(&self) {
+        // Avoid bumping revision / writing config.toml when English mode locks the voice pack.
+        if self.snapshot().general.language.is_en() {
+            self.notify_ui(UiNotify::Toast {
+                message: "English uses Pro Nav (EN) voice only".to_string(),
+            });
+            return;
+        }
         let mut skipped_en = false;
         let next = self.mutate_config(false, false, |c| {
             if c.general.language.is_en() {
@@ -402,7 +505,11 @@ impl AppConfigStore {
         }
         let label = crate::ui::i18n::pack_label(next.audio.voice_pack, next.general.language);
         self.notify_ui(UiNotify::Toast {
-            message: format!("已切换：{label}"),
+            message: if next.general.language.is_en() {
+                format!("Voice pack: {label}")
+            } else {
+                format!("已切换：{label}")
+            },
         });
         // Speak a short confirmation clip from the new pack if not muted.
         if !next.audio.muted {
@@ -462,6 +569,15 @@ impl AppConfigStore {
             c.hud.anchor = HudAnchor::Custom;
             c.hud.pos_x = x;
             c.hud.pos_y = y;
+        });
+    }
+
+    /// Resets anchor to `TopCenter` without forcing visibility or emitting a toast.
+    pub fn reset_hud_anchor_silent(&self) {
+        self.mutate_config(false, false, |c| {
+            c.hud.anchor = HudAnchor::TopCenter;
+            c.hud.pos_x = 0;
+            c.hud.pos_y = 0;
         });
     }
 
@@ -549,9 +665,16 @@ impl AppConfigStore {
     }
 }
 
-/// Loads `UserConfig` from disk with schema migration hook and corrupt-file `.corrupt.<ts>` backup.
+/// Loads `config.toml` with corrupt-file backup enabled.
+#[cfg(test)]
 pub fn load_config(path: &Path) -> UserConfig {
-    if !path.exists() {
+    load_config_with_backup(path, true)
+}
+
+/// Loads `config.toml`, migrating schema versions and (when `allow_backup` is true) backing up
+/// corrupt files before resetting to defaults. Replay mode passes `allow_backup = false`.
+pub fn load_config_with_backup(path: &Path, allow_backup: bool) -> UserConfig {
+    if !path.is_file() {
         return UserConfig::default();
     }
     let raw = match fs::read_to_string(path) {
@@ -565,8 +688,10 @@ pub fn load_config(path: &Path) -> UserConfig {
     let mut value: toml::Value = match toml::from_str(&raw) {
         Ok(v) => v,
         Err(err) => {
-            tracing::error!(path = %path.display(), %err, "corrupt config.toml; backing up and resetting");
-            backup_corrupt_file(path);
+            tracing::error!(path = %path.display(), %err, allow_backup, "corrupt config.toml; resetting in memory");
+            if allow_backup {
+                backup_corrupt_file(path);
+            }
             return UserConfig::default();
         }
     };
@@ -576,8 +701,10 @@ pub fn load_config(path: &Path) -> UserConfig {
     match value.try_into::<UserConfig>() {
         Ok(cfg) => cfg.sanitized(),
         Err(err) => {
-            tracing::error!(path = %path.display(), %err, "schema mismatch in config.toml; backing up and resetting");
-            backup_corrupt_file(path);
+            tracing::error!(path = %path.display(), %err, allow_backup, "schema mismatch in config.toml; resetting in memory");
+            if allow_backup {
+                backup_corrupt_file(path);
+            }
             UserConfig::default()
         }
     }
@@ -949,6 +1076,48 @@ mod tests {
         let (cfg, rev) = store.snapshot_with_revision();
         assert_eq!(rev, 400);
         assert!((cfg.audio.volume - 0.4).abs() < 1e-6);
+        store.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mic_broadcast_boots_off_and_requires_configured_device() {
+        let dir = temp_dir("mic_broadcast");
+        let path = dir.join("config.toml");
+        let (engine_tx, _engine_rx) = crossbeam_channel::bounded::<AppCommand>(32);
+        let audio = Arc::new(tj_audio::RecordingVoiceOutput::default());
+        let store = AppConfigStore::new(
+            path,
+            UserConfig::default(),
+            engine_tx,
+            audio.clone(),
+            false,
+        );
+
+        assert!(!store.is_mic_broadcast_enabled());
+        // Cannot enable without selecting a virtual output device first.
+        assert!(!store.toggle_mic_broadcast());
+        assert!(!store.is_mic_broadcast_enabled());
+        assert!(audio.commands().is_empty());
+
+        // Selecting a device allows toggling independently of local mute.
+        store.mutate_config(false, false, |c| {
+            c.audio.mic_broadcast_device = Some("CABLE Input (VB-Audio Virtual Cable)".into());
+            c.audio.mic_broadcast_volume = 1.5; // sanitized down to 1.0
+        });
+        assert!((store.snapshot().audio.mic_broadcast_volume - 1.0).abs() < 1e-6);
+        assert!(store.toggle_mic_broadcast());
+        assert!(store.is_mic_broadcast_enabled());
+        assert!(!store.toggle_mic_broadcast());
+        assert!(!store.is_mic_broadcast_enabled());
+        assert!(
+            audio.commands().iter().any(|c| matches!(c, AudioCommand::SetMicBroadcastEnabled(true))),
+            "expected SetMicBroadcastEnabled(true) command"
+        );
+        assert!(
+            audio.commands().iter().any(|c| matches!(c, AudioCommand::SetMicBroadcastEnabled(false))),
+            "expected SetMicBroadcastEnabled(false) command"
+        );
         store.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }

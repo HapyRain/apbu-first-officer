@@ -38,7 +38,7 @@ const HUD_EMERALD: Color32 = Color32::from_rgb(0x34, 0xD3, 0x99);
 const HUD_AMBER: Color32 = Color32::from_rgb(0xFB, 0xBF, 0x24);
 const HUD_CRIMSON: Color32 = Color32::from_rgb(0xF8, 0x71, 0x71);
 const HUD_REPLAY: Color32 = Color32::from_rgb(0xC0, 0x84, 0xFC);
-const HUD_SLATE_DIM: Color32 = Color32::from_rgb(0x64, 0x74, 0x8B);
+const HUD_SLATE_DIM: Color32 = Color32::from_rgb(0x85, 0x95, 0xAB);
 const HUD_DIVIDER: Color32 = Color32::from_rgb(0x23, 0x2E, 0x42);
 
 /// Actions triggered by clicking the unlocked drag overlay controls.
@@ -67,6 +67,8 @@ pub fn render_hud(
     cfg: &UserConfig,
     alpha: f32,
     hud_locked: bool,
+    mic_broadcast_active: bool,
+    mic_broadcast_ready: bool,
     toast: Option<&ToastBanner>,
     now_secs: f64,
     unsupported_banner_active: bool,
@@ -241,11 +243,11 @@ pub fn render_hud(
         s(1.2),
     );
 
-    // 4. Zone geometry (sum = HUD_BAR_W = 520.0)
-    let zone_a_rect = Rect::from_min_size(bar_rect.min, vec2(s(108.0), bar_rect.height()));
+    // 4. Zone geometry (sum = HUD_BAR_W = 520.0; give Zone A 116 px so sub-line + MIC badge breathe)
+    let zone_a_rect = Rect::from_min_size(bar_rect.min, vec2(s(116.0), bar_rect.height()));
     let zone_b_rect = Rect::from_min_size(
         pos2(zone_a_rect.right(), bar_rect.top()),
-        vec2(s(206.0), bar_rect.height()),
+        vec2(s(202.0), bar_rect.height()),
     );
     let zone_c_rect = Rect::from_min_size(
         pos2(zone_b_rect.right(), bar_rect.top()),
@@ -262,7 +264,18 @@ pub fn render_hud(
 
     // 5. Render Zones A / B / C
     let lang = cfg.general.language;
-    draw_zone_a(painter, zone_a_rect, vm, lang, scale, a, base_op, now_secs);
+    draw_zone_a(
+        painter,
+        zone_a_rect,
+        vm,
+        lang,
+        scale,
+        a,
+        base_op,
+        mic_broadcast_active,
+        mic_broadcast_ready,
+        now_secs,
+    );
     draw_zone_b(painter, zone_b_rect, vm, lang, scale, a, now_secs);
     draw_zone_c(painter, zone_c_rect, vm, lang, scale, a, now_secs);
 
@@ -317,6 +330,8 @@ fn draw_zone_a(
     scale: f32,
     alpha: f32,
     base_op: f32,
+    mic_broadcast_active: bool,
+    mic_broadcast_ready: bool,
     now_secs: f64,
 ) {
     let s = |v: f32| v * scale;
@@ -414,15 +429,48 @@ fn draw_zone_a(
     } else {
         ui_palette::TEXT_SECONDARY
     };
-    let sub_clip = Rect::from_min_max(
-        pos2(inner.left() + s(4.0), inner.top()),
-        pos2(inner.right() - s(4.0), inner.bottom()),
-    );
-    painter.with_clip_rect(sub_clip).text(
-        pos2(inner.left() + s(8.0), inner.bottom() - s(11.5)),
+    let sub_right = if mic_broadcast_active {
+        let badge_w = s(if lang.is_en() { 26.0 } else { 28.0 });
+        let badge_col = if mic_broadcast_ready {
+            HUD_EMERALD
+        } else {
+            HUD_AMBER
+        };
+        let badge_r = Rect::from_min_size(
+            pos2(inner.right() - badge_w - s(4.0), inner.bottom() - s(17.5)),
+            vec2(badge_w, s(12.5)),
+        );
+        painter.rect_filled(
+            badge_r,
+            CornerRadius::same(s(3.5).round() as u8),
+            color_with_alpha(badge_col, 0.22 * alpha),
+        );
+        painter.rect_stroke(
+            badge_r,
+            CornerRadius::same(s(3.5).round() as u8),
+            Stroke::new(s(0.8), color_with_alpha(badge_col, 0.72 * alpha)),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            badge_r.center(),
+            Align2::CENTER_CENTER,
+            tr(lang, "公麦", "MIC"),
+            FontId::new(s(8.0), bold_family()),
+            color_with_alpha(badge_col, alpha),
+        );
+        badge_r.left() - s(3.0)
+    } else {
+        inner.right() - s(4.0)
+    };
+    let sub_x = inner.left() + s(8.0);
+    let sub_font = FontId::proportional(s(9.6));
+    let sub_max_w = (sub_right - sub_x).max(0.0);
+    let sub_shown = truncate_with_ellipsis(painter, &sub_text, &sub_font, sub_max_w);
+    painter.text(
+        pos2(sub_x, inner.bottom() - s(11.5)),
         Align2::LEFT_CENTER,
-        sub_text,
-        FontId::proportional(s(9.6)),
+        sub_shown,
+        sub_font,
         color_with_alpha(sub_color, 0.90 * alpha),
     );
 }
@@ -590,7 +638,11 @@ fn draw_zone_b(
             );
         }
         FlightPhase::GameOver => {
-            painter.text(
+            let clip = Rect::from_min_max(
+                pos2(x0, rect.top()),
+                pos2((badge_rect.left() - s(4.0)).max(x0), rect.bottom()),
+            );
+            painter.with_clip_rect(clip).text(
                 pos2(x0, top_y),
                 Align2::LEFT_CENTER,
                 tr(lang, "本航段已终止", "FLIGHT ENDED"),
@@ -784,13 +836,26 @@ fn draw_zone_b(
             } else {
                 tr(lang, "航向稳定", "ON CRS").to_string()
             };
-            painter.text(
-                pos2(x0 + s(14.0), bot_y),
-                Align2::LEFT_CENTER,
-                txt,
-                FontId::proportional(s(10.4)),
-                color_with_alpha(HUD_EMERALD, 0.92 * alpha),
-            );
+        let has_weather_chip = matches!(
+            vm.nav.turn_severity,
+            OffRouteSeverity::OnCourse | OffRouteSeverity::Slight
+        ) && vm.nav.weather.is_some_and(|w| w != WeatherKind::Clear);
+        let bot_clip_right = if has_weather_chip {
+            rect.right() - badge_w - s(13.0)
+        } else {
+            rect.right() - s(6.0)
+        };
+        let bot_clip = Rect::from_min_max(
+            pos2(x0 + s(12.0), rect.top()),
+            pos2(bot_clip_right.max(x0 + s(12.0)), rect.bottom()),
+        );
+        painter.with_clip_rect(bot_clip).text(
+            pos2(x0 + s(14.0), bot_y),
+            Align2::LEFT_CENTER,
+            txt,
+            FontId::proportional(s(10.4)),
+            color_with_alpha(HUD_EMERALD, 0.92 * alpha),
+        );
         }
     }
 
@@ -879,7 +944,7 @@ fn draw_zone_c(
             HUD_EMERALD
         };
         let fuel_txt = if lang.is_en() {
-            format!("FU{}%", tel.fuel_pct)
+            format!("F{}%", tel.fuel_pct)
         } else {
             format!("油{}%", tel.fuel_pct)
         };
@@ -897,7 +962,7 @@ fn draw_zone_c(
             ui_palette::TEXT_SECONDARY
         };
         let hull_txt = if lang.is_en() {
-            format!("HL{}%", tel.hull_pct)
+            format!("H{}%", tel.hull_pct)
         } else {
             format!("机{}%", tel.hull_pct)
         };
@@ -1034,7 +1099,16 @@ fn draw_zone_d_pill(
         return;
     }
 
-    if let Some(cap) = &vm.caption_pill {
+    // Keep active P1 warning lamps visible over routine P2/P3 captions.
+    let has_p1_lamp = vm
+        .active_alerts
+        .iter()
+        .any(|al| al.severity <= Priority::P1High);
+    if let Some(cap) = vm
+        .caption_pill
+        .as_ref()
+        .filter(|c| !has_p1_lamp || c.priority <= Priority::P1High)
+    {
         let (bg, accent) = match cap.priority {
             Priority::P0Critical => ((0x47, 0x0E, 0x13, 0xF2), HUD_CRIMSON),
             Priority::P1High => ((0x3E, 0x20, 0x09, 0xEE), HUD_AMBER),
@@ -1401,15 +1475,12 @@ struct TruncCacheEntry {
     text: String,
     max_width_bits: u32,
     font_size_bits: u32,
+    is_bold: bool,
     value: String,
 }
 
-/// Last few `(text, max_width, font.size)` → truncated-string results. A caption stays unchanged
-/// for many frames (or seconds while speaking), so this hits on virtually every HUD frame.
-///
-/// The key intentionally omits the font family: this cache is **only valid for [`bold_family`]**
-/// text (the sole caller, the HUD caption). If another family/weight ever calls
-/// [`truncate_with_ellipsis`], add the family to the key first (see the `debug_assert` below).
+/// Last few `(text, max_width, font.size, is_bold)` → truncated-string results. A caption stays
+/// unchanged for many frames (or seconds while speaking), so this hits on virtually every HUD frame.
 static TRUNC_CACHE: Mutex<Vec<TruncCacheEntry>> = Mutex::new(Vec::new());
 
 fn truncate_with_ellipsis(
@@ -1421,16 +1492,15 @@ fn truncate_with_ellipsis(
     if max_width <= 0.0 {
         return String::new();
     }
-    debug_assert_eq!(
-        font.family,
-        bold_family(),
-        "TRUNC_CACHE key has no font family; only bold_family() text is supported"
-    );
     let width_bits = max_width.to_bits();
     let font_bits = font.size.to_bits();
+    let is_bold = font.family == bold_family();
     if let Ok(cache) = TRUNC_CACHE.lock() {
         if let Some(entry) = cache.iter().find(|e| {
-            e.max_width_bits == width_bits && e.font_size_bits == font_bits && e.text == text
+            e.max_width_bits == width_bits
+                && e.font_size_bits == font_bits
+                && e.is_bold == is_bold
+                && e.text == text
         }) {
             return entry.value.clone();
         }
@@ -1445,6 +1515,7 @@ fn truncate_with_ellipsis(
             text: text.to_owned(),
             max_width_bits: width_bits,
             font_size_bits: font_bits,
+            is_bold,
             value: value.clone(),
         });
     }

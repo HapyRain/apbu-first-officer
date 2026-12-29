@@ -122,5 +122,6 @@ fn resolve_assets_root(exe_dir: &Path) -> PathBuf {
             return dev_assets;
         }
     }
-    PathBuf::from("assets")
+    // Fail-closed in release builds: never sideload assets from an arbitrary working directory.
+    beside_exe
 }

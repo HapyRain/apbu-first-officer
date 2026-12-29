@@ -14,10 +14,24 @@ pub trait VoiceOutput: Send + Sync {
     /// Snapshot current audio engine health and diagnostics.
     fn status(&self) -> AudioStatus;
 
+    /// Returns `true` for the `--no-audio` null backend so UI/config can stay honest.
+    fn is_null(&self) -> bool {
+        false
+    }
+
     /// Gracefully stop the audio thread and release device notifications.
     fn shutdown(&self) {
         self.send_command(AudioCommand::Shutdown);
     }
+}
+
+/// Discovered audio render endpoint for optional public mic broadcast selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputDeviceInfo {
+    pub name: String,
+    pub is_default: bool,
+    /// True when the device name suggests a virtual audio cable / mixer (`CABLE`, `Virtual`, etc.).
+    pub is_virtual_hint: bool,
 }
 
 /// Canonical control commands sent to the audio thread (`cross_audit.md` §4.4).
@@ -25,8 +39,14 @@ pub trait VoiceOutput: Send + Sync {
 pub enum AudioCommand {
     /// Master volume `[0.0, 1.0]`, mapped through [`perceptual_gain`] onto voice and earcon sinks.
     SetVolume(f32),
-    /// Global mute toggle; when `true`, clears active playback and queue while HUD captions remain.
+    /// Global local mute toggle (independent of public mic broadcast); HUD captions remain visible.
     SetMuted(bool),
+    /// Enable/disable dual output to the configured virtual microphone device (always boots `false`).
+    SetMicBroadcastEnabled(bool),
+    /// Set target render endpoint name for public mic broadcast.
+    SetMicBroadcastDevice(Option<String>),
+    /// Independent volume `[0.0, 1.0]` for public mic broadcast output.
+    SetMicBroadcastVolume(f32),
     /// Asynchronously load and atomically swap to the requested official voicepack.
     SwitchPack(VoicePackId),
     /// Immediately audition a specific clip from the specified pack (used by Settings / Onboarding).
@@ -37,6 +57,8 @@ pub enum AudioCommand {
     ClearQueue { interrupt_current: bool },
     /// Explicitly request rebuilding the audio output stream (diagnostic recovery action).
     ForceReconnectDevice,
+    /// Explicitly request rebuilding the virtual-mic output stream even if the name is unchanged.
+    ForceReconnectMic,
     /// Stop the audio thread cleanly.
     Shutdown,
 }
@@ -80,6 +102,7 @@ pub struct AudioStatus {
     pub earcon_enabled: bool,
     pub queued_count: usize,
     pub dropped_ttl_total: u64,
+    pub dropped_overflow_total: u64,
     pub preempted_total: u64,
     pub cache_ram_bytes: usize,
     pub missing_clips_count: usize,
@@ -87,6 +110,10 @@ pub struct AudioStatus {
     pub missing_tokens_count: usize,
     /// Currently playing voice announcement, if any.
     pub now_playing: Option<NowPlaying>,
+    /// Runtime-only public mic broadcast state.
+    pub mic_broadcast_enabled: bool,
+    /// Health of the secondary virtual-mic playback endpoint.
+    pub mic_device_state: AudioDeviceState,
 }
 
 impl Default for AudioStatus {
@@ -103,11 +130,16 @@ impl Default for AudioStatus {
             earcon_enabled: true,
             queued_count: 0,
             dropped_ttl_total: 0,
+            dropped_overflow_total: 0,
             preempted_total: 0,
             cache_ram_bytes: 0,
             missing_clips_count: 0,
             missing_tokens_count: 0,
             now_playing: None,
+            mic_broadcast_enabled: false,
+            mic_device_state: AudioDeviceState::Unavailable {
+                reason: Arc::from("disabled"),
+            },
         }
     }
 }
@@ -119,6 +151,8 @@ pub struct AudioConfig {
     pub volume: f32,
     pub muted: bool,
     pub earcon_enabled: bool,
+    pub mic_broadcast_device: Option<String>,
+    pub mic_broadcast_volume: f32,
 }
 
 impl Default for AudioConfig {
@@ -129,6 +163,8 @@ impl Default for AudioConfig {
             volume: 0.85,
             muted: false,
             earcon_enabled: true,
+            mic_broadcast_device: None,
+            mic_broadcast_volume: 0.85,
         }
     }
 }

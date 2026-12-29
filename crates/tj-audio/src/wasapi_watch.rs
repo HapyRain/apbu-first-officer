@@ -3,10 +3,11 @@
 //! Runs in a dedicated MTA thread and strictly does non-blocking `try_send` inside COM callbacks
 //! to avoid RPC deadlocks. Non-Windows targets compile to a harmless no-op.
 
-/// Signal emitted whenever Windows default render endpoint or active device state changes.
+/// Signal emitted whenever Windows default render endpoint or any render endpoint changes.
 #[derive(Debug, Clone)]
 pub enum DeviceEvent {
-    Changed { device_id: String },
+    DefaultChanged { device_id: String },
+    RenderEndpointChanged { device_id: String },
 }
 
 #[cfg(windows)]
@@ -71,14 +72,23 @@ mod imp {
                 .unwrap_or_else(|e| e.into_inner())
                 .as_deref()
                 == Some(id.as_str());
-            if matches_default {
-                let _ = self.tx.try_send(DeviceEvent::Changed { device_id: id });
-            }
+            let ev = if matches_default {
+                DeviceEvent::DefaultChanged { device_id: id }
+            } else {
+                // Non-default endpoint transitions (e.g. VB-CABLE enable/disable) let T3 recover
+                // virtual-mic broadcast without disrupting local speaker playback.
+                DeviceEvent::RenderEndpointChanged { device_id: id }
+            };
+            let _ = self.tx.try_send(ev);
             Ok(())
         }
 
-        fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> WinResult<()> {
-            // Unrelated device arrivals are ignored; actual default switches emit OnDefaultDeviceChanged.
+        fn OnDeviceAdded(&self, pwstrdeviceid: &PCWSTR) -> WinResult<()> {
+            if let Some(id) = pcwstr_to_string(pwstrdeviceid) {
+                let _ = self
+                    .tx
+                    .try_send(DeviceEvent::RenderEndpointChanged { device_id: id });
+            }
             Ok(())
         }
 
@@ -98,9 +108,12 @@ mod imp {
                     false
                 }
             };
-            if removed_default {
-                let _ = self.tx.try_send(DeviceEvent::Changed { device_id: id });
-            }
+            let ev = if removed_default {
+                DeviceEvent::DefaultChanged { device_id: id }
+            } else {
+                DeviceEvent::RenderEndpointChanged { device_id: id }
+            };
+            let _ = self.tx.try_send(ev);
             Ok(())
         }
 
@@ -127,7 +140,7 @@ mod imp {
                 }
             };
             if changed {
-                let _ = self.tx.try_send(DeviceEvent::Changed {
+                let _ = self.tx.try_send(DeviceEvent::DefaultChanged {
                     device_id: new_id.unwrap_or_default(),
                 });
             }

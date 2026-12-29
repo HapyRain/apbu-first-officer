@@ -75,7 +75,7 @@ pub const DARK_PALETTE: UiPalette = UiPalette {
 
     accent: Color32::from_rgb(0x38, 0xBD, 0xF8),
     accent_btn: Color32::from_rgb(0x0E, 0x74, 0xB5),
-    accent_btn_hover: Color32::from_rgb(0x12, 0x87, 0xCE),
+    accent_btn_hover: Color32::from_rgb(0x0E, 0x6A, 0xA6),
     accent_btn_active: Color32::from_rgb(0x0B, 0x5D, 0x94),
     accent_dim: Color32::from_rgb(0x0F, 0x29, 0x3B),
     accent_text: Color32::from_rgb(0x7D, 0xD3, 0xFC),
@@ -166,22 +166,23 @@ pub fn apply_settings_visuals(ctx: &Context, theme: UiTheme) {
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_secondary);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
-    // Subtle slate handle color for ScrollStyle when foreground_color = false
-    visuals.widgets.inactive.bg_fill = if p.is_light {
-        Color32::from_rgb(0x94, 0xA3, 0xB8)
+    // Keep light-theme native widgets (ComboBox, ProgressBar) crisp white/alabaster instead of
+    // hijacking them with dark slate scrollbar fills.
+    visuals.widgets.inactive.bg_fill = p.surface;
+    visuals.widgets.inactive.bg_stroke = if p.is_light {
+        Stroke::new(1.0_f32, Color32::from_rgb(0x85, 0x95, 0xAA))
     } else {
-        p.surface
+        Stroke::NONE
     };
-    visuals.widgets.inactive.bg_stroke = Stroke::NONE;
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.hovered.bg_fill = if p.is_light {
-        Color32::from_rgb(0x64, 0x74, 0x8B)
+    visuals.widgets.hovered.bg_fill = p.surface_hover;
+    visuals.widgets.hovered.bg_stroke = if p.is_light {
+        Stroke::new(1.0_f32, Color32::from_rgb(0x4B, 0x5A, 0x6E))
     } else {
-        p.surface_hover
+        Stroke::NONE
     };
-    visuals.widgets.hovered.bg_stroke = Stroke::NONE;
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
 
@@ -204,13 +205,13 @@ pub fn apply_settings_visuals(ctx: &Context, theme: UiTheme) {
             bar_inner_margin: 4.0,
             bar_outer_margin: 2.0,
             floating_allocated_width: 0.0,
-            foreground_color: false,
+            foreground_color: true,
             dormant_background_opacity: 0.0,
             active_background_opacity: 0.0,
             interact_background_opacity: 0.0,
-            dormant_handle_opacity: if p.is_light { 0.28 } else { 0.16 },
-            active_handle_opacity: if p.is_light { 0.50 } else { 0.36 },
-            interact_handle_opacity: if p.is_light { 0.70 } else { 0.56 },
+            dormant_handle_opacity: if p.is_light { 0.34 } else { 0.16 },
+            active_handle_opacity: if p.is_light { 0.56 } else { 0.36 },
+            interact_handle_opacity: if p.is_light { 0.78 } else { 0.56 },
         };
     });
 }

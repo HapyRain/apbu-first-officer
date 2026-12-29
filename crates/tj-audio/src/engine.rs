@@ -4,17 +4,19 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{after, bounded, never, select, Receiver, Sender, TryRecvError};
+use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
 use tj_core::{icon_for_clip, ClipId, EarconKind, Priority, VoicePackId, VoiceRequest};
 
 use crate::earcon_synth::earcon_lead_in_ms;
 use crate::pack_loader::{
-    load_earcons, CachedVariant, LoadedEarcons, LoadedVoicePack, PcmClip, VoicePackLoader,
+    decode_audio_arc_to_pcm, load_earcons, CachedVariant, LoadedEarcons, LoadedVoicePack, PcmClip,
+    VoicePackLoader,
 };
 use crate::queue::{should_preempt, PreemptAction, PriorityAudioQueue, VariantSelector};
 use crate::types::{
     perceptual_gain, AudioCommand, AudioConfig, AudioDeviceState, AudioStatus, NowPlaying,
-    VoiceOutput,
+    OutputDeviceInfo, VoiceOutput,
 };
 use crate::wasapi_watch::{DeviceEvent, WasapiWatcher};
 
@@ -25,6 +27,13 @@ const PACK_LOAD_CAP: usize = 4;
 const DEVICE_DEBOUNCE: Duration = Duration::from_millis(250);
 const SPEAKING_POLL_INTERVAL: Duration = Duration::from_millis(15);
 const LAZY_RECONNECT_COOLDOWN: Duration = Duration::from_secs(5);
+const MIC_RETRY_BACKOFF: [Duration; 4] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+];
+const CRITICAL_CMD_SEND_TIMEOUT: Duration = Duration::from_millis(25);
 const EARCON_GAIN_RATIO: f32 = 0.42;
 
 type PackLoadResult = (u64, Result<Arc<LoadedVoicePack>, String>);
@@ -39,6 +48,69 @@ fn sanitize_volume(volume: f32) -> f32 {
     } else {
         0.85
     }
+}
+
+/// Returns `(play_local, play_mic)` routing flags; local mute and public mic broadcast are independent.
+pub const fn should_route_audio(local_muted: bool, mic_enabled: bool) -> (bool, bool) {
+    (!local_muted, mic_enabled)
+}
+
+/// Heuristic identifying virtual audio cable / software mixer playback endpoints.
+pub fn is_virtual_device_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("cable")
+        || lower.contains("virtual")
+        || lower.contains("vb-audio")
+        || lower.contains("voicemeeter")
+        || lower.contains("sonar")
+        || lower.contains("blackhole")
+}
+
+/// Guards against routing public mic broadcast back into the current default playback device.
+pub fn matches_default_device(target: &str, default_name: Option<&str>) -> bool {
+    let t = target.trim();
+    if t.is_empty() {
+        return false;
+    }
+    default_name
+        .map(str::trim)
+        .is_some_and(|d| !d.is_empty() && d.eq_ignore_ascii_case(t))
+}
+
+/// Enumerates system playback endpoints (virtual cables sorted first, then default, then name).
+pub fn enumerate_output_devices() -> Vec<OutputDeviceInfo> {
+    let host = rodio::cpal::default_host();
+    let default_name = host
+        .default_output_device()
+        .and_then(|d| d.name().ok())
+        .map(|s| s.trim().to_string());
+    let Ok(devices) = host.output_devices() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for dev in devices {
+        let Ok(raw_name) = dev.name() else {
+            continue;
+        };
+        let name = raw_name.trim().to_string();
+        if name.is_empty() || out.iter().any(|e: &OutputDeviceInfo| e.name.eq_ignore_ascii_case(&name)) {
+            continue;
+        }
+        let is_default = matches_default_device(&name, default_name.as_deref());
+        let is_virtual_hint = is_virtual_device_name(&name);
+        out.push(OutputDeviceInfo {
+            name,
+            is_default,
+            is_virtual_hint,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.is_virtual_hint
+            .cmp(&a.is_virtual_hint)
+            .then_with(|| a.is_default.cmp(&b.is_default))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    out
 }
 
 /// Live dual-`Sink` `rodio` 0.21 voice engine running on a dedicated `T3 Audio` thread.
@@ -94,7 +166,18 @@ impl VoiceOutput for RodioVoiceOutput {
     }
 
     fn send_command(&self, cmd: AudioCommand) {
-        if let Err(err) = self.cmd_tx.try_send(cmd) {
+        let is_critical = matches!(
+            cmd,
+            AudioCommand::SetMicBroadcastEnabled(_)
+                | AudioCommand::SetMicBroadcastDevice(_)
+                | AudioCommand::SetMuted(_)
+                | AudioCommand::SwitchPack(_)
+        );
+        if is_critical {
+            if let Err(err) = self.cmd_tx.send_timeout(cmd, CRITICAL_CMD_SEND_TIMEOUT) {
+                tracing::warn!(%err, "audio control command channel full or closed; dropping command");
+            }
+        } else if let Err(err) = self.cmd_tx.try_send(cmd) {
             tracing::warn!(%err, "audio command channel full; dropping command");
         }
     }
@@ -141,23 +224,37 @@ struct AudioBackend {
     voice_sink: Sink,
 }
 
-enum VoiceSource {
+#[derive(Clone)]
+enum VoicePayload {
     Pcm(PcmClip),
-    Ogg(Decoder<Cursor<Arc<[u8]>>>),
+    OggBytes(Arc<[u8]>),
 }
 
-/// A validated, ready-to-play voice clip plus the duration used for caption lifetime tracking.
+/// A validated, ready-to-play voice clip that can feed both local and virtual-mic sinks cleanly.
+#[derive(Clone)]
 struct PreparedVoice {
-    source: VoiceSource,
+    payload: VoicePayload,
     duration: Duration,
 }
 
-fn prepare_voice(variant: &CachedVariant) -> Option<PreparedVoice> {
+fn prepare_voice(variant: &CachedVariant, decode_once_to_pcm: bool) -> Option<PreparedVoice> {
     match variant {
         CachedVariant::Pcm(pcm) => Some(PreparedVoice {
             duration: pcm.duration(),
-            source: VoiceSource::Pcm(pcm.clone()),
+            payload: VoicePayload::Pcm(pcm.clone()),
         }),
+        CachedVariant::CompressedOgg(bytes) if decode_once_to_pcm => {
+            match decode_audio_arc_to_pcm(Arc::clone(bytes)) {
+                Ok(pcm) => Some(PreparedVoice {
+                    duration: pcm.duration(),
+                    payload: VoicePayload::Pcm(pcm),
+                }),
+                Err(err) => {
+                    tracing::warn!(%err, "failed to decode compressed voice clip for dual output");
+                    None
+                }
+            }
+        }
         CachedVariant::CompressedOgg(bytes) => match Decoder::new(Cursor::new(Arc::clone(bytes))) {
             Ok(decoder) => {
                 // Exact Vorbis duration when the container exposes it; otherwise a conservative
@@ -166,13 +263,35 @@ fn prepare_voice(variant: &CachedVariant) -> Option<PreparedVoice> {
                     Duration::from_secs_f32((bytes.len() as f32 / 16_000.0).clamp(1.0, 12.0))
                 });
                 Some(PreparedVoice {
-                    source: VoiceSource::Ogg(decoder),
+                    payload: VoicePayload::OggBytes(Arc::clone(bytes)),
                     duration,
                 })
             }
             Err(err) => {
                 tracing::warn!(%err, "failed to decode compressed voice clip");
                 None
+            }
+        },
+    }
+}
+
+fn append_payload_to_sink(sink: &Sink, payload: &VoicePayload) -> bool {
+    sink.clear();
+    match payload {
+        VoicePayload::Pcm(pcm) => {
+            sink.append(pcm.to_samples_buffer());
+            sink.play();
+            true
+        }
+        VoicePayload::OggBytes(bytes) => match Decoder::new(Cursor::new(Arc::clone(bytes))) {
+            Ok(decoder) => {
+                sink.append(decoder);
+                sink.play();
+                true
+            }
+            Err(err) => {
+                tracing::warn!(%err, "failed to re-decode compressed voice clip for playback");
+                false
             }
         },
     }
@@ -236,6 +355,9 @@ enum PlaybackState {
         caption: Arc<str>,
         pending_voice: PreparedVoice,
         deadline: Instant,
+        play_local: bool,
+        play_mic: bool,
+        allow_mic: bool,
     },
     Speaking {
         priority: Priority,
@@ -251,6 +373,11 @@ struct AudioEngine {
     // Declared above `backend` so panic unwind stops the COM watcher before dropping OutputStream.
     watcher: Option<WasapiWatcher>,
     backend: Option<AudioBackend>,
+    mic_backend: Option<AudioBackend>,
+    mic_enabled: bool,
+    mic_device_name: Option<String>,
+    mic_volume: f32,
+    mic_device_state: AudioDeviceState,
     queue: PriorityAudioQueue,
     variants: VariantSelector,
     playback: PlaybackState,
@@ -265,7 +392,10 @@ struct AudioEngine {
     now_playing: Option<NowPlaying>,
     playback_seq: u64,
     pending_rebuild_at: Option<Instant>,
+    pending_mic_rebuild_at: Option<Instant>,
     last_reconnect_attempt: Option<Instant>,
+    last_mic_retry_attempt: Option<Instant>,
+    mic_retry_streak: u8,
     status: Arc<Mutex<AudioStatus>>,
     voice_rx: Receiver<VoiceRequest>,
     cmd_rx: Receiver<AudioCommand>,
@@ -301,6 +431,16 @@ impl AudioEngine {
             active_pack: None,
             watcher,
             backend: None,
+            mic_backend: None,
+            mic_enabled: false, // ALWAYS boots disabled to avoid leaking audio into open mics.
+            mic_device_name: config
+                .mic_broadcast_device
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            mic_volume: sanitize_volume(config.mic_broadcast_volume),
+            mic_device_state: AudioDeviceState::Unavailable {
+                reason: Arc::from("disabled"),
+            },
             queue: PriorityAudioQueue::new(),
             variants: VariantSelector::new(),
             playback: PlaybackState::Idle,
@@ -315,7 +455,10 @@ impl AudioEngine {
             now_playing: None,
             playback_seq: 0,
             pending_rebuild_at: None,
+            pending_mic_rebuild_at: None,
             last_reconnect_attempt: None,
+            last_mic_retry_attempt: None,
+            mic_retry_streak: 0,
             status,
             voice_rx,
             cmd_rx,
@@ -367,7 +510,10 @@ impl AudioEngine {
                 }
                 recv(self.device_rx) -> msg => {
                     match msg {
-                        Ok(_) => self.schedule_device_rebuild(),
+                        Ok(DeviceEvent::DefaultChanged { .. }) => self.schedule_device_rebuild(),
+                        Ok(DeviceEvent::RenderEndpointChanged { .. }) => {
+                            self.schedule_mic_device_rebuild();
+                        }
                         Err(_) => self.device_rx = never(),
                     }
                 }
@@ -392,6 +538,7 @@ impl AudioEngine {
         }
         self.clear_sinks();
         self.backend = None;
+        self.mic_backend = None;
     }
 
     fn next_wait_timeout(&self) -> Option<Duration> {
@@ -407,6 +554,23 @@ impl AudioEngine {
         if let Some(rebuild_at) = self.pending_rebuild_at {
             consider(rebuild_at.saturating_duration_since(now));
         }
+        if let Some(mic_rebuild_at) = self.pending_mic_rebuild_at {
+            consider(mic_rebuild_at.saturating_duration_since(now));
+        }
+        let (play_local, play_mic) = should_route_audio(self.muted, self.mic_enabled);
+        if !self.queue.is_empty() && play_local && self.backend.is_none() {
+            let next_local = self
+                .last_reconnect_attempt
+                .map_or(now, |t| t + LAZY_RECONNECT_COOLDOWN);
+            consider(next_local.saturating_duration_since(now));
+        }
+        if self.is_mic_retry_eligible() {
+            let next_try = self
+                .last_mic_retry_attempt
+                .map_or(now, |t| t + self.mic_retry_interval());
+            consider(next_try.saturating_duration_since(now));
+        }
+        let _ = play_mic;
 
         match &self.playback {
             PlaybackState::Idle => {}
@@ -428,22 +592,49 @@ impl AudioEngine {
                 self.rebuild_output_backend();
             }
         }
+        if let Some(mic_rebuild_at) = self.pending_mic_rebuild_at {
+            if now >= mic_rebuild_at {
+                self.pending_mic_rebuild_at = None;
+                self.refresh_mic_backend_if_needed();
+            }
+        } else if self.is_mic_retry_eligible()
+            && self
+                .last_mic_retry_attempt
+                .is_none_or(|t| now.saturating_duration_since(t) >= self.mic_retry_interval())
+        {
+            self.rebuild_mic_backend();
+        }
 
-        let voice_sink_empty = self
-            .backend
-            .as_ref()
-            .is_none_or(|b| b.voice_sink.empty());
-        match classify_tick(&self.playback, now, self.backend.is_some(), voice_sink_empty) {
+        let (play_local, play_mic) = should_route_audio(self.muted, self.mic_enabled);
+        let backend_present = (play_local && self.backend.is_some())
+            || (play_mic && self.mic_backend.is_some());
+        let local_empty = !play_local
+            || self
+                .backend
+                .as_ref()
+                .is_none_or(|b| b.voice_sink.empty());
+        let mic_empty = !play_mic
+            || self
+                .mic_backend
+                .as_ref()
+                .is_none_or(|b| b.voice_sink.empty());
+        match classify_tick(&self.playback, now, backend_present, local_empty && mic_empty) {
             TickPhase::Stay => {}
             TickPhase::StartVoice { priority, clip_id } => {
                 if let PlaybackState::EarconLeadIn {
                     caption,
                     pending_voice,
+                    play_local,
+                    play_mic,
                     ..
                 } = std::mem::replace(&mut self.playback, PlaybackState::Idle)
                 {
+                    let (allow_local, allow_mic) =
+                        should_route_audio(self.muted, self.mic_enabled);
+                    let target_local = play_local && allow_local;
+                    let target_mic = play_mic && allow_mic;
                     let duration = pending_voice.duration;
-                    if self.play_prepared_voice(pending_voice) {
+                    if self.play_prepared_voice_targets(pending_voice, target_local, target_mic) {
                         self.begin_now_playing(clip_id, priority, caption, duration, now);
                         self.playback = PlaybackState::Speaking {
                             priority,
@@ -458,10 +649,15 @@ impl AudioEngine {
                 self.now_playing = None;
             }
             TickPhase::WatchdogTimeout => {
-                tracing::warn!("voice playback watchdog timed out; rebuilding audio backend");
+                tracing::warn!(play_local, play_mic, "voice playback watchdog timed out; rebuilding active audio backend(s)");
                 self.playback = PlaybackState::Idle;
                 self.now_playing = None;
-                self.rebuild_output_backend();
+                if play_local && self.backend.is_some() {
+                    self.rebuild_output_backend();
+                }
+                if play_mic && self.mic_backend.is_some() {
+                    self.rebuild_mic_backend();
+                }
             }
         }
 
@@ -470,15 +666,82 @@ impl AudioEngine {
         self.publish_status();
     }
 
+    fn mic_retry_interval(&self) -> Duration {
+        let idx = (self.mic_retry_streak as usize).min(MIC_RETRY_BACKOFF.len() - 1);
+        MIC_RETRY_BACKOFF[idx]
+    }
+
+    fn is_mic_retry_eligible(&self) -> bool {
+        if !self.mic_enabled || self.mic_backend.is_some() || self.mic_device_name.is_none() {
+            return false;
+        }
+        !matches!(
+            &self.mic_device_state,
+            AudioDeviceState::Unavailable { reason } if reason.as_ref() == "same_as_default"
+        )
+    }
+
+    fn refresh_mic_backend_if_needed(&mut self) {
+        if !self.mic_enabled {
+            return;
+        }
+        if self.mic_backend.is_none() {
+            self.rebuild_mic_backend();
+            return;
+        }
+        // Only tear down a healthy active mic stream if enumeration succeeds and confirms the
+        // endpoint truly vanished, or if it now collides with the default playback device.
+        let Some(target) = self.mic_device_name.as_deref() else {
+            self.rebuild_mic_backend();
+            return;
+        };
+        let host = rodio::cpal::default_host();
+        let default_name = host
+            .default_output_device()
+            .and_then(|d| d.name().ok())
+            .map(|s| s.trim().to_string());
+        let matches_default = matches_default_device(target, default_name.as_deref());
+        let missing = match host.output_devices() {
+            Ok(iter) => !iter.into_iter().any(|d| {
+                d.name()
+                    .ok()
+                    .is_some_and(|n| n.trim().eq_ignore_ascii_case(target))
+            }),
+            Err(err) => {
+                tracing::debug!(%err, "transient output_devices enumeration error; keeping active mic stream");
+                false
+            }
+        };
+        if matches_default || missing {
+            self.rebuild_mic_backend();
+        }
+    }
+
     fn drain_idle_queue(&mut self, now: Instant) {
         // Never dispatch queued requests while the initial pack is absent or a cross-language
         // switch is still loading (prevents playing old-language audio or dropping cold-start alerts).
         if self.active_pack.is_none() || self.has_cross_lang_load_pending() {
             return;
         }
+        let (play_local, play_mic) = should_route_audio(self.muted, self.mic_enabled);
+        if !play_local && !play_mic {
+            return;
+        }
+        // Always allow local backend self-healing on its 5 s cooldown even while public mic is healthy.
+        if play_local && self.backend.is_none() {
+            self.ensure_backend_for_important_audio();
+        }
+        if play_mic && self.mic_backend.is_none() {
+            self.ensure_mic_backend_with_backoff();
+        }
+        let has_ready_target =
+            (play_local && self.backend.is_some()) || (play_mic && self.mic_backend.is_some());
+        if !has_ready_target {
+            return;
+        }
         // Loop so a missing/corrupt clip at the head never stalls subsequent valid requests.
         let mut attempts = 0usize;
-        while matches!(self.playback, PlaybackState::Idle) && !self.muted && attempts < 16 {
+        while matches!(self.playback, PlaybackState::Idle) && attempts < 16 {
             let Some(next_req) = self.queue.pop_next_valid(now) else {
                 break;
             };
@@ -489,14 +752,39 @@ impl AudioEngine {
 
     fn schedule_device_rebuild(&mut self) {
         self.pending_rebuild_at = Some(Instant::now() + DEVICE_DEBOUNCE);
-        tracing::debug!("WASAPI device change scheduled with 250ms debounce");
+        tracing::debug!("WASAPI default device change scheduled with 250ms debounce");
+    }
+
+    fn schedule_mic_device_rebuild(&mut self) {
+        if !self.mic_enabled {
+            return;
+        }
+        self.mic_retry_streak = 0;
+        self.pending_mic_rebuild_at = Some(Instant::now() + DEVICE_DEBOUNCE);
+        tracing::debug!("WASAPI render endpoint change scheduled for virtual-mic check");
+    }
+
+    fn ensure_mic_backend_with_backoff(&mut self) {
+        if !self.is_mic_retry_eligible() {
+            return;
+        }
+        let allow_retry = self
+            .last_mic_retry_attempt
+            .is_none_or(|t| t.elapsed() >= self.mic_retry_interval());
+        if allow_retry {
+            self.rebuild_mic_backend();
+        }
     }
 
     fn rebuild_output_backend(&mut self) {
-        // Drop old sinks/stream completely before opening the new default endpoint.
+        // Drop old local sinks/stream completely before opening the new default endpoint.
+        // Only reset playback state if no healthy public-mic stream is still actively playing.
         self.backend = None;
-        self.playback = PlaybackState::Idle;
-        self.now_playing = None;
+        let mic_still_live = self.mic_enabled && self.mic_backend.is_some();
+        if !mic_still_live {
+            self.playback = PlaybackState::Idle;
+            self.now_playing = None;
+        }
         self.last_reconnect_attempt = Some(Instant::now());
 
         let new_state = match OutputStreamBuilder::open_default_stream() {
@@ -529,6 +817,86 @@ impl AudioEngine {
 
         let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
         st.device_state = new_state;
+        drop(st);
+
+        if self.mic_enabled {
+            // Do not cut an active healthy virtual-mic stream on unrelated default-device changes;
+            // only rebuild if it is currently unavailable or now collides with the new default output.
+            self.refresh_mic_backend_if_needed();
+        }
+    }
+
+    fn rebuild_mic_backend(&mut self) {
+        self.last_mic_retry_attempt = Some(Instant::now());
+        self.mic_backend = None;
+        if !self.mic_enabled {
+            self.mic_device_state = AudioDeviceState::Unavailable {
+                reason: Arc::from("disabled"),
+            };
+            return;
+        }
+        let Some(target) = self.mic_device_name.as_deref() else {
+            self.mic_device_state = AudioDeviceState::Unavailable {
+                reason: Arc::from("no_device_selected"),
+            };
+            return;
+        };
+
+        let host = rodio::cpal::default_host();
+        let default_name = host
+            .default_output_device()
+            .and_then(|d| d.name().ok())
+            .map(|s| s.trim().to_string());
+        if matches_default_device(target, default_name.as_deref()) {
+            tracing::warn!(device = target, "refusing mic broadcast to current default output device");
+            self.mic_device_state = AudioDeviceState::Unavailable {
+                reason: Arc::from("same_as_default"),
+            };
+            return;
+        }
+
+        let matched = host.output_devices().ok().and_then(|iter| {
+            iter.into_iter().find(|d| {
+                d.name()
+                    .ok()
+                    .is_some_and(|n| n.trim().eq_ignore_ascii_case(target))
+            })
+        });
+        let Some(device) = matched else {
+            tracing::warn!(device = target, "configured virtual mic output device not found");
+            self.mic_device_state = AudioDeviceState::Unavailable {
+                reason: Arc::from("device_not_found"),
+            };
+            return;
+        };
+
+        match OutputStreamBuilder::from_device(device).and_then(|b| b.open_stream()) {
+            Ok(mut stream) => {
+                stream.log_on_drop(false);
+                let earcon_sink = Sink::connect_new(stream.mixer());
+                let voice_sink = Sink::connect_new(stream.mixer());
+                let gain = perceptual_gain(self.mic_volume);
+                earcon_sink.set_volume(gain * EARCON_GAIN_RATIO);
+                voice_sink.set_volume(gain);
+                self.mic_backend = Some(AudioBackend {
+                    _stream: stream,
+                    earcon_sink,
+                    voice_sink,
+                });
+                tracing::info!(device = target, "virtual mic broadcast output stream ready");
+                self.mic_retry_streak = 0;
+                self.mic_device_state = AudioDeviceState::Ready {
+                    device_name: Arc::from(target),
+                };
+            }
+            Err(err) => {
+                tracing::warn!(%err, device = target, "failed to open virtual mic output device");
+                self.mic_retry_streak = self.mic_retry_streak.saturating_add(1);
+                self.mic_device_state = AudioDeviceState::Unavailable {
+                    reason: Arc::from(err.to_string()),
+                };
+            }
+        }
     }
 
     fn apply_volume(&self) {
@@ -539,12 +907,32 @@ impl AudioEngine {
         }
     }
 
+    fn apply_mic_volume(&self) {
+        if let Some(backend) = &self.mic_backend {
+            let gain = perceptual_gain(self.mic_volume);
+            backend.earcon_sink.set_volume(gain * EARCON_GAIN_RATIO);
+            backend.voice_sink.set_volume(gain);
+        }
+    }
+
     /// Always clear+play instead of `Sink::stop()` (which permanently terminates a `rodio::Sink`).
-    fn clear_sinks(&mut self) {
+    fn clear_local_sinks(&mut self) {
         if let Some(backend) = &self.backend {
             backend.earcon_sink.clear();
             backend.voice_sink.clear();
         }
+    }
+
+    fn clear_mic_sinks(&mut self) {
+        if let Some(backend) = &self.mic_backend {
+            backend.earcon_sink.clear();
+            backend.voice_sink.clear();
+        }
+    }
+
+    fn clear_sinks(&mut self) {
+        self.clear_local_sinks();
+        self.clear_mic_sinks();
         self.playback = PlaybackState::Idle;
         self.now_playing = None;
     }
@@ -631,9 +1019,66 @@ impl AudioEngine {
             AudioCommand::SetMuted(muted) => {
                 self.muted = muted;
                 if muted {
-                    self.queue.clear_all();
-                    self.clear_sinks();
+                    // Only silence local speakers; keep queue & mic output alive when public mic is ON.
+                    self.clear_local_sinks();
+                    if !self.mic_enabled {
+                        self.queue.clear_all();
+                        self.playback = PlaybackState::Idle;
+                        self.now_playing = None;
+                    }
                 }
+            }
+            AudioCommand::SetMicBroadcastEnabled(enabled) => {
+                self.mic_enabled = enabled;
+                if enabled {
+                    self.rebuild_mic_backend();
+                    // If a live announcement is still inside its earcon lead-in, opt it into mic
+                    // output immediately (settings auditions have allow_mic=false and stay local).
+                    if self.mic_backend.is_some() {
+                        if let PlaybackState::EarconLeadIn {
+                            play_mic,
+                            allow_mic: true,
+                            ..
+                        } = &mut self.playback
+                        {
+                            *play_mic = true;
+                        }
+                    }
+                } else {
+                    // Hard instant cut on the virtual mic without disturbing local playback.
+                    self.pending_mic_rebuild_at = None;
+                    self.clear_mic_sinks();
+                    self.mic_backend = None;
+                    self.mic_device_state = AudioDeviceState::Unavailable {
+                        reason: Arc::from("disabled"),
+                    };
+                    if self.muted {
+                        self.queue.clear_all();
+                        self.playback = PlaybackState::Idle;
+                        self.now_playing = None;
+                    }
+                }
+            }
+            AudioCommand::SetMicBroadcastDevice(device) => {
+                let normalized = device
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                // Also retry when the user re-selects the same device or clicks Refresh while failed.
+                if normalized != self.mic_device_name
+                    || (self.mic_enabled && self.mic_backend.is_none())
+                {
+                    self.mic_device_name = normalized;
+                    if self.mic_enabled {
+                        self.rebuild_mic_backend();
+                    }
+                }
+            }
+            AudioCommand::SetMicBroadcastVolume(vol) => {
+                if !vol.is_finite() {
+                    return;
+                }
+                self.mic_volume = vol.clamp(0.0, 1.0);
+                self.apply_mic_volume();
             }
             AudioCommand::SwitchPack(pack) => {
                 // Deduplicate repeated SwitchPack requests while the same pack is already loading.
@@ -687,6 +1132,12 @@ impl AudioEngine {
             AudioCommand::ForceReconnectDevice => {
                 self.rebuild_output_backend();
             }
+            AudioCommand::ForceReconnectMic => {
+                self.mic_retry_streak = 0;
+                if self.mic_enabled {
+                    self.rebuild_mic_backend();
+                }
+            }
             AudioCommand::Shutdown => {
                 self.running = false;
             }
@@ -706,7 +1157,7 @@ impl AudioEngine {
             .and_then(|p| p.get_variant(clip, 0).cloned())
             .or_else(|| self.loader.load_single_clip_variant(pack, clip, 0));
 
-        let Some(prepared) = variant.as_ref().and_then(prepare_voice) else {
+        let Some(prepared) = variant.as_ref().and_then(|v| prepare_voice(v, false)) else {
             tracing::warn!(
                 pack = pack.as_str(),
                 clip = clip.as_str(),
@@ -728,24 +1179,25 @@ impl AudioEngine {
         } else {
             policy.default_caption
         };
-        self.start_playback(
+        self.start_playback_inner(
             policy.priority,
             clip,
             Arc::from(caption),
             prepared,
             Instant::now(),
+            true,  // play_local
+            false, // play_mic (never blast settings auditions into a public mic!)
+            false, // allow_mic
         );
     }
 
     fn handle_voice_request(&mut self, req: VoiceRequest) {
-        if self.muted {
+        if self.muted && !self.mic_enabled {
             return;
         }
 
         let now = Instant::now();
-        if matches!(req.clip_id, ClipId::Crashed | ClipId::DitchedWater) {
-            self.queue.clear_all();
-        }
+        let is_terminal = matches!(req.clip_id, ClipId::Crashed | ClipId::DitchedWater);
 
         // During initial load or a cross-language switch, never decode against a mismatched pack.
         // Queue requests matching the target language (preserving P0/P1 alerts); drop stale ones.
@@ -755,6 +1207,9 @@ impl AudioEngine {
                     .target_pack
                     .is_some_and(|t| is_en_pack(t) == req.language.is_en());
             if matches_target {
+                if is_terminal {
+                    self.queue.clear_all();
+                }
                 self.queue.push(req, now);
             }
             self.publish_status();
@@ -771,14 +1226,23 @@ impl AudioEngine {
 
         match should_preempt(playing, &req) {
             PreemptAction::PlayNow => {
-                self.dispatch_play_now(req, now);
+                if let Some(prepared) = self.resolve_and_prepare(&req) {
+                    if is_terminal {
+                        self.queue.clear_all();
+                    }
+                    let caption: Arc<str> = Arc::from(req.caption);
+                    self.start_playback(req.priority, req.clip_id, caption, prepared, now);
+                }
             }
             PreemptAction::PreemptNow => {
-                // Validate incoming audio and backend availability before interrupting active playback.
-                // Validation + preparation happens BEFORE cutting the current clip so a missing
-                // or corrupt replacement never interrupts an active announcement.
+                // Validate incoming audio and backend availability before clearing queue or
+                // interrupting active playback so a missing/corrupt clip never silences alerts.
                 if let Some(prepared) = self.resolve_and_prepare(&req) {
-                    self.queue.prune_expired(now);
+                    if is_terminal {
+                        self.queue.clear_all();
+                    } else {
+                        self.queue.prune_expired(now);
+                    }
                     self.preempted_total += 1;
                     self.clear_sinks();
                     let caption: Arc<str> = Arc::from(req.caption);
@@ -814,36 +1278,56 @@ impl AudioEngine {
         }
     }
 
-    fn resolve_playable_variant(&mut self, clip_id: ClipId) -> Option<PreparedVoice> {
+    fn resolve_playable_variant(
+        &mut self,
+        clip_id: ClipId,
+        decode_once_to_pcm: bool,
+    ) -> Option<PreparedVoice> {
         let pack = self.active_pack.as_ref()?;
         let count = pack.variant_count(clip_id);
         if count == 0 {
             tracing::debug!(clip = clip_id.as_str(), "no audio variant available for clip");
             return None;
         }
-        let idx = self.variants.next_index(clip_id, count);
-        let variant = pack.get_variant(clip_id, idx)?;
-        prepare_voice(variant)
+        let start_idx = self.variants.next_index(clip_id, count);
+        for offset in 0..count {
+            let idx = (start_idx + offset) % count;
+            if let Some(variant) = pack.get_variant(clip_id, idx) {
+                if let Some(prepared) = prepare_voice(variant, decode_once_to_pcm) {
+                    return Some(prepared);
+                }
+            }
+        }
+        None
     }
 
     fn resolve_and_prepare(&mut self, req: &VoiceRequest) -> Option<PreparedVoice> {
-        let prepared = if !req.spoken_tokens.is_empty() {
-            self.active_pack
-                .as_ref()
-                .and_then(|p| p.concat_tokens(&req.spoken_tokens))
-                .map(|pcm| PreparedVoice {
-                    duration: pcm.duration(),
-                    source: VoiceSource::Pcm(pcm),
-                })
-                .or_else(|| self.resolve_playable_variant(req.clip_id))?
-        } else {
-            self.resolve_playable_variant(req.clip_id)?
-        };
-        if matches!(req.priority, Priority::P0Critical | Priority::P1High) {
+        let (play_local, play_mic) = should_route_audio(self.muted, self.mic_enabled);
+        if play_local && matches!(req.priority, Priority::P0Critical | Priority::P1High) {
             self.ensure_backend_for_important_audio();
         }
-        self.backend.as_ref()?;
-        Some(prepared)
+        if play_mic && self.mic_backend.is_none() {
+            self.ensure_mic_backend_with_backoff();
+        }
+        let local_ready = play_local && self.backend.is_some();
+        let mic_ready = play_mic && self.mic_backend.is_some();
+        if !local_ready && !mic_ready {
+            return None;
+        }
+        let dual_output = local_ready && mic_ready;
+        if !req.spoken_tokens.is_empty() {
+            if let Some(pcm) = self
+                .active_pack
+                .as_ref()
+                .and_then(|p| p.concat_tokens(&req.spoken_tokens))
+            {
+                return Some(PreparedVoice {
+                    duration: pcm.duration(),
+                    payload: VoicePayload::Pcm(pcm),
+                });
+            }
+        }
+        self.resolve_playable_variant(req.clip_id, dual_output)
     }
 
     fn dispatch_play_now(&mut self, req: VoiceRequest, now: Instant) {
@@ -861,19 +1345,49 @@ impl AudioEngine {
         prepared: PreparedVoice,
         now: Instant,
     ) {
-        let Some(backend) = &self.backend else {
+        let (play_local, play_mic) = should_route_audio(self.muted, self.mic_enabled);
+        self.start_playback_inner(
+            priority, clip_id, caption, prepared, now, play_local, play_mic, true,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_playback_inner(
+        &mut self,
+        priority: Priority,
+        clip_id: ClipId,
+        caption: Arc<str>,
+        prepared: PreparedVoice,
+        now: Instant,
+        play_local: bool,
+        play_mic: bool,
+        allow_mic: bool,
+    ) {
+        let local_ok = play_local && self.backend.is_some();
+        let mic_ok = play_mic && self.mic_backend.is_some();
+        if !local_ok && !mic_ok {
             return;
-        };
+        }
         self.now_playing = None;
 
         // Play tiered zero-latency aviation cue (A1 Chime / B2 Alert / C1 Alarm).
         if self.earcon_enabled {
             let earcon = EarconKind::for_priority(priority);
-            backend.earcon_sink.clear();
-            backend
-                .earcon_sink
-                .append(self.earcons.get(earcon).to_samples_buffer());
-            backend.earcon_sink.play();
+            let earcon_pcm = self.earcons.get(earcon);
+            if local_ok {
+                if let Some(backend) = &self.backend {
+                    backend.earcon_sink.clear();
+                    backend.earcon_sink.append(earcon_pcm.to_samples_buffer());
+                    backend.earcon_sink.play();
+                }
+            }
+            if mic_ok {
+                if let Some(backend) = &self.mic_backend {
+                    backend.earcon_sink.clear();
+                    backend.earcon_sink.append(earcon_pcm.to_samples_buffer());
+                    backend.earcon_sink.play();
+                }
+            }
             let deadline = now + Duration::from_millis(earcon_lead_in_ms(earcon));
             self.playback = PlaybackState::EarconLeadIn {
                 priority,
@@ -881,12 +1395,15 @@ impl AudioEngine {
                 caption,
                 pending_voice: prepared,
                 deadline,
+                play_local: local_ok,
+                play_mic: mic_ok,
+                allow_mic,
             };
             return;
         }
 
         let duration = prepared.duration;
-        if self.play_prepared_voice(prepared) {
+        if self.play_prepared_voice_targets(prepared, local_ok, mic_ok) {
             self.begin_now_playing(clip_id, priority, caption, duration, now);
             self.playback = PlaybackState::Speaking {
                 priority,
@@ -896,21 +1413,24 @@ impl AudioEngine {
         }
     }
 
-    fn play_prepared_voice(&self, prepared: PreparedVoice) -> bool {
-        let Some(backend) = &self.backend else {
-            return false;
-        };
-        backend.voice_sink.clear();
-        match prepared.source {
-            VoiceSource::Pcm(pcm) => {
-                backend.voice_sink.append(pcm.to_samples_buffer());
-            }
-            VoiceSource::Ogg(decoder) => {
-                backend.voice_sink.append(decoder);
+    fn play_prepared_voice_targets(
+        &self,
+        prepared: PreparedVoice,
+        play_local: bool,
+        play_mic: bool,
+    ) -> bool {
+        let mut played = false;
+        if play_local {
+            if let Some(backend) = &self.backend {
+                played |= append_payload_to_sink(&backend.voice_sink, &prepared.payload);
             }
         }
-        backend.voice_sink.play();
-        true
+        if play_mic {
+            if let Some(backend) = &self.mic_backend {
+                played |= append_payload_to_sink(&backend.voice_sink, &prepared.payload);
+            }
+        }
+        played
     }
 
     fn publish_status(&self) {
@@ -933,7 +1453,10 @@ impl AudioEngine {
         st.earcon_enabled = self.earcon_enabled;
         st.queued_count = self.queue.len();
         st.dropped_ttl_total = self.queue.dropped_ttl_total();
+        st.dropped_overflow_total = self.queue.dropped_overflow_total();
         st.preempted_total = self.preempted_total;
+        st.mic_broadcast_enabled = self.mic_enabled;
+        st.mic_device_state = self.mic_device_state.clone();
     }
 }
 
@@ -988,6 +1511,7 @@ mod tests {
             missing_clips_count: 0,
             missing_tokens_count: 0,
             token_cache: Mutex::new(Vec::new()),
+            token_cache_bytes: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -1007,6 +1531,13 @@ mod tests {
             active_pack,
             watcher: None,
             backend: None,
+            mic_backend: None,
+            mic_enabled: false,
+            mic_device_name: None,
+            mic_volume: 0.85,
+            mic_device_state: AudioDeviceState::Unavailable {
+                reason: Arc::from("disabled"),
+            },
             queue: PriorityAudioQueue::new(),
             variants: VariantSelector::with_seed(1),
             playback: PlaybackState::Idle,
@@ -1021,7 +1552,10 @@ mod tests {
             now_playing: None,
             playback_seq: 0,
             pending_rebuild_at: None,
+            pending_mic_rebuild_at: None,
             last_reconnect_attempt: Some(Instant::now()),
+            last_mic_retry_attempt: Some(Instant::now()),
+            mic_retry_streak: 0,
             status: Arc::new(Mutex::new(AudioStatus::default())),
             voice_rx,
             cmd_rx,
@@ -1085,6 +1619,44 @@ mod tests {
             }
         ));
         assert_eq!(engine.preempted_total, 0);
+    }
+
+    #[test]
+    fn drain_idle_queue_preserves_requests_when_no_backend_ready() {
+        let mut clips = HashMap::new();
+        clips.insert(ClipId::NavRem50km, vec![CachedVariant::Pcm(dummy_pcm())]);
+        let mut engine = test_engine(Some(dummy_pack(VoicePackId::ProNav, clips)), false);
+        engine.mic_enabled = true;
+        engine.mic_device_name = Some("CABLE Input".to_string());
+        engine.muted = true; // Only mic target desired, and mic_backend is None.
+
+        let now = Instant::now();
+        engine.queue.push(req(ClipId::NavRem50km, Priority::P3Low), now);
+        engine.drain_idle_queue(now);
+        assert_eq!(
+            engine.queue.len(),
+            1,
+            "queued P2/P3 requests must not be popped and dropped while backend is unavailable"
+        );
+    }
+
+    #[test]
+    fn set_mic_device_retries_same_name_when_unavailable() {
+        let mut engine = test_engine(None, false);
+        engine.mic_enabled = true;
+        engine.mic_device_name = Some("Nonexistent Virtual Cable Test Device".to_string());
+        engine.mic_device_state = AudioDeviceState::Unavailable {
+            reason: Arc::from("old_error"),
+        };
+        engine.handle_command(AudioCommand::SetMicBroadcastDevice(Some(
+            "Nonexistent Virtual Cable Test Device".to_string(),
+        )));
+        assert_eq!(
+            engine.mic_device_state,
+            AudioDeviceState::Unavailable {
+                reason: Arc::from("device_not_found"),
+            }
+        );
     }
 
     #[test]
@@ -1165,10 +1737,13 @@ mod tests {
             clip_id: ClipId::GpwsPullUp,
             caption: Arc::from("近地警告 · 立即拉起！"),
             pending_voice: PreparedVoice {
-                source: VoiceSource::Pcm(dummy_pcm()),
+                payload: VoicePayload::Pcm(dummy_pcm()),
                 duration: Duration::from_millis(900),
             },
             deadline,
+            play_local: true,
+            play_mic: false,
+            allow_mic: false,
         };
 
         // EarconLeadIn: stays until the cue's lead-in deadline, then starts the voice.
@@ -1339,8 +1914,9 @@ mod tests {
         eng.handle_pack_loaded(ok_gen, Ok(dummy_pack(VoicePackId::ProNavEn, HashMap::new())));
         assert_eq!(eng.active_pack.as_ref().unwrap().pack_id, VoicePackId::ProNavEn);
         assert_eq!(eng.target_pack, Some(VoicePackId::ProNavEn));
-        // drain_idle_queue popped en_p0_ok immediately (no backend/clip in dummy_pack).
-        assert_eq!(eng.queue.len(), 0);
+        // With no audio backend ready, drain_idle_queue retains the target-language P0 alert
+        // instead of popping and discarding it.
+        assert_eq!(eng.queue.len(), 1);
     }
 
     #[test]
@@ -1350,15 +1926,28 @@ mod tests {
         cold.handle_voice_request(req(ClipId::GpwsPullUp, Priority::P0Critical));
         cold.on_tick(Instant::now());
         assert_eq!(cold.queue.len(), 1);
-        // Once active_pack is loaded, drain_idle_queue advances past unplayable head clips.
-        let pack = dummy_pack(VoicePackId::ProNav, HashMap::new());
+        // Token cache populated via concat_tokens updates total_ram_bytes without locking.
+        let mut tokens = HashMap::new();
+        tokens.insert(
+            tj_core::SpeechToken::new("spd_300"),
+            CachedVariant::Pcm(dummy_pcm()),
+        );
+        let pack = Arc::new(LoadedVoicePack {
+            pack_id: VoicePackId::ProNav,
+            manifest: dummy_pack(VoicePackId::ProNav, HashMap::new()).manifest.clone(),
+            clips: HashMap::new(),
+            tokens,
+            ram_bytes: 0,
+            missing_clips_count: 0,
+            missing_tokens_count: 0,
+            token_cache: Mutex::new(Vec::new()),
+            token_cache_bytes: std::sync::atomic::AtomicUsize::new(0),
+        });
         let base_ram = pack.total_ram_bytes();
-        pack.token_cache
-            .lock()
-            .unwrap()
-            .push((vec![tj_core::SpeechToken::new("spd_300")], dummy_pcm()));
+        assert!(pack.concat_tokens(&[tj_core::SpeechToken::new("spd_300")]).is_some());
         assert!(pack.total_ram_bytes() > base_ram);
 
+        // When no backend is ready, queued requests are preserved instead of discarded.
         let mut eng = test_engine(Some(pack), false);
         eng.queue
             .push(req(ClipId::NavRem50km, Priority::P2Normal), Instant::now());
@@ -1367,8 +1956,50 @@ mod tests {
         eng.drain_idle_queue(Instant::now());
         assert_eq!(
             eng.queue.len(),
-            0,
-            "missing/corrupt head clip must not stall remaining queued requests"
+            2,
+            "queued requests must survive while audio backend is unavailable"
         );
+    }
+
+    #[test]
+    fn mic_broadcast_routing_and_device_guards_are_independent_of_local_mute() {
+        assert_eq!(should_route_audio(false, false), (true, false));
+        assert_eq!(should_route_audio(true, false), (false, false));
+        assert_eq!(should_route_audio(false, true), (true, true));
+        assert_eq!(should_route_audio(true, true), (false, true));
+
+        assert!(is_virtual_device_name("CABLE Input (VB-Audio Virtual Cable)"));
+        assert!(is_virtual_device_name("VoiceMeeter Input (VB-Audio Voicemeeter VAIO)"));
+        assert!(!is_virtual_device_name("Realtek Digital Output"));
+
+        assert!(matches_default_device(
+            "Speakers (Realtek)",
+            Some("speakers (realtek)")
+        ));
+        assert!(!matches_default_device(
+            "CABLE Input",
+            Some("Speakers (Realtek)")
+        ));
+        assert!(!matches_default_device("   ", Some("   ")));
+
+        // Local mute must NOT clear the queue while public mic broadcast is enabled.
+        let mut eng = test_engine(Some(dummy_pack(VoicePackId::ProNav, HashMap::new())), false);
+        eng.mic_enabled = true;
+        eng.queue
+            .push(req(ClipId::NavRem50km, Priority::P2Normal), Instant::now());
+        eng.handle_command(AudioCommand::SetMuted(true));
+        assert!(eng.muted);
+        assert!(eng.mic_enabled);
+        assert_eq!(
+            eng.queue.len(),
+            1,
+            "muting local speakers must keep queued requests for active public mic broadcast"
+        );
+
+        // Turning off mic broadcast while locally muted clears the queue and updates status.
+        eng.handle_command(AudioCommand::SetMicBroadcastEnabled(false));
+        assert!(!eng.mic_enabled);
+        assert_eq!(eng.queue.len(), 0);
+        assert!(!eng.status.lock().unwrap().mic_broadcast_enabled);
     }
 }

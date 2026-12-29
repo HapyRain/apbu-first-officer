@@ -14,7 +14,10 @@ pub use earcon_synth::{
     earcon_file_name, earcon_lead_in_ms, encode_wav_i16, f32_to_i16_pcm, synthesize_earcon_pcm,
     EARCON_SAMPLE_RATE,
 };
-pub use engine::RodioVoiceOutput;
+pub use engine::{
+    enumerate_output_devices, is_virtual_device_name, matches_default_device, should_route_audio,
+    RodioVoiceOutput,
+};
 pub use manifest::{
     effective_char_count, load_manifest, ClipEntry, DoubaoPackConfig, DspConfig, ManifestError,
     PackMeta, TokenEntry, VoicePackManifest, MANIFEST_SCHEMA_VERSION,
@@ -29,6 +32,6 @@ pub use queue::{
 };
 pub use types::{
     perceptual_gain, AudioCommand, AudioConfig, AudioDeviceState, AudioStatus, NowPlaying,
-    VoiceOutput,
+    OutputDeviceInfo, VoiceOutput,
 };
 pub use wasapi_watch::{DeviceEvent, WasapiWatcher};

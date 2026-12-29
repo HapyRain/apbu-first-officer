@@ -67,7 +67,7 @@ pub fn read_entry() -> Option<String> {
             None,
             Some(&mut size_bytes),
         );
-        if query1 != ERROR_SUCCESS || val_type != REG_SZ || size_bytes < 2 {
+        if query1 != ERROR_SUCCESS || val_type != REG_SZ || !(2..=32_768).contains(&size_bytes) {
             let _ = RegCloseKey(hkey);
             return None;
         }
@@ -95,6 +95,12 @@ pub fn read_entry() -> Option<String> {
 
 /// Enables or disables launch-on-startup under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 pub fn set_enabled(enabled: bool) -> Result<()> {
+    // Resolve exe path before opening the Run key so any error returns without leaking HKEY.
+    let exe_cmd = if enabled {
+        Some(format_command_value(&current_exe_canonical()?))
+    } else {
+        None
+    };
     let subkey = to_wide_null(OsStr::new(RUN_KEY_PATH));
     let name = to_wide_null(OsStr::new(VALUE_NAME));
     let mut hkey = HKEY::default();
@@ -129,9 +135,7 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
             anyhow::bail!("registry open/create failed with Win32 error {}", status.0);
         }
 
-        let res = if enabled {
-            let exe = current_exe_canonical()?;
-            let cmd = format_command_value(&exe);
+        let res = if let Some(cmd) = exe_cmd {
             let wide = to_wide_null(OsStr::new(&cmd));
             let bytes = std::slice::from_raw_parts(
                 wide.as_ptr().cast::<u8>(),

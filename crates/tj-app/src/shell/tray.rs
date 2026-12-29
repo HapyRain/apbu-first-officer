@@ -19,6 +19,7 @@ pub enum TrayAction {
     SetVoicePack(VoicePackId),
     SetGuidanceTier(GuidanceTier),
     ToggleMute,
+    ToggleMicBroadcast,
     ExportDiagnostics,
     Quit,
 }
@@ -43,6 +44,7 @@ pub struct TrayController {
     tier_std_item: CheckMenuItem,
     tier_det_item: CheckMenuItem,
     mute_item: CheckMenuItem,
+    mic_broadcast_item: CheckMenuItem,
     export_diag_item: MenuItem,
     export_diag_id: MenuId,
     quit_item: MenuItem,
@@ -101,6 +103,12 @@ impl TrayController {
         let _ = tier_sub.append_items(&[&tier_min_item, &tier_std_item, &tier_det_item]);
 
         let mute_item = CheckMenuItem::new(tr(lang, "静音播报", "Mute Voice"), true, initial_cfg.audio.muted, None);
+        let mic_broadcast_item = CheckMenuItem::new(
+            tr(lang, "公麦播报（虚拟麦）", "Mic Broadcast (Virtual Mic)"),
+            true,
+            false,
+            None,
+        );
         let export_diag_item = MenuItem::new(tr(lang, "导出诊断日志...", "Export Diagnostics..."), true, None);
         let quit_item = MenuItem::new(tr(lang, "退出 APBU First Officer", "Quit APBU First Officer"), true, None);
 
@@ -119,6 +127,7 @@ impl TrayController {
             &pack_sub,
             &tier_sub,
             &mute_item,
+            &mic_broadcast_item,
             &sep3,
             &export_diag_item,
             &quit_item,
@@ -162,6 +171,7 @@ impl TrayController {
             tier_std_item,
             tier_det_item,
             mute_item,
+            mic_broadcast_item,
             export_diag_id: export_diag_item.id().clone(),
             export_diag_item,
             quit_id: quit_item.id().clone(),
@@ -199,6 +209,8 @@ impl TrayController {
             Some(TrayAction::SetGuidanceTier(GuidanceTier::Detailed))
         } else if id == self.mute_item.id() {
             Some(TrayAction::ToggleMute)
+        } else if id == self.mic_broadcast_item.id() {
+            Some(TrayAction::ToggleMicBroadcast)
         } else if *id == self.export_diag_id {
             Some(TrayAction::ExportDiagnostics)
         } else if *id == self.quit_id {
@@ -208,7 +220,7 @@ impl TrayController {
         }
     }
 
-    pub fn sync_config(&self, cfg: &UserConfig, hud_locked: bool) {
+    pub fn sync_config(&self, cfg: &UserConfig, hud_locked: bool, mic_broadcast: bool) {
         let lang = cfg.general.language;
         let lang_changed = self.lang.get() != lang;
         if lang_changed {
@@ -237,6 +249,8 @@ impl TrayController {
                 .set_text(tr(lang, "详细档", "Detailed"));
             self.mute_item
                 .set_text(tr(lang, "静音播报", "Mute Voice"));
+            self.mic_broadcast_item
+                .set_text(tr(lang, "公麦播报（虚拟麦）", "Mic Broadcast (Virtual Mic)"));
             self.export_diag_item
                 .set_text(tr(lang, "导出诊断日志...", "Export Diagnostics..."));
             self.quit_item
@@ -260,6 +274,7 @@ impl TrayController {
         self.tier_det_item
             .set_checked(cfg.audio.tier == GuidanceTier::Detailed);
         self.mute_item.set_checked(cfg.audio.muted);
+        self.mic_broadcast_item.set_checked(mic_broadcast);
         if lang_changed {
             let (attach, role, session, crew_count, phase, muted) =
                 self.last_status.borrow().clone();
@@ -315,8 +330,8 @@ impl TrayController {
                 "APBU First Officer · 权限不足".to_string(),
             ),
             (AttachStatus::AccessDenied { .. }, UiLanguage::EnUs) => (
-                "Status: Admin required — restart game normally".to_string(),
-                "APBU First Officer · Admin denied".to_string(),
+                "Status: Access denied — restart game normally".to_string(),
+                "APBU First Officer · Access denied".to_string(),
             ),
             (AttachStatus::UnsupportedVersion { .. }, UiLanguage::ZhCn) => (
                 "状态：游戏版本暂未适配".to_string(),

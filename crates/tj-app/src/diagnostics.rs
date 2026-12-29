@@ -91,9 +91,10 @@ pub fn init_logging(log_dir: &Path) -> Result<LogGuard> {
 
     let (non_blocking, guard) = tracing_appender::non_blocking(appender);
 
+    // Silence verbose per-packet symphonia demuxer INFO logs during load-time OGG validation.
     let env_filter = EnvFilter::try_from_env("APBU_LOG")
         .or_else(|_| EnvFilter::try_from_default_env())
-        .unwrap_or_else(|_| EnvFilter::new("info"));
+        .unwrap_or_else(|_| EnvFilter::new("info,symphonia_format_ogg=warn"));
 
     let _ = tracing_subscriber::fmt()
         .with_env_filter(env_filter)
@@ -152,7 +153,7 @@ pub fn sanitize_text(input: &str) -> String {
         ("COMPUTERNAME", "<HOST>"),
     ] {
         if let Ok(val) = std::env::var(var) {
-            if val.len() >= 2 {
+            if !val.is_empty() {
                 out = replace_identifier_case_insensitive(&out, &val, placeholder);
             }
         }
@@ -173,7 +174,17 @@ pub fn sanitize_text(input: &str) -> String {
 /// Structured identifier keys (`pid=41572`, `tid=23852`, `base=0x7ff6…`, `chosen_addr=0x…`,
 /// `parent_pid=12`). Matching is on the whole token or a `*_<key>` suffix.
 const SENSITIVE_ID_KEYS: &[&str] = &[
-    "pid", "tid", "hwnd", "handle", "process", "thread", "base", "addr", "ptr",
+    "pid",
+    "tid",
+    "thread_id",
+    "process_id",
+    "hwnd",
+    "handle",
+    "process",
+    "thread",
+    "base",
+    "addr",
+    "ptr",
 ];
 /// Keys that also appear in prose as `<key> <digits>` (e.g. `process 41572 exited`).
 const SPACE_SEPARATED_ID_KEYS: &[&str] = &["pid", "tid", "process", "thread"];
@@ -237,6 +248,10 @@ fn scrub_keyed_ids(input: &str) -> String {
             let token_lower = input[start..token_end].to_ascii_lowercase();
             if prev_ok && is_sensitive_id_key(&token_lower) {
                 let mut j = token_end;
+                // Allow optional closing quote for JSON keys like `"pid": 123`.
+                if bytes.get(j) == Some(&b'"') {
+                    j += 1;
+                }
                 while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                     j += 1;
                 }
@@ -253,9 +268,12 @@ fn scrub_keyed_ids(input: &str) -> String {
                     None
                 };
                 if let Some(vs) = value_start {
-                    if let Some((val_end, replacement)) = scan_id_value(bytes, vs) {
+                    // Allow optional quote wrapping the value (`pid="123"`, `"pid": "123"`).
+                    let quoted_val = matches!(bytes.get(vs), Some(b'"' | b'\''));
+                    let inner_vs = if quoted_val { vs + 1 } else { vs };
+                    if let Some((val_end, replacement)) = scan_id_value(bytes, inner_vs) {
                         out.push_str(&input[start..token_end]);
-                        out.push_str(&input[token_end..vs]);
+                        out.push_str(&input[token_end..inner_vs]);
                         out.push_str(replacement);
                         i = val_end;
                         continue;
@@ -378,10 +396,21 @@ fn scrub_users_dir_segment(input: &str) -> String {
     let mut i = 0usize;
     while i < bytes.len() {
         let rest = &bytes[i..];
-        let matched = if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(br"\users\") {
+        let matched = if rest.len() >= 9 && rest[..9].eq_ignore_ascii_case(br"\\users\\") {
+            Some((9, b'\\'))
+        } else if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(br"\users\") {
             Some((7, b'\\'))
         } else if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(br"/users/") {
             Some((7, b'/'))
+        } else if (i == 0
+            || matches!(
+                bytes[i - 1],
+                b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'=' | b',' | b'(' | b':'
+            ))
+            && rest.len() >= 6
+            && rest[..6].eq_ignore_ascii_case(br"users\")
+        {
+            Some((6, b'\\'))
         } else {
             None
         };
@@ -758,7 +787,7 @@ pub fn build_env_summary(
         vm.diagnostics.voice_requests_emitted
     ));
     s.push_str(&format!(
-        "Audio: device={:?} pack={:?} loading={} pack_error={:?} vol={:.2} muted={} earcon={} queued={} dropped_ttl={} preempted={} ram_kb={} missing={} missing_tokens={}\n",
+        "Audio: device={:?} pack={:?} loading={} pack_error={:?} vol={:.2} muted={} earcon={} mic_enabled={} mic_device={:?} queued={} dropped_ttl={} dropped_overflow={} preempted={} ram_kb={} missing={} missing_tokens={}\n",
         audio.device_state,
         audio.active_pack,
         audio.pack_loading,
@@ -766,8 +795,11 @@ pub fn build_env_summary(
         audio.volume,
         audio.muted,
         audio.earcon_enabled,
+        audio.mic_broadcast_enabled,
+        audio.mic_device_state,
         audio.queued_count,
         audio.dropped_ttl_total,
+        audio.dropped_overflow_total,
         audio.preempted_total,
         audio.cache_ram_bytes / 1024,
         audio.missing_clips_count,
@@ -800,6 +832,30 @@ pub fn build_env_summary(
     sanitize_text(&s)
 }
 
+static EXPORT_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Allocates a shared monotonic generation id for concurrent tray/settings diagnostics exports.
+pub fn begin_diagnostics_export() -> u64 {
+    EXPORT_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+}
+
+/// Returns `true` when `gen` is still the most recently initiated diagnostics export.
+pub fn is_latest_diagnostics_export(gen: u64) -> bool {
+    EXPORT_GEN.load(Ordering::Acquire) == gen
+}
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
 /// Exports a sanitized diagnostics ZIP to Desktop (falling back to `%LOCALAPPDATA%\APBUFirstOfficer\exports`).
 pub fn export_diagnostics_zip(
     paths: &AppPaths,
@@ -815,7 +871,22 @@ pub fn export_diagnostics_zip(
         .map_err(|err| anyhow::anyhow!("failed to create export directory: {}", sanitize_text(&err.to_string())))?;
 
     let (file, zip_path, file_name) = create_unique_export_file(&export_dir)?;
-    let mut zip = zip::ZipWriter::new(file);
+    let tmp_path = zip_path.with_extension("zip.tmp");
+    drop(file);
+    let tmp_file = File::create(&tmp_path).map_err(|err| {
+        let _ = fs::remove_file(&zip_path);
+        anyhow::anyhow!(
+            "failed to create temp diagnostics archive: {}",
+            sanitize_text(&err.to_string())
+        )
+    })?;
+    let mut final_guard = TempFileGuard {
+        path: Some(zip_path.clone()),
+    };
+    let mut tmp_guard = TempFileGuard {
+        path: Some(tmp_path.clone()),
+    };
+    let mut zip = zip::ZipWriter::new(tmp_file);
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
     // 1. system_info.txt
@@ -877,7 +948,11 @@ pub fn export_diagnostics_zip(
         }
     }
 
-    zip.finish().context("failed to finalize diagnostics zip")?;
+    let finished = zip.finish().context("failed to finalize diagnostics zip")?;
+    drop(finished);
+    fs::rename(&tmp_path, &zip_path).context("failed to move completed diagnostics zip into place")?;
+    tmp_guard.path = None;
+    final_guard.path = None;
     tracing::info!(file = %file_name, "exported diagnostics zip");
     Ok(zip_path)
 }
