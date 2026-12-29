@@ -4,6 +4,8 @@
 
 **v0.2.1** · **MIT License** · Rust 桌面飞行导航副驾
 
+![APBU First Officer Hero Banner](docs/images/banner.jpg)
+
 > **实机演示（Bilibili）**：[点击观看实机演示（BV1Kt1ZzuERM）](https://www.bilibili.com/video/BV1Kt1ZzuERM)
 > *注：视频录制于 **v0.1.1**；当前 **v0.2.1** 已在此基础上支持完整**中英双语界面、航空缩写 HUD 与单一专业英文语音包（`pro_nav_en`）**，并升级为自然整句 `km/h` 播报与起飞机场/难度简报。*
 
@@ -17,6 +19,10 @@
 
 ## 功能亮点
 
+![HUD 与航线前瞻导航概念图](docs/images/hud_lookahead.jpg)
+
+*概念示意图：顶部透明悬浮条与航线前瞻（山脊爬升引导 / 雷暴云绕飞）。*
+
 - **玻璃座舱悬浮条（HUD）**：固定贴合游戏顶部、锁定态点击穿透；支持中文与航空标准英文缩写（`DOOR` / `BELT` / `GEAR` / `FLAP` / `AP`、`FU` / `HL`、`CRZ` / `APP` / `TURB` / `STRM` 等），展示角色信标、里程 / `ETA` / `HDG` 航向、登机未系带提醒、威胁雷达方位与逼近速率、三段流水转向箭头与中心偏距尺、天气微徽章、高度 / 时速（`km/h`）/ 升降率（`m/s`）、油量与机身双细条、5 项检查单状态灯，以及带实时声波律动的字幕胶囊。
 - **车机级前瞻导航与自然整句播报**：
   - 起飞阶段自动播报目的机场官方名与主要航线难度（覆盖全部 7 座官方机场，如 `嘿哈国际机场` / `Yeehaw Intl`）；提前播报前方航路弯道、山脊爬升建议、雷暴 / 结冰 / 湍流 / 气穴区、巡航 `km/h` 定时报速（`10 km/h` 档位）与偏快偏慢提醒，以及进近前减速 / 下降 / 夜航 / 高危简报。
@@ -28,6 +34,10 @@
   - **快捷键与常规**：立体键帽录制与真实冲突提示、界面/语音语言切换（侧边栏底部也提供 `中文 | EN` 快捷切换）、开机自启与重看引导。
   - **关于**：应用 ID（`APBUFirstOfficer.App`）、作者（`HapyRain`）、开源协议及**当前 EXE 完整 SHA-256 指纹**一键复制。
 - **分级原创航空提示音**（48 kHz 纯 Rust 合成，零前导延迟，播完即止）：
+
+![三套离线语音包概念图](docs/images/voice_packs.jpg)
+
+*概念示意图：三套离线语音包——专业中文导航（`pro_nav`）、搞怪副驾（`meme_copilot`）、专业英文导航（`pro_nav_en`）。*
 
 | 级别 | 文件 | 风格 | 适用范围 |
 |---|---|---|---|
@@ -90,6 +100,7 @@ apbu-first-officer/
 │  ├─ tj-app/                  # 桌面覆盖层 HUD、设置窗、新手引导、托盘/热键、诊断脱敏
 │  └─ tj-voicegen/             # 开发者离线语音包构建 CLI（仅开发端依赖 tokio/reqwest）
 ├─ assets/                     # 原创提示音、图标与语音包 manifest（不含合成 .ogg）
+├─ docs/images/                # README 宣传概念图（不随发布包分发）
 ├─ logs/                       # 4 份黄金回放测试样本（cargo test 依赖）
 ├─ packaging/                  # 打包脚本、Inno Setup 脚本与简体中文语言文件、图标生成器与 exe manifest
 ├─ .github/workflows/ci.yml    # Windows CI：cargo test + clippy -D warnings

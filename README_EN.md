@@ -4,6 +4,8 @@
 
 **v0.2.1** · **MIT License** · Rust desktop flight navigation copilot
 
+![APBU First Officer Hero Banner](docs/images/banner.jpg)
+
 > **Live Demo (Bilibili)**: [Watch gameplay demo (BV1Kt1ZzuERM)](https://www.bilibili.com/video/BV1Kt1ZzuERM)
 > *Note: This demo video was recorded on **v0.1.1**. The current **v0.2.1** release now includes full **English & Chinese UI localization, aviation-abbreviation HUD, and a professional English voice pack (`pro_nav_en`)**, alongside natural whole-sentence `km/h` callouts and takeoff airport/difficulty briefings.*
 
@@ -17,6 +19,10 @@
 
 ## Highlights
 
+![HUD & Route Lookahead Concept Illustration](docs/images/hud_lookahead.jpg)
+
+*Concept illustration: translucent floating HUD overlay and route lookahead (ridge climb / storm avoidance).*
+
 - **Glass-Cockpit Mini HUD**: Anchors cleanly near the top of the game window and stays click-through when locked. Supports both Chinese and standard aviation English abbreviations (`DOOR` / `BELT` / `GEAR` / `FLAP` / `AP`, `FU` / `HL`, `CRZ` / `APP` / `TURB` / `STRM`, etc.), showing role beacon, distance / `ETA` / `HDG`, unbuckled passenger count, threat radar bearing & closing speed, animated turn chevrons & lateral deviation bar, weather chip, altitude / airspeed (`km/h`) / vertical speed (`m/s`), fuel & hull micro-bars, 5-pill checklist strip, and a live waveform caption pill.
 - **Lookahead Navigation & Natural Whole-Sentence Voice**:
   - Automatically announces the destination airport name and primary route difficulty at takeoff roll (covers all 7 official in-game airports, e.g. *Yeehaw Intl*, *Coconut Strip*, *Goat's Ledge*).
@@ -29,6 +35,10 @@
   - **Hotkeys & General**: Visual keycap recorder with real conflict reporting, **Chinese / English** language selector (also available via the `中文 | EN` toggle at the bottom of the sidebar), startup toggle, and setup guide replay.
   - **About**: App ID (`APBUFirstOfficer.App`), author (`HapyRain`), MIT license, and one-click copy of the **full executable SHA-256 fingerprint**.
 - **Original Tiered Aviation Earcons** (48 kHz procedural Rust synthesis, zero lead-in latency):
+
+![Three Offline Voice Packs Concept Illustration](docs/images/voice_packs.jpg)
+
+*Concept illustration: three offline voice packs — Pro Nav ZH (`pro_nav`), Meme Copilot ZH (`meme_copilot`), and Pro Nav EN (`pro_nav_en`).*
 
 | Priority | File | Style | Usage |
 |---|---|---|---|
@@ -91,6 +101,7 @@ apbu-first-officer/
 │  ├─ tj-app/                  # eframe HUD, Settings UI, onboarding, tray/hotkeys, diagnostics sanitizer
 │  └─ tj-voicegen/             # Dev-only offline voicepack builder CLI (only crate using tokio/reqwest)
 ├─ assets/                     # Original earcons, icon, and voicepack manifests (no synthesized .ogg committed)
+├─ docs/images/                # README promo concept art (not bundled in release zip)
 ├─ logs/                       # 4 golden replay fixtures used by cargo test
 ├─ packaging/                  # Release script, Inno Setup script, icon generator & exe manifest
 ├─ .github/workflows/ci.yml    # Windows CI: cargo test + clippy -D warnings
