@@ -10,7 +10,7 @@ use tj_core::{
     AlertIconKind, AppCommand, AttachStatus, CaptionPill, ChecklistDotStatus, ChecklistDots,
     ClipId, EngineDiagnostics, FlightPhase, GuidanceTier, HudAnchor, NavViewModel, OffRouteSeverity,
     Priority, ReplayCommand, RoleMode, SessionMode, TelemetryStrip, TurnDirection, UiLanguage,
-    UiViewModel, UserConfig, VoicePackId,
+    UiTheme, UiViewModel, UserConfig, VoicePackId,
 };
 
 use crate::config_store::{AppConfigStore, UiNotify};
@@ -23,16 +23,17 @@ use crate::paths::AppPaths;
 use crate::shell::{HotkeyAction, HotkeyConflict, HotkeyRegStatus, ShellCommand, ShellHandle};
 use crate::startup;
 use crate::ui::controls::{
-    accent_button, draw_top_specular_line, draw_waveform_motif, ghost_button, hairline,
-    keycap_combo, page_title, paint_vertical_gradient, section_heading, segmented_control,
-    signal_pill, slim_slider, spotlight_card, text_action, toggle_row,
+    accent_button, disclosure_header, draw_top_specular_line, draw_waveform_motif, ghost_button,
+    hairline, keycap_combo, page_title, paint_vertical_gradient, section_heading,
+    segmented_control, selected_badge, signal_pill, slim_slider, spotlight_card, text_action,
+    toggle_row,
 };
 use crate::ui::fonts::bold_family;
 use crate::ui::hotkey_capture::{poll_capture_event_lang, CaptureOutcome, HotkeyCaptureState};
 use crate::ui::hud::{render_hud, HudAction, HUD_CANVAS_H, HUD_CANVAS_W};
 use crate::ui::i18n::{access_denied_guidance, pack_label, phase_label, tier_label, tr};
 use crate::ui::icons::{draw_app_logo, draw_nav_icon, NavIconKind};
-use crate::ui::theme::{apply_settings_visuals, color_with_alpha, ui_palette};
+use crate::ui::theme::{apply_settings_visuals, color_with_alpha, palette};
 use crate::win32::enumerate_monitors;
 
 const MAX_CONTENT_WIDTH: f32 = 740.0;
@@ -53,6 +54,8 @@ pub struct SettingsState {
     pub capture: HotkeyCaptureState,
     pub status_feedback: Option<String>,
     pub export_gen: u64,
+    pub show_diagnostics: bool,
+    pub show_fingerprints: bool,
 }
 
 pub struct SettingsContext<'a> {
@@ -73,9 +76,10 @@ pub struct SettingsContext<'a> {
 }
 
 pub fn render_settings(ctx: &egui::Context, state: &mut SettingsState, sc: &mut SettingsContext<'_>) {
-    apply_settings_visuals(ctx);
     let cfg = sc.store.snapshot();
     let lang = cfg.general.language;
+    let theme = cfg.general.theme;
+    apply_settings_visuals(ctx, theme);
 
     // Handle active hotkey capture strictly while on the Hotkeys & General tab.
     if state.tab == SettingsTab::HotkeysGeneral {
@@ -133,7 +137,7 @@ pub fn render_settings(ctx: &egui::Context, state: &mut SettingsState, sc: &mut 
         .resizable(false)
         .show_separator_line(false)
         .exact_width(196.0)
-        .frame(Frame::new().fill(ui_palette::BG_SIDEBAR).inner_margin(16.0))
+        .frame(Frame::new().fill(palette().bg_sidebar).inner_margin(16.0))
         .show(ctx, |ui| {
             // Right hairline edge separator
             let panel_rect = ui.max_rect();
@@ -142,7 +146,7 @@ pub fn render_settings(ctx: &egui::Context, state: &mut SettingsState, sc: &mut 
                     pos2(panel_rect.right() + 16.0, panel_rect.top() - 16.0),
                     pos2(panel_rect.right() + 16.0, panel_rect.bottom() + 16.0),
                 ],
-                Stroke::new(1.0_f32, ui_palette::HAIRLINE),
+                Stroke::new(1.0_f32, palette().hairline),
             );
 
             // Minimal brand mark
@@ -154,15 +158,15 @@ pub fn render_settings(ctx: &egui::Context, state: &mut SettingsState, sc: &mut 
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.label(
-                        RichText::new(APP_NAME)
+                        RichText::new("APBU")
                             .family(bold_family())
                             .size(15.5)
-                            .color(ui_palette::TEXT_PRIMARY),
+                            .color(palette().text_primary),
                     );
                     ui.label(
-                        RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                            .size(11.5)
-                            .color(ui_palette::TEXT_TERTIARY),
+                        RichText::new(format!("First Officer · v{}", env!("CARGO_PKG_VERSION")))
+                            .size(11.0)
+                            .color(palette().text_tertiary),
                     );
                 });
             });
@@ -186,7 +190,7 @@ pub fn render_settings(ctx: &egui::Context, state: &mut SettingsState, sc: &mut 
             ui.add_space(10.0);
             nav_row(ui, &mut state.tab, SettingsTab::About, NavIconKind::About, tr(lang, "关于", "About"));
 
-            // Bottom footer: compact language switch + status dot
+            // Bottom footer: compact theme + language switch + status dot
             ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                 ui.add_space(2.0);
                 draw_sidebar_footer_status(ui, sc.vm, lang);
@@ -213,6 +217,25 @@ pub fn render_settings(ctx: &egui::Context, state: &mut SettingsState, sc: &mut 
                         });
                     }
                 }
+                ui.add_space(8.0);
+                let theme_idx = if theme.is_light() { 1 } else { 0 };
+                let theme_labels = if lang.is_en() {
+                    ["Dark", "Light"]
+                } else {
+                    ["深色", "浅色"]
+                };
+                if let Some(new_idx) = segmented_control(ui, "sidebar_theme_seg", &theme_labels, theme_idx) {
+                    let next = if new_idx == 1 {
+                        UiTheme::Light
+                    } else {
+                        UiTheme::Dark
+                    };
+                    if next != theme {
+                        sc.store.mutate_config(false, false, |c| {
+                            c.general.theme = next;
+                        });
+                    }
+                }
             });
         });
 
@@ -224,14 +247,24 @@ pub fn render_settings(ctx: &egui::Context, state: &mut SettingsState, sc: &mut 
         }
     }
 
-    // Open spacious central canvas
+    // Open spacious central canvas (extra right gutter so optional scrollbar never touches text)
     egui::CentralPanel::default()
-        .frame(Frame::new().fill(ui_palette::BG_WINDOW).inner_margin(28.0))
+        .frame(
+            Frame::new()
+                .fill(palette().bg_window)
+                .inner_margin(egui::Margin {
+                    left: 28,
+                    right: 16,
+                    top: 24,
+                    bottom: 20,
+                }),
+        )
         .show(ctx, |ui| {
             ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let content_w = ui.available_width().min(MAX_CONTENT_WIDTH);
+                    ui.add_space(2.0);
+                    let content_w = (ui.available_width() - 12.0).clamp(320.0, MAX_CONTENT_WIDTH);
                     ui.set_max_width(content_w);
                     match state.tab {
                         SettingsTab::Connection => render_tab_connection(ui, state, sc),
@@ -240,7 +273,7 @@ pub fn render_settings(ctx: &egui::Context, state: &mut SettingsState, sc: &mut 
                         SettingsTab::HotkeysGeneral => render_tab_hotkeys(ui, state, sc),
                         SettingsTab::About => render_tab_about(ui, state, sc),
                     }
-                    ui.add_space(16.0);
+                    ui.add_space(12.0);
                 });
         });
 }
@@ -255,25 +288,26 @@ fn nav_row(
     let selected = *current == target;
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let hovered = resp.hovered();
 
     if selected {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), ui_palette::ACCENT_DIM);
+            .rect_filled(rect, CornerRadius::same(8), palette().accent_dim);
         let bar = Rect::from_min_size(pos2(rect.left(), rect.top() + 9.0), vec2(2.5, 18.0));
         ui.painter()
-            .rect_filled(bar, CornerRadius::same(2), ui_palette::ACCENT);
+            .rect_filled(bar, CornerRadius::same(2), palette().accent);
     } else if hovered {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), ui_palette::SURFACE_HOVER);
+            .rect_filled(rect, CornerRadius::same(8), palette().surface_hover);
     }
 
     let icon_color = if selected {
-        ui_palette::ACCENT
+        palette().accent
     } else if hovered {
-        ui_palette::TEXT_SECONDARY
+        palette().text_secondary
     } else {
-        ui_palette::TEXT_TERTIARY
+        palette().text_tertiary
     };
     draw_nav_icon(
         ui.painter(),
@@ -296,9 +330,9 @@ fn nav_row(
             },
         ),
         if selected || hovered {
-            ui_palette::TEXT_PRIMARY
+            palette().text_primary
         } else {
-            ui_palette::TEXT_SECONDARY
+            palette().text_secondary
         },
     );
 
@@ -310,20 +344,20 @@ fn nav_row(
 
 fn draw_sidebar_footer_status(ui: &mut Ui, vm: &UiViewModel, lang: UiLanguage) {
     let (dot, txt) = match &vm.attach_status {
-        AttachStatus::Searching => (ui_palette::TEXT_TERTIARY, tr(lang, "等待游戏", "Waiting")),
-        AttachStatus::Attaching { .. } => (ui_palette::SIGNAL_WARN, tr(lang, "正在连接…", "Connecting…")),
-        AttachStatus::Ready { .. } => (ui_palette::SIGNAL_OK, tr(lang, "已连接", "Connected")),
-        AttachStatus::AccessDenied { .. } => (ui_palette::SIGNAL_CRIT, tr(lang, "权限不足", "Admin needed")),
-        AttachStatus::UnsupportedVersion { .. } => (ui_palette::SIGNAL_CRIT, tr(lang, "版本未适配", "Unsupported")),
-        AttachStatus::Disconnected { .. } => (ui_palette::SIGNAL_WARN, tr(lang, "已断开", "Disconnected")),
-        AttachStatus::Replay { .. } => (ui_palette::SIGNAL_REPLAY, tr(lang, "离线回放", "Replay")),
+        AttachStatus::Searching => (palette().text_tertiary, tr(lang, "等待游戏", "Waiting")),
+        AttachStatus::Attaching { .. } => (palette().signal_warn, tr(lang, "正在连接…", "Connecting…")),
+        AttachStatus::Ready { .. } => (palette().signal_ok, tr(lang, "已连接", "Connected")),
+        AttachStatus::AccessDenied { .. } => (palette().signal_crit, tr(lang, "权限不足", "Admin needed")),
+        AttachStatus::UnsupportedVersion { .. } => (palette().signal_crit, tr(lang, "版本未适配", "Unsupported")),
+        AttachStatus::Disconnected { .. } => (palette().signal_warn, tr(lang, "已断开", "Disconnected")),
+        AttachStatus::Replay { .. } => (palette().signal_replay, tr(lang, "离线回放", "Replay")),
     };
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
         ui.painter()
             .circle_filled(r.center(), 6.0, color_with_alpha(dot, 0.20));
         ui.painter().circle_filled(r.center(), 3.2, dot);
-        ui.label(RichText::new(txt).size(12.0).color(ui_palette::TEXT_SECONDARY));
+        ui.label(RichText::new(txt).size(12.0).color(palette().text_secondary));
     });
 }
 
@@ -332,11 +366,11 @@ fn feedback_inline(ui: &mut Ui, msg: Option<&str>) {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
-            ui.painter().circle_filled(r.center(), 3.0, ui_palette::ACCENT);
+            ui.painter().circle_filled(r.center(), 3.0, palette().accent);
             ui.label(
                 RichText::new(text)
                     .size(12.0)
-                    .color(ui_palette::ACCENT_TEXT),
+                    .color(palette().accent_text),
             );
         });
     }
@@ -349,7 +383,7 @@ fn hairline_kv(ui: &mut Ui, label: &str, value: &str, color: Color32, divider: b
             ui.label(
                 RichText::new(label)
                     .size(12.5)
-                    .color(ui_palette::TEXT_TERTIARY),
+                    .color(palette().text_tertiary),
             );
         });
         ui.add(
@@ -370,19 +404,27 @@ fn hairline_kv(ui: &mut Ui, label: &str, value: &str, color: Color32, divider: b
 
 fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsContext<'_>) {
     let lang = sc.store.snapshot().general.language;
-    page_title(
-        ui,
-        tr(lang, "概览与连接", "Overview & Connection"),
-        tr(
-            lang,
-            "实时查看游戏连接状态、当前航班阶段与音频健康度。",
-            "Live game status, flight phase, and audio engine health.",
-        ),
+    ui.label(
+        RichText::new(tr(lang, "概览", "Overview"))
+            .family(bold_family())
+            .size(24.0)
+            .color(palette().text_primary),
     );
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new(tr(
+            lang,
+            "查看游戏连接状态、航班阶段并快速调整常用开关。",
+            "Game connection, flight phase, and everyday quick controls.",
+        ))
+        .size(12.5)
+        .color(palette().text_secondary),
+    );
+    ui.add_space(12.0);
 
     let (accent, headline, badge, desc) = match &sc.vm.attach_status {
         AttachStatus::Searching => (
-            ui_palette::ACCENT,
+            palette().accent,
             tr(lang, "等待游戏启动", "Waiting for Game"),
             tr(lang, "待连接", "Idle"),
             tr(
@@ -392,7 +434,7 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
             ),
         ),
         AttachStatus::Attaching { .. } => (
-            ui_palette::SIGNAL_WARN,
+            palette().signal_warn,
             tr(lang, "正在连接游戏进程", "Connecting to Game"),
             tr(lang, "校验反射结构", "Validating"),
             tr(
@@ -402,7 +444,7 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
             ),
         ),
         AttachStatus::Ready { .. } => (
-            ui_palette::SIGNAL_OK,
+            palette().signal_ok,
             tr(lang, "已连接 · 实时护航中", "Connected · Active"),
             tr(lang, "实时同步", "Live"),
             tr(
@@ -412,13 +454,13 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
             ),
         ),
         AttachStatus::AccessDenied { .. } => (
-            ui_palette::SIGNAL_CRIT,
+            palette().signal_crit,
             tr(lang, "无法读取游戏进程", "Access Denied"),
             tr(lang, "权限不足", "Admin"),
             access_denied_guidance(lang),
         ),
         AttachStatus::UnsupportedVersion { .. } => (
-            ui_palette::SIGNAL_CRIT,
+            palette().signal_crit,
             tr(lang, "当前游戏版本暂未适配", "Unsupported Game Build"),
             tr(lang, "已暂停播报", "Paused"),
             tr(
@@ -428,7 +470,7 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
             ),
         ),
         AttachStatus::Disconnected { reason } if reason.starts_with("回放文件打开失败") => (
-            ui_palette::SIGNAL_CRIT,
+            palette().signal_crit,
             tr(lang, "回放文件打开失败", "Failed to Open Replay Log"),
             tr(lang, "无法读取日志", "Error"),
             tr(
@@ -438,7 +480,7 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
             ),
         ),
         AttachStatus::Disconnected { .. } => (
-            ui_palette::SIGNAL_WARN,
+            palette().signal_warn,
             tr(lang, "游戏连接已断开", "Game Disconnected"),
             tr(lang, "等待重新启动", "Waiting"),
             tr(
@@ -448,7 +490,7 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
             ),
         ),
         AttachStatus::Replay { .. } => (
-            ui_palette::SIGNAL_REPLAY,
+            palette().signal_replay,
             tr(lang, "离线回放模式", "Offline Replay Mode"),
             tr(lang, "重播快照日志", "Replay"),
             tr(
@@ -460,7 +502,7 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
     };
 
     // Single focal Hero Spotlight Stage
-    spotlight_card(ui, accent, 20.0, |ui| {
+    spotlight_card(ui, accent, 14.0, |ui| {
         ui.horizontal(|ui| {
             let (logo_r, _) = ui.allocate_exact_size(vec2(52.0, 52.0), Sense::hover());
             draw_app_logo(ui.painter(), logo_r.center(), 52.0);
@@ -471,7 +513,7 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
                         RichText::new(headline)
                             .family(bold_family())
                             .size(19.0)
-                            .color(ui_palette::TEXT_PRIMARY),
+                            .color(palette().text_primary),
                     );
                     ui.add_space(4.0);
                     signal_pill(ui, badge, accent);
@@ -481,7 +523,7 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
                     egui::Label::new(
                         RichText::new(desc)
                             .size(12.5)
-                            .color(ui_palette::TEXT_SECONDARY),
+                            .color(palette().text_secondary),
                     )
                     .wrap(),
                 );
@@ -512,7 +554,7 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
             ui.add(
                 egui::ProgressBar::new(progress)
                     .desired_height(6.0)
-                    .fill(ui_palette::SIGNAL_REPLAY)
+                    .fill(palette().signal_replay)
                     .text(progress_text),
             );
             ui.add_space(8.0);
@@ -538,9 +580,9 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
                 for sp in [0.5_f32, 1.0, 2.0, 3.0, 5.0, 10.0] {
                     let sel = (rep.speed - sp).abs() < 0.05;
                     let col = if sel {
-                        ui_palette::SIGNAL_REPLAY
+                        palette().signal_replay
                     } else {
-                        ui_palette::TEXT_SECONDARY
+                        palette().text_secondary
                     };
                     if text_action(ui, &format!("{sp}x"), col) {
                         let _ = sc
@@ -552,49 +594,49 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
         }
     });
 
-    ui.add_space(22.0);
+    ui.add_space(12.0);
 
     // Frameless horizontal telemetry strip (vertical hairlines only!)
     let (conn_val, conn_col) = match &sc.vm.attach_status {
-        AttachStatus::Ready { .. } => (tr(lang, "已就绪", "Ready"), ui_palette::SIGNAL_OK),
-        AttachStatus::Searching => (tr(lang, "等待中", "Waiting"), ui_palette::TEXT_SECONDARY),
-        AttachStatus::Attaching { .. } => (tr(lang, "连接中", "Syncing"), ui_palette::SIGNAL_WARN),
+        AttachStatus::Ready { .. } => (tr(lang, "已就绪", "Ready"), palette().signal_ok),
+        AttachStatus::Searching => (tr(lang, "等待中", "Waiting"), palette().text_secondary),
+        AttachStatus::Attaching { .. } => (tr(lang, "连接中", "Syncing"), palette().signal_warn),
         AttachStatus::AccessDenied { .. } | AttachStatus::UnsupportedVersion { .. } => {
-            (tr(lang, "异常", "Error"), ui_palette::SIGNAL_CRIT)
+            (tr(lang, "异常", "Error"), palette().signal_crit)
         }
         AttachStatus::Disconnected { reason } if reason.starts_with("回放文件打开失败") => {
-            (tr(lang, "回放失败", "Failed"), ui_palette::SIGNAL_CRIT)
+            (tr(lang, "回放失败", "Failed"), palette().signal_crit)
         }
-        AttachStatus::Disconnected { .. } => (tr(lang, "已断开", "Offline"), ui_palette::SIGNAL_WARN),
-        AttachStatus::Replay { .. } => (tr(lang, "回放中", "Replay"), ui_palette::SIGNAL_REPLAY),
+        AttachStatus::Disconnected { .. } => (tr(lang, "已断开", "Offline"), palette().signal_warn),
+        AttachStatus::Replay { .. } => (tr(lang, "回放中", "Replay"), palette().signal_replay),
     };
     let (role_val, role_col) = match sc.vm.role {
-        RoleMode::Pilot => (tr(lang, "主驾", "PILOT"), ui_palette::ACCENT_TEXT),
-        RoleMode::Copilot => (tr(lang, "副驾", "COPILOT"), ui_palette::SIGNAL_COPILOT),
-        RoleMode::Standby => (tr(lang, "待机", "STBY"), ui_palette::TEXT_SECONDARY),
+        RoleMode::Pilot => (tr(lang, "主驾", "PILOT"), palette().accent_text),
+        RoleMode::Copilot => (tr(lang, "副驾", "COPILOT"), palette().signal_copilot),
+        RoleMode::Standby => (tr(lang, "待机", "STBY"), palette().text_secondary),
     };
     let (audio_val, audio_col) = if sc.audio_status.pack_error.is_some() {
-        (tr(lang, "语音包异常", "Pack Error"), ui_palette::SIGNAL_CRIT)
+        (tr(lang, "语音包异常", "Pack Error"), palette().signal_crit)
     } else if sc.audio_status.pack_loading {
-        (tr(lang, "加载中", "Loading"), ui_palette::SIGNAL_WARN)
+        (tr(lang, "加载中", "Loading"), palette().signal_warn)
     } else {
         let missing_audio = sc.audio_status.missing_clips_count > 0
             || sc.audio_status.missing_tokens_count > 0;
         match &sc.audio_status.device_state {
-            AudioDeviceState::Ready { .. } if !missing_audio => (tr(lang, "就绪", "Ready"), ui_palette::SIGNAL_OK),
-            AudioDeviceState::Ready { .. } => (tr(lang, "缺音轨", "Missing"), ui_palette::SIGNAL_WARN),
-            AudioDeviceState::Reconnecting => (tr(lang, "重连中", "Retry"), ui_palette::SIGNAL_WARN),
-            AudioDeviceState::Unavailable { .. } => (tr(lang, "不可用", "N/A"), ui_palette::SIGNAL_CRIT),
+            AudioDeviceState::Ready { .. } if !missing_audio => (tr(lang, "就绪", "Ready"), palette().signal_ok),
+            AudioDeviceState::Ready { .. } => (tr(lang, "缺音轨", "Missing"), palette().signal_warn),
+            AudioDeviceState::Reconnecting => (tr(lang, "重连中", "Retry"), palette().signal_warn),
+            AudioDeviceState::Unavailable { .. } => (tr(lang, "不可用", "N/A"), palette().signal_crit),
         }
     };
     let metrics = [
         (tr(lang, "游戏连接", "Game Link"), conn_val, conn_col),
         (tr(lang, "当前座位", "Seat Role"), role_val, role_col),
-        (tr(lang, "航班阶段", "Flight Phase"), phase_label(sc.vm.phase, lang), ui_palette::TEXT_PRIMARY),
+        (tr(lang, "航班阶段", "Flight Phase"), phase_label(sc.vm.phase, lang), palette().text_primary),
         (tr(lang, "音频引擎", "Audio Engine"), audio_val, audio_col),
     ];
     let strip_w = ui.available_width();
-    let (strip_r, _) = ui.allocate_exact_size(vec2(strip_w, 60.0), Sense::hover());
+    let (strip_r, _) = ui.allocate_exact_size(vec2(strip_w, 48.0), Sense::hover());
     let col_w = strip_w / 4.0;
     for (i, (label, val, col)) in metrics.iter().enumerate() {
         let cx = strip_r.left() + col_w * i as f32 + 10.0;
@@ -602,7 +644,7 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
             let x = strip_r.left() + col_w * i as f32;
             ui.painter().line_segment(
                 [pos2(x, strip_r.top() + 8.0), pos2(x, strip_r.bottom() - 8.0)],
-                Stroke::new(1.0_f32, ui_palette::HAIRLINE),
+                Stroke::new(1.0_f32, palette().hairline),
             );
         }
         ui.painter().text(
@@ -617,20 +659,135 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
             Align2::LEFT_CENTER,
             *label,
             FontId::proportional(11.5),
-            ui_palette::TEXT_TERTIARY,
+            palette().text_tertiary,
         );
     }
 
-    ui.add_space(10.0);
+    ui.add_space(6.0);
     hairline(ui);
-    ui.add_space(24.0);
+    ui.add_space(10.0);
 
-    // Open hairline details list
+    // Consumer-first Quick Controls (zero debug jargon or diagnostic dump on the home page!)
+    let cfg = sc.store.snapshot();
     section_heading(
         ui,
-        tr(lang, "连接与遥测详情", "Connection & Telemetry"),
-        Some(tr(lang, "文字支持鼠标选中复制", "Selectable text")),
+        tr(lang, "常用快捷设置", "Quick Controls"),
+        Some(tr(lang, "修改实时生效", "Applies immediately")),
     );
+
+    let mut hud_vis = cfg.hud.visible;
+    if toggle_row(
+        ui,
+        "ov_hud_vis",
+        tr(lang, "显示顶部悬浮条", "Show Mini HUD"),
+        tr(lang, "仅在驾驶舱自动浮出，遇险情仍会自动提醒", "Auto-shows in cockpit and wakes on critical alerts"),
+        None,
+        &mut hud_vis,
+        true,
+    ) {
+        sc.store.mutate_config(false, false, |c| c.hud.visible = hud_vis);
+    }
+
+    let mut muted = cfg.audio.muted;
+    if toggle_row(
+        ui,
+        "ov_muted",
+        tr(lang, "静音语音播报", "Mute Voice Callouts"),
+        tr(lang, "保留屏幕字幕，仅静音语音与提示音（快捷键 Ctrl+Alt+Shift+M）", "Keep HUD captions while muting audio (Ctrl+Alt+Shift+M)"),
+        None,
+        &mut muted,
+        true,
+    ) {
+        sc.store.mutate_config(false, false, |c| c.audio.muted = muted);
+    }
+
+    ui.add_space(10.0);
+    ui.columns(2, |cols| {
+        cols[0].label(
+            RichText::new(tr(lang, "语音风格", "Voice Style"))
+                .size(12.5)
+                .color(palette().text_secondary),
+        );
+        cols[0].add_space(6.0);
+        if lang.is_en() {
+            Frame::new()
+                .fill(palette().surface)
+                .stroke(Stroke::new(1.0_f32, palette().hairline))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(12, 9))
+                .show(&mut cols[0], |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Pro Nav · English")
+                            .size(12.5)
+                            .color(palette().accent_text),
+                    );
+                });
+        } else {
+            let p_idx = if cfg.audio.voice_pack == VoicePackId::MemeCopilot { 1 } else { 0 };
+            if let Some(new_idx) = segmented_control(&mut cols[0], "ov_pack_seg", &["专业导航", "搞怪副驾"], p_idx) {
+                let next = if new_idx == 1 { VoicePackId::MemeCopilot } else { VoicePackId::ProNav };
+                sc.store.mutate_config(false, false, |c| c.audio.voice_pack = next);
+            }
+        }
+
+        cols[1].label(
+            RichText::new(tr(lang, "播报详略档位", "Guidance Tier"))
+                .size(12.5)
+                .color(palette().text_secondary),
+        );
+        cols[1].add_space(6.0);
+        let t_idx = match cfg.audio.tier {
+            GuidanceTier::Minimal => 0,
+            GuidanceTier::Standard => 1,
+            GuidanceTier::Detailed => 2,
+        };
+        let t_labels = if lang.is_en() {
+            ["Minimal", "Standard", "Detailed"]
+        } else {
+            ["极简", "标准", "详细"]
+        };
+        if let Some(new_idx) = segmented_control(&mut cols[1], "ov_tier_seg", &t_labels, t_idx) {
+            let next = match new_idx {
+                0 => GuidanceTier::Minimal,
+                1 => GuidanceTier::Standard,
+                _ => GuidanceTier::Detailed,
+            };
+            sc.store.mutate_config(false, false, |c| c.audio.tier = next);
+        }
+    });
+
+    ui.add_space(8.0);
+    // Quiet single-line helpful hint + subtle link to About troubleshooting
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(tr(
+                lang,
+                "提示：游戏内请设为「无边框窗口化」。遇到异常？",
+                "Tip: use Borderless Windowed mode in-game. Having trouble?",
+            ))
+            .size(12.0)
+            .color(palette().text_tertiary),
+        );
+        if text_action(
+            ui,
+            tr(lang, "前往故障排查 →", "Open Troubleshooting →"),
+            palette().accent_text,
+        ) {
+            state.tab = SettingsTab::About;
+            state.show_diagnostics = true;
+        }
+    });
+
+    feedback_inline(ui, state.status_feedback.as_deref());
+}
+
+fn render_diagnostics_drawer_body(
+    ui: &mut Ui,
+    state: &mut SettingsState,
+    sc: &mut SettingsContext<'_>,
+    lang: UiLanguage,
+) {
     match &sc.vm.attach_status {
         AttachStatus::Ready {
             pid,
@@ -638,8 +795,8 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
             has_waypoints,
             way_probe_status,
         } => {
-            hairline_kv(ui, tr(lang, "进程 PID", "Process PID"), &pid.to_string(), ui_palette::TEXT_PRIMARY, true);
-            hairline_kv(ui, tr(lang, "游戏构建指纹", "Build Fingerprint"), build_fingerprint, ui_palette::ACCENT_TEXT, true);
+            hairline_kv(ui, tr(lang, "进程 PID", "Process PID"), &pid.to_string(), palette().text_primary, true);
+            hairline_kv(ui, tr(lang, "游戏构建指纹", "Build Fingerprint"), build_fingerprint, palette().accent_text, true);
             let wp_txt = if lang.is_en() {
                 format!(
                     "Core fields OK · Waypoints {} ({way_probe_status})",
@@ -655,7 +812,7 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
                 ui,
                 tr(lang, "反射 / 航点探针", "Reflection / Way"),
                 &wp_txt,
-                if *has_waypoints { ui_palette::SIGNAL_OK } else { ui_palette::SIGNAL_WARN },
+                if *has_waypoints { palette().signal_ok } else { palette().signal_warn },
                 true,
             );
         }
@@ -664,18 +821,18 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
             build_fingerprint,
             reason,
         } => {
-            hairline_kv(ui, tr(lang, "进程 PID", "Process PID"), &pid.to_string(), ui_palette::TEXT_PRIMARY, true);
+            hairline_kv(ui, tr(lang, "进程 PID", "Process PID"), &pid.to_string(), palette().text_primary, true);
             hairline_kv(
                 ui,
                 tr(lang, "游戏构建指纹", "Build Fingerprint"),
                 build_fingerprint.as_deref().unwrap_or(tr(lang, "未知", "Unknown")),
-                ui_palette::SIGNAL_WARN,
+                palette().signal_warn,
                 true,
             );
-            hairline_kv(ui, tr(lang, "不匹配原因", "Mismatch Reason"), reason, ui_palette::SIGNAL_CRIT, true);
+            hairline_kv(ui, tr(lang, "不匹配原因", "Mismatch Reason"), reason, palette().signal_crit, true);
         }
         AttachStatus::Disconnected { reason } => {
-            hairline_kv(ui, tr(lang, "断开原因", "Disconnect Reason"), reason, ui_palette::SIGNAL_WARN, true);
+            hairline_kv(ui, tr(lang, "断开原因", "Disconnect Reason"), reason, palette().signal_warn, true);
         }
         AttachStatus::Replay {
             file_name,
@@ -686,7 +843,7 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
                 ui,
                 tr(lang, "回放文件", "Replay File"),
                 &format!("{file_name} ({format_version:?})"),
-                ui_palette::SIGNAL_REPLAY,
+                palette().signal_replay,
                 true,
             );
         }
@@ -695,7 +852,7 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
                 ui,
                 tr(lang, "游戏构建指纹", "Build Fingerprint"),
                 tr(lang, "尚未连接游戏进程", "Not connected"),
-                ui_palette::TEXT_TERTIARY,
+                palette().text_tertiary,
                 true,
             );
         }
@@ -718,7 +875,7 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
             }
         }
     };
-    hairline_kv(ui, tr(lang, "音频输出设备", "Audio Device"), &dev_desc, ui_palette::TEXT_PRIMARY, true);
+    hairline_kv(ui, tr(lang, "音频输出设备", "Audio Device"), &dev_desc, palette().text_primary, true);
 
     if let Some(err) = &sc.audio_status.pack_error {
         hairline_kv(
@@ -729,7 +886,7 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
             } else {
                 format!("加载失败：{err}（请检查 assets/voicepacks 目录是否完整）")
             },
-            ui_palette::SIGNAL_CRIT,
+            palette().signal_crit,
             true,
         );
     } else if sc.audio_status.pack_loading {
@@ -737,7 +894,7 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
             ui,
             tr(lang, "语音包状态", "Voice Pack"),
             tr(lang, "正在加载语音包…", "Loading voice pack…"),
-            ui_palette::TEXT_SECONDARY,
+            palette().text_secondary,
             true,
         );
     }
@@ -773,14 +930,13 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
         ui,
         tr(lang, "当前语音与会话", "Voice & Session"),
         &voice_summary,
-        ui_palette::TEXT_SECONDARY,
+        palette().text_secondary,
         false,
     );
 
-    ui.add_space(20.0);
-    // Clean single action row
+    ui.add_space(12.0);
     ui.horizontal_wrapped(|ui| {
-        if accent_button(ui, tr(lang, "导出诊断包 (.zip)", "Export Diagnostics (.zip)"), vec2(170.0, 36.0)) {
+        if accent_button(ui, tr(lang, "导出诊断包 (.zip)", "Export Diagnostics (.zip)"), vec2(158.0, 34.0)) {
             let exporting_feedback = tr(lang, "正在后台导出诊断包…", "Exporting diagnostics in background…");
             let monitors = enumerate_monitors();
             let paths = sc.paths.clone();
@@ -844,10 +1000,10 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
                 );
             }
         }
-        if ghost_button(ui, tr(lang, "打开日志文件夹", "Open Log Folder"), vec2(124.0, 36.0)) {
+        if ghost_button(ui, tr(lang, "打开日志文件夹", "Open Log Folder"), vec2(118.0, 34.0)) {
             open_folder(&sc.paths.log_dir);
         }
-        if ghost_button(ui, tr(lang, "复制环境摘要", "Copy Env Summary"), vec2(124.0, 36.0)) {
+        if ghost_button(ui, tr(lang, "复制环境摘要", "Copy Env Summary"), vec2(118.0, 34.0)) {
             let monitors = enumerate_monitors();
             let summary = build_env_summary(
                 sc.paths,
@@ -866,7 +1022,7 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
                 .to_string(),
             );
         }
-        if ghost_button(ui, tr(lang, "重连音频", "Reconnect Audio"), vec2(118.0, 36.0)) {
+        if ghost_button(ui, tr(lang, "重连音频", "Reconnect Audio"), vec2(104.0, 34.0)) {
             sc.audio.send_command(AudioCommand::ForceReconnectDevice);
             state.status_feedback = Some(
                 tr(lang, "已请求重新连接音频输出设备", "Requested audio device reconnect")
@@ -874,7 +1030,6 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
             );
         }
     });
-    feedback_inline(ui, state.status_feedback.as_deref());
 }
 
 // ---------------------------------------------------------------------------
@@ -901,8 +1056,8 @@ fn render_tab_voice(ui: &mut Ui, sc: &mut SettingsContext<'_>) {
             ui,
             true,
             "Pro Nav · English",
-            "Authoritative Seed-TTS 2.0 female voice (single verified pack — meme pack is Chinese-only)",
-            ui_palette::ACCENT,
+            "Authoritative female English aviation voice (Chinese meme pack unavailable in EN)",
+            palette().accent,
             false,
             VoicePackId::ProNavEn,
             lang,
@@ -915,7 +1070,7 @@ fn render_tab_voice(ui: &mut Ui, sc: &mut SettingsContext<'_>) {
                 cfg.audio.voice_pack == VoicePackId::ProNav,
                 "专业车机导航",
                 "克制干练 · 高德导航与客机副驾质感",
-                ui_palette::ACCENT,
+                palette().accent,
                 false,
                 VoicePackId::ProNav,
                 lang,
@@ -926,7 +1081,7 @@ fn render_tab_voice(ui: &mut Ui, sc: &mut SettingsContext<'_>) {
                 cfg.audio.voice_pack == VoicePackId::MemeCopilot,
                 "搞怪副驾 · 潮流梗",
                 "情绪拉满 · P0 险情依然简短清晰",
-                ui_palette::SIGNAL_COPILOT,
+                palette().signal_copilot,
                 true,
                 VoicePackId::MemeCopilot,
                 lang,
@@ -973,7 +1128,7 @@ fn render_tab_voice(ui: &mut Ui, sc: &mut SettingsContext<'_>) {
     ui.label(
         RichText::new(tier_desc)
             .size(12.0)
-            .color(ui_palette::TEXT_SECONDARY),
+            .color(palette().text_secondary),
     );
 
     ui.add_space(26.0);
@@ -987,7 +1142,7 @@ fn render_tab_voice(ui: &mut Ui, sc: &mut SettingsContext<'_>) {
             ui.label(
                 RichText::new(tr(lang, "播报总音量", "Master Volume"))
                     .size(13.0)
-                    .color(ui_palette::TEXT_PRIMARY),
+                    .color(palette().text_primary),
             );
         });
         if slim_slider(
@@ -1105,7 +1260,7 @@ fn render_tab_voice(ui: &mut Ui, sc: &mut SettingsContext<'_>) {
         "cat_haz",
         tr(lang, "高危险情预警", "Hazards & Emergencies"),
         tr(lang, "失火、失压、失速、GPWS 与鸟群威胁", "FIRE, BRCH, STALL, GPWS & BIRD threats"),
-        Some(ui_palette::SIGNAL_CRIT),
+        Some(palette().signal_crit),
         &mut haz,
         true,
     );
@@ -1133,7 +1288,7 @@ fn render_tab_voice(ui: &mut Ui, sc: &mut SettingsContext<'_>) {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-            ui.painter().circle_filled(r.center(), 3.5, ui_palette::SIGNAL_WARN);
+            ui.painter().circle_filled(r.center(), 3.5, palette().signal_warn);
             ui.label(
                 RichText::new(tr(
                     lang,
@@ -1141,7 +1296,7 @@ fn render_tab_voice(ui: &mut Ui, sc: &mut SettingsContext<'_>) {
                     "Disabling Hazards mutes FIRE / BRCH / STALL / GPWS voice alerts.",
                 ))
                 .size(12.0)
-                .color(ui_palette::SIGNAL_WARN),
+                .color(palette().signal_warn),
             );
         });
     }
@@ -1160,14 +1315,14 @@ fn voice_spotlight_card(
     store: &AppConfigStore,
 ) {
     let fill = if selected {
-        ui_palette::SURFACE_TOP
+        palette().surface_top
     } else {
-        ui_palette::SURFACE
+        palette().surface
     };
     let border = if selected {
         color_with_alpha(accent, 0.70)
     } else {
-        ui_palette::HAIRLINE
+        palette().hairline
     };
     let resp = Frame::new()
         .fill(fill)
@@ -1181,19 +1336,14 @@ fn voice_spotlight_card(
                     RichText::new(title)
                         .family(bold_family())
                         .size(16.0)
-                        .color(ui_palette::TEXT_PRIMARY),
+                        .color(palette().text_primary),
                 );
-                if selected {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        signal_pill(ui, tr(lang, "当前", "Active"), accent);
-                    });
-                }
             });
             ui.add_space(4.0);
             ui.label(
                 RichText::new(tagline)
                     .size(12.0)
-                    .color(ui_palette::TEXT_SECONDARY),
+                    .color(palette().text_secondary),
             );
             ui.add_space(10.0);
             let wave_w = ui.available_width();
@@ -1207,9 +1357,7 @@ fn voice_spotlight_card(
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if selected {
-                    if ghost_button(ui, tr(lang, "已启用", "Enabled"), vec2(88.0, 32.0)) {
-                        store.mutate_config(false, false, |c| c.audio.voice_pack = pack);
-                    }
+                    selected_badge(ui, tr(lang, "当前已选", "Selected"), accent, 32.0);
                 } else if accent_button(ui, tr(lang, "启用", "Enable"), vec2(88.0, 32.0)) {
                     store.mutate_config(false, false, |c| c.audio.voice_pack = pack);
                 }
@@ -1239,7 +1387,7 @@ fn render_tab_hud(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsConte
                 RichText::new(tr(lang, "车机悬浮条", "HUD Overlay"))
                     .family(bold_family())
                     .size(24.0)
-                    .color(ui_palette::TEXT_PRIMARY),
+                    .color(palette().text_primary),
             );
             ui.add_space(3.0);
             ui.label(
@@ -1249,7 +1397,7 @@ fn render_tab_hud(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsConte
                     "Live preview & layout; use Borderless Windowed mode in-game.",
                 ))
                 .size(12.5)
-                .color(ui_palette::TEXT_SECONDARY),
+                .color(palette().text_secondary),
             );
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1296,13 +1444,13 @@ fn render_tab_hud(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsConte
         p,
         Rect::from_min_size(pos2(stage_rect.left(), hy), vec2(stage_rect.width(), 2.0)),
         32.0,
-        ui_palette::ACCENT,
+        palette().accent,
         0.38,
     );
     p.rect_stroke(
         stage_rect,
         CornerRadius::same(14),
-        Stroke::new(1.0_f32, ui_palette::HAIRLINE),
+        Stroke::new(1.0_f32, palette().hairline),
         egui::StrokeKind::Inside,
     );
     p.text(
@@ -1314,7 +1462,7 @@ fn render_tab_hud(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsConte
             "Simulated sky backdrop (transparent at runtime)",
         ),
         FontId::proportional(11.5),
-        ui_palette::TEXT_TERTIARY,
+        palette().text_tertiary,
     );
 
     let hud_w = HUD_CANVAS_W * preview_scale;
@@ -1369,7 +1517,7 @@ fn render_tab_hud(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsConte
                 "Note: preview scaled down to fit window; actual HUD uses configured scale.",
             ))
             .size(11.5)
-            .color(ui_palette::TEXT_TERTIARY),
+            .color(palette().text_tertiary),
         );
     }
 
@@ -1382,7 +1530,7 @@ fn render_tab_hud(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsConte
         cols[0].label(
             RichText::new(tr(lang, "背景不透明度", "Background Opacity"))
                 .size(13.0)
-                .color(ui_palette::TEXT_PRIMARY),
+                .color(palette().text_primary),
         );
         cols[0].add_space(4.0);
         if slim_slider(
@@ -1403,7 +1551,7 @@ fn render_tab_hud(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsConte
         cols[1].label(
             RichText::new(tr(lang, "悬浮条缩放", "HUD Scale"))
                 .size(13.0)
-                .color(ui_palette::TEXT_PRIMARY),
+                .color(palette().text_primary),
         );
         cols[1].add_space(4.0);
         if slim_slider(
@@ -1496,12 +1644,12 @@ fn render_tab_hud(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsConte
             ui.label(
                 RichText::new(pos_line)
                     .size(12.5)
-                    .color(ui_palette::TEXT_PRIMARY),
+                    .color(palette().text_primary),
             );
             ui.label(
                 RichText::new(mon_line)
                     .size(11.5)
-                    .color(ui_palette::TEXT_TERTIARY),
+                    .color(palette().text_tertiary),
             );
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1536,7 +1684,7 @@ fn render_tab_hotkeys(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsC
                 RichText::new(tr(lang, "快捷键与常规", "Hotkeys & General"))
                     .family(bold_family())
                     .size(24.0)
-                    .color(ui_palette::TEXT_PRIMARY),
+                    .color(palette().text_primary),
             );
             ui.add_space(3.0);
             ui.label(
@@ -1546,7 +1694,7 @@ fn render_tab_hotkeys(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsC
                     "Click \"Edit\" and press a combo. Press Esc to cancel.",
                 ))
                 .size(12.5)
-                .color(ui_palette::TEXT_SECONDARY),
+                .color(palette().text_secondary),
             );
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1600,7 +1748,7 @@ fn render_tab_hotkeys(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsC
         let conflict_owned: Option<String>;
         let (dot_color, status_text, is_long_conflict) = match sc.hotkey_statuses.get(&action) {
             Some(HotkeyRegStatus::Registered) => {
-                (ui_palette::SIGNAL_OK, tr(lang, "已生效", "Active"), false)
+                (palette().signal_ok, tr(lang, "已生效", "Active"), false)
             }
             Some(HotkeyRegStatus::Conflict(conflict)) => {
                 let msg = match conflict {
@@ -1635,29 +1783,29 @@ fn render_tab_hotkeys(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsC
                 let long = msg.chars().count() > 6;
                 conflict_owned = Some(msg);
                 (
-                    ui_palette::SIGNAL_CRIT,
+                    palette().signal_crit,
                     conflict_owned.as_deref().unwrap_or(""),
                     long,
                 )
             }
             Some(HotkeyRegStatus::Unbound) => {
-                (ui_palette::TEXT_TERTIARY, tr(lang, "未绑定", "Unbound"), false)
+                (palette().text_tertiary, tr(lang, "未绑定", "Unbound"), false)
             }
             Some(HotkeyRegStatus::DisabledReplay) => {
-                (ui_palette::TEXT_TERTIARY, tr(lang, "回放禁用", "Replay off"), false)
+                (palette().text_tertiary, tr(lang, "回放禁用", "Replay off"), false)
             }
             None => {
                 if action.get(&cfg.hotkeys).trim().is_empty() {
-                    (ui_palette::TEXT_TERTIARY, tr(lang, "未绑定", "Unbound"), false)
+                    (palette().text_tertiary, tr(lang, "未绑定", "Unbound"), false)
                 } else {
-                    (ui_palette::SIGNAL_WARN, tr(lang, "注册中…", "Binding…"), false)
+                    (palette().signal_warn, tr(lang, "注册中…", "Binding…"), false)
                 }
             }
         };
 
         Frame::new()
             .fill(if is_listening {
-                ui_palette::ACCENT_DIM
+                palette().accent_dim
             } else {
                 Color32::TRANSPARENT
             })
@@ -1667,7 +1815,7 @@ fn render_tab_hotkeys(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsC
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if text_action(ui, tr(lang, "清除", "Clear"), ui_palette::TEXT_TERTIARY) {
+                        if text_action(ui, tr(lang, "清除", "Clear"), palette().text_tertiary) {
                             state.capture = HotkeyCaptureState::Idle;
                             sc.store.mutate_config(false, true, |c| {
                                 action.set(&mut c.hotkeys, String::new());
@@ -1680,7 +1828,7 @@ fn render_tab_hotkeys(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsC
                             } else {
                                 tr(lang, "修改", "Edit")
                             },
-                            ui_palette::ACCENT_TEXT,
+                            palette().accent_text,
                         ) {
                             if is_listening {
                                 state.capture = HotkeyCaptureState::Idle;
@@ -1707,7 +1855,7 @@ fn render_tab_hotkeys(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsC
                                 ui.label(
                                     RichText::new(action.label_for(lang))
                                         .size(13.0)
-                                        .color(ui_palette::TEXT_PRIMARY),
+                                        .color(palette().text_primary),
                                 );
                             });
                             keycap_combo(ui, action.get(&cfg.hotkeys), is_listening, now_secs, lang);
@@ -1742,8 +1890,8 @@ fn render_tab_hotkeys(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsC
     {
         ui.add_space(10.0);
         Frame::new()
-            .fill(color_with_alpha(ui_palette::SIGNAL_WARN, 0.10))
-            .stroke(Stroke::new(1.0_f32, color_with_alpha(ui_palette::SIGNAL_WARN, 0.45)))
+            .fill(color_with_alpha(palette().signal_warn, 0.10))
+            .stroke(Stroke::new(1.0_f32, color_with_alpha(palette().signal_warn, 0.45)))
             .corner_radius(CornerRadius::same(9))
             .inner_margin(12.0)
             .show(ui, |ui| {
@@ -1751,7 +1899,7 @@ fn render_tab_hotkeys(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsC
                 ui.label(
                     RichText::new(warning)
                         .size(12.5)
-                        .color(ui_palette::SIGNAL_WARN),
+                        .color(palette().signal_warn),
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -1780,18 +1928,62 @@ fn render_tab_hotkeys(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsC
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.label(
-                RichText::new(tr(lang, "界面与语音语言", "Interface & Voice Language"))
+                RichText::new(tr(lang, "外观主题", "Appearance"))
                     .size(13.0)
-                    .color(ui_palette::TEXT_PRIMARY),
+                    .color(palette().text_primary),
             );
             ui.label(
                 RichText::new(tr(
                     lang,
-                    "英文模式使用唯一专业英文语音包（Seed-TTS 2.0）",
-                    "English uses the single Pro Nav (EN) voice pack (Seed-TTS 2.0)",
+                    "在北欧白浅色与黑曜石深色之间切换（仅影响设置与引导窗口）",
+                    "Switch between Nordic Alabaster light and Obsidian dark (HUD stays dark glass)",
                 ))
                 .size(11.5)
-                .color(ui_palette::TEXT_TERTIARY),
+                .color(palette().text_tertiary),
+            );
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.allocate_ui(vec2(170.0, 32.0), |ui| {
+                let theme_idx = if cfg.general.theme.is_light() { 1 } else { 0 };
+                let labels = if lang.is_en() {
+                    ["Dark", "Light"]
+                } else {
+                    ["深色", "浅色"]
+                };
+                if let Some(new_idx) = segmented_control(ui, "gen_theme_seg", &labels, theme_idx) {
+                    let next = if new_idx == 1 {
+                        UiTheme::Light
+                    } else {
+                        UiTheme::Dark
+                    };
+                    if next != cfg.general.theme {
+                        sc.store.mutate_config(false, false, |c| {
+                            c.general.theme = next;
+                        });
+                    }
+                }
+            });
+        });
+    });
+    ui.add_space(8.0);
+    hairline(ui);
+    ui.add_space(8.0);
+
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new(tr(lang, "界面与语音语言", "Interface & Voice Language"))
+                    .size(13.0)
+                    .color(palette().text_primary),
+            );
+            ui.label(
+                RichText::new(tr(
+                    lang,
+                    "英文模式自动切换为专业英文语音包",
+                    "English mode automatically uses the Pro Nav (EN) voice pack",
+                ))
+                .size(11.5)
+                .color(palette().text_tertiary),
             );
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1883,7 +2075,7 @@ fn render_tab_hotkeys(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsC
             ui.label(
                 RichText::new(tr(lang, "首次运行引导", "Setup Guide"))
                     .size(13.0)
-                    .color(ui_palette::TEXT_PRIMARY),
+                    .color(palette().text_primary),
             );
             ui.label(
                 RichText::new(tr(
@@ -1892,7 +2084,7 @@ fn render_tab_hotkeys(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsC
                     "Revisit overview, borderless display guide, and voice setup",
                 ))
                 .size(11.5)
-                .color(ui_palette::TEXT_TERTIARY),
+                .color(palette().text_tertiary),
             );
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1913,45 +2105,39 @@ fn render_tab_hotkeys(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsC
 
 fn render_tab_about(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsContext<'_>) {
     let lang = sc.store.snapshot().general.language;
-    let sha256 = app_exe_sha256();
-    let short_sha = if sha256.len() >= 12 {
-        &sha256[..12]
-    } else {
-        &sha256
-    };
 
-    // Single focal Brand Nameplate
-    spotlight_card(ui, ui_palette::ACCENT, 22.0, |ui| {
+    // Clean, balanced brand nameplate
+    spotlight_card(ui, palette().accent, 18.0, |ui| {
         ui.horizontal(|ui| {
-            let (logo_r, _) = ui.allocate_exact_size(vec2(58.0, 58.0), Sense::hover());
-            draw_app_logo(ui.painter(), logo_r.center(), 58.0);
+            let (logo_r, _) = ui.allocate_exact_size(vec2(52.0, 52.0), Sense::hover());
+            draw_app_logo(ui.painter(), logo_r.center(), 52.0);
             ui.add_space(12.0);
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(APP_NAME)
                             .family(bold_family())
-                            .size(28.0)
-                            .color(ui_palette::TEXT_PRIMARY),
+                            .size(24.0)
+                            .color(palette().text_primary),
                     );
                     ui.add_space(6.0);
                     signal_pill(
                         ui,
                         &format!("v{}", env!("CARGO_PKG_VERSION")),
-                        ui_palette::ACCENT,
+                        palette().accent,
                     );
-                    signal_pill(ui, "MIT", ui_palette::SIGNAL_OK);
+                    signal_pill(ui, "MIT", palette().signal_ok);
                 });
-                ui.add_space(4.0);
+                ui.add_space(3.0);
                 ui.add(
                     egui::Label::new(
                         RichText::new(tr(
                             lang,
-                            "《ALL PASSENGERS BUCKLE UP》Demo 飞行出行导航与语音副驾。",
-                            "Flight navigation and voice copilot for ALL PASSENGERS BUCKLE UP Demo.",
+                            "《ALL PASSENGERS BUCKLE UP》Demo 飞行导航与离线语音副驾。",
+                            "Offline flight navigation & voice copilot for ALL PASSENGERS BUCKLE UP Demo.",
                         ))
-                        .size(13.0)
-                        .color(ui_palette::TEXT_SECONDARY),
+                        .size(12.5)
+                        .color(palette().text_secondary),
                     )
                     .wrap(),
                 );
@@ -1959,116 +2145,150 @@ fn render_tab_about(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsCon
         });
     });
 
-    ui.add_space(24.0);
-    section_heading(
-        ui,
-        tr(lang, "身份与开源信息", "Author & Open Source"),
-        Some(tr(lang, "点击右侧一键复制", "Click Copy")),
-    );
+    ui.add_space(18.0);
+    section_heading(ui, tr(lang, "项目信息", "Project"), None);
+    copy_hairline_row(ui, tr(lang, "作者 / 维护者", "Author"), APP_AUTHOR, palette().text_primary, lang, state, true);
+    copy_hairline_row(ui, tr(lang, "GitHub 主页", "GitHub"), APP_AUTHOR_URL, palette().text_secondary, lang, state, true);
+    copy_hairline_row(ui, tr(lang, "项目源码仓库", "Repository"), APP_REPO_URL, palette().text_secondary, lang, state, false);
 
-    copy_hairline_row(ui, tr(lang, "作者 / 维护者", "Author"), APP_AUTHOR, ui_palette::TEXT_PRIMARY, lang, state, true);
-    copy_hairline_row(ui, tr(lang, "GitHub 主页", "GitHub"), APP_AUTHOR_URL, ui_palette::ACCENT_TEXT, lang, state, true);
-    copy_hairline_row(ui, tr(lang, "项目源码仓库", "Repository"), APP_REPO_URL, ui_palette::ACCENT_TEXT, lang, state, true);
-    copy_hairline_row(ui, tr(lang, "应用标识 (App ID)", "App ID"), APP_ID, ui_palette::TEXT_PRIMARY, lang, state, true);
-    copy_hairline_row(
+    ui.add_space(18.0);
+    // Progressive disclosure drawer 1: Troubleshooting & Diagnostics (moved off Overview!)
+    let mut show_diag = state.show_diagnostics;
+    disclosure_header(
         ui,
-        tr(lang, "可执行文件", "Executable"),
-        &format!(
-            "{APP_EXE_NAME} · {} {} · {APP_LICENSE}",
-            std::env::consts::OS,
-            std::env::consts::ARCH
+        &mut show_diag,
+        tr(lang, "故障排查与诊断工具", "Troubleshooting & Diagnostics"),
+        tr(
+            lang,
+            "音频重连、日志目录、导出脱敏诊断包与连接详情",
+            "Reconnect audio, open logs, export sanitized diagnostics & telemetry",
         ),
-        ui_palette::TEXT_SECONDARY,
-        lang,
-        state,
-        true,
     );
-
-    let game_fp = match &sc.vm.attach_status {
-        AttachStatus::Ready { build_fingerprint, .. } => Some(build_fingerprint.as_str()),
-        AttachStatus::UnsupportedVersion { build_fingerprint, .. } => build_fingerprint.as_deref(),
-        _ => None,
-    };
-    if let Some(fp) = game_fp {
-        copy_hairline_row(ui, tr(lang, "游戏构建指纹", "Game Build ID"), fp, ui_palette::SIGNAL_OK, lang, state, false);
-    } else {
-        hairline_kv(
-            ui,
-            tr(lang, "游戏构建指纹", "Game Build ID"),
-            tr(lang, "暂未连接游戏（进入游戏后自动显示）", "Not connected (shown once game runs)"),
-            ui_palette::TEXT_TERTIARY,
-            false,
-        );
+    state.show_diagnostics = show_diag;
+    if show_diag {
+        ui.add_space(8.0);
+        Frame::new()
+            .fill(palette().surface_inset)
+            .stroke(Stroke::new(1.0_f32, palette().hairline))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(14.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                render_diagnostics_drawer_body(ui, state, sc, lang);
+            });
     }
 
-    ui.add_space(22.0);
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(tr(lang, "当前 EXE SHA-256 指纹", "Executable SHA-256"))
-                .family(bold_family())
-                .size(13.5)
-                .color(ui_palette::TEXT_PRIMARY),
-        );
-        ui.add_space(4.0);
-        let short_lbl = if lang.is_en() {
-            format!("short {short_sha}")
-        } else {
-            format!("短指纹 {short_sha}")
-        };
-        signal_pill(ui, &short_lbl, ui_palette::ACCENT);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ghost_button(ui, tr(lang, "复制 SHA-256", "Copy SHA-256"), vec2(114.0, 30.0)) {
-                ui.ctx().copy_text(sha256.to_string());
-                state.status_feedback = Some(
-                    tr(lang, "已复制完整 EXE SHA-256 指纹", "Copied full EXE SHA-256").to_string(),
+    ui.add_space(10.0);
+    // Progressive disclosure drawer 2: Checksums & Developer Metadata (collapsed by default)
+    let mut show_fp = state.show_fingerprints;
+    disclosure_header(
+        ui,
+        &mut show_fp,
+        tr(lang, "程序校验与技术信息", "Checksums & Technical Info"),
+        tr(
+            lang,
+            "EXE SHA-256 指纹、App ID、游戏构建指纹与技术栈",
+            "Executable SHA-256, App ID, game build fingerprint & tech stack",
+        ),
+    );
+    state.show_fingerprints = show_fp;
+    if show_fp {
+        let sha256 = app_exe_sha256();
+        let short_sha = if sha256.len() >= 12 { &sha256[..12] } else { &sha256 };
+        ui.add_space(8.0);
+        Frame::new()
+            .fill(palette().surface_inset)
+            .stroke(Stroke::new(1.0_f32, palette().hairline))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(14.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                copy_hairline_row(ui, tr(lang, "应用标识 (App ID)", "App ID"), APP_ID, palette().text_primary, lang, state, true);
+                copy_hairline_row(
+                    ui,
+                    tr(lang, "可执行文件", "Executable"),
+                    &format!(
+                        "{APP_EXE_NAME} · {} {} · {APP_LICENSE}",
+                        std::env::consts::OS,
+                        std::env::consts::ARCH
+                    ),
+                    palette().text_secondary,
+                    lang,
+                    state,
+                    true,
                 );
-            }
-        });
-    });
-    ui.add_space(8.0);
-    Frame::new()
-        .fill(ui_palette::SURFACE_INSET)
-        .stroke(Stroke::new(1.0_f32, ui_palette::HAIRLINE))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(12.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&sha256)
-                        .monospace()
+                let game_fp = match &sc.vm.attach_status {
+                    AttachStatus::Ready { build_fingerprint, .. } => Some(build_fingerprint.as_str()),
+                    AttachStatus::UnsupportedVersion { build_fingerprint, .. } => build_fingerprint.as_deref(),
+                    _ => None,
+                };
+                if let Some(fp) = game_fp {
+                    copy_hairline_row(ui, tr(lang, "游戏构建指纹", "Game Build ID"), fp, palette().signal_ok, lang, state, true);
+                } else {
+                    hairline_kv(
+                        ui,
+                        tr(lang, "游戏构建指纹", "Game Build ID"),
+                        tr(lang, "暂未连接游戏（进入游戏后自动显示）", "Not connected (shown once game runs)"),
+                        palette().text_tertiary,
+                        true,
+                    );
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr(lang, "EXE SHA-256", "EXE SHA-256"))
+                            .family(bold_family())
+                            .size(12.5)
+                            .color(palette().text_primary),
+                    );
+                    let short_lbl = if lang.is_en() {
+                        format!("short {short_sha}")
+                    } else {
+                        format!("短指纹 {short_sha}")
+                    };
+                    signal_pill(ui, &short_lbl, palette().accent);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ghost_button(ui, tr(lang, "复制完整哈希", "Copy SHA-256"), vec2(114.0, 28.0)) {
+                            ui.ctx().copy_text(sha256.to_string());
+                            state.status_feedback = Some(
+                                tr(lang, "已复制完整 EXE SHA-256 指纹", "Copied full EXE SHA-256").to_string(),
+                            );
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&sha256)
+                            .monospace()
+                            .size(11.0)
+                            .color(palette().accent_text),
+                    )
+                    .selectable(true)
+                    .wrap(),
+                );
+                ui.add_space(10.0);
+                hairline(ui);
+                ui.add_space(8.0);
+                let target_line = if lang.is_en() {
+                    format!("Target: {APP_TARGET_GAME}")
+                } else {
+                    format!("适配目标：{APP_TARGET_GAME}")
+                };
+                ui.label(
+                    RichText::new(target_line)
                         .size(11.5)
-                        .color(ui_palette::ACCENT_TEXT),
-                )
-                .selectable(true)
-                .wrap(),
-            );
-        });
+                        .color(palette().text_secondary),
+                );
+                ui.label(
+                    RichText::new("Rust 2021 · egui 0.33 · eframe · rodio · tray-icon · global-hotkey · windows-rs · sha2 · zip")
+                        .size(11.0)
+                        .color(palette().text_tertiary),
+                );
+            });
+    }
 
     feedback_inline(ui, state.status_feedback.as_deref());
-
-    ui.add_space(22.0);
-    hairline(ui);
-    ui.add_space(14.0);
-    let target_line = if lang.is_en() {
-        format!("Target: {APP_TARGET_GAME}")
-    } else {
-        format!("适配目标：{APP_TARGET_GAME}")
-    };
-    ui.add(
-        egui::Label::new(
-            RichText::new(target_line)
-                .size(11.5)
-                .color(ui_palette::TEXT_SECONDARY),
-        )
-        .wrap(),
-    );
-    ui.add_space(8.0);
-    ui.label(
-        RichText::new("Rust 2021 · egui 0.33 · eframe · rodio · tray-icon · global-hotkey · windows-rs · sha2 · zip")
-            .size(11.5)
-            .color(ui_palette::TEXT_TERTIARY),
-    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2084,7 +2304,7 @@ fn copy_hairline_row(
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if text_action(ui, tr(lang, "复制", "Copy"), ui_palette::ACCENT_TEXT) {
+            if text_action(ui, tr(lang, "复制", "Copy"), palette().accent_text) {
                 ui.ctx().copy_text(value.to_string());
                 state.status_feedback = Some(if lang.is_en() {
                     format!("Copied \"{label}\"")
@@ -2097,7 +2317,7 @@ fn copy_hairline_row(
                     ui.label(
                         RichText::new(label)
                             .size(12.5)
-                            .color(ui_palette::TEXT_TERTIARY),
+                            .color(palette().text_tertiary),
                     );
                 });
                 ui.add(

@@ -81,6 +81,21 @@ impl UiLanguage {
     }
 }
 
+/// Visual theme for Settings & Onboarding windows (in-game HUD remains dark glass).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiTheme {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl UiTheme {
+    pub const fn is_light(self) -> bool {
+        matches!(self, Self::Light)
+    }
+}
+
 /// Voice pack identifier shared across `tj-core`, `tj-audio`, and `tj-app`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

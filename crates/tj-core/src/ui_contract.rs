@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::clip_id::ClipId;
 use crate::model::{
     GuidanceCategory, GuidanceTier, NavAlgoSource, Priority, RoleMode, SessionMode, TurnDirection,
-    UiLanguage, VoicePackId,
+    UiLanguage, UiTheme, VoicePackId,
 };
 use crate::snapshot::{FlightPhase, ThreatKind, WeatherKind};
 use crate::source::AttachStatus;
@@ -237,6 +237,7 @@ pub struct GeneralConfig {
     pub launch_on_startup: bool,
     pub open_settings_on_start: bool,
     pub language: UiLanguage,
+    pub theme: UiTheme,
 }
 
 /// `[audio]` configuration section.

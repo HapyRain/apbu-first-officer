@@ -25,7 +25,7 @@ pub use detectors::{
 pub use model::{
     ApproachPlanKind, DoorId, DomainEvent, EarconKind, EngineSide, EngineStepOutput,
     GuidanceCategory, GuidanceTier, NavAlgoSource, OffRouteSeverity, Priority, RoleMode,
-    SessionMode, SpeedAdvisoryKind, TurnDirection, UiLanguage, VoicePackId, VoiceRequest,
+    SessionMode, SpeedAdvisoryKind, TurnDirection, UiLanguage, UiTheme, VoicePackId, VoiceRequest,
 };
 pub use nav::{find_active_segment, polyline_lookahead, propagate_threat, wrap_deg_180, NavOutput, NavTracker, MILESTONES_M};
 pub use orchestrator::{icon_for_clip, CopilotEngine};
