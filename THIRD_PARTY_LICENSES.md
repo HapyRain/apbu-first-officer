@@ -402,11 +402,11 @@ This file is generated from `cargo metadata --offline` for `Cargo.lock`; do not 
 | `time-macros` | 0.2.32 | MIT OR Apache-2.0 | https://github.com/time-rs/time |
 | `tinystr` | 0.8.5 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | `tinyvec` | 1.13.3 | Zlib OR Apache-2.0 OR MIT | https://github.com/Lokathor/tinyvec |
-| `tj-app` | 1.0.0 | MIT | https://github.com/HapyRain/apbu-first-officer |
-| `tj-audio` | 1.0.0 | MIT | https://github.com/HapyRain/apbu-first-officer |
-| `tj-core` | 1.0.0 | MIT | https://github.com/HapyRain/apbu-first-officer |
-| `tj-reader` | 1.0.0 | MIT | https://github.com/HapyRain/apbu-first-officer |
-| `tj-voicegen` | 1.0.0 | MIT | https://github.com/HapyRain/apbu-first-officer |
+| `tj-app` | 1.0.1 | MIT | https://github.com/HapyRain/apbu-first-officer |
+| `tj-audio` | 1.0.1 | MIT | https://github.com/HapyRain/apbu-first-officer |
+| `tj-core` | 1.0.1 | MIT | https://github.com/HapyRain/apbu-first-officer |
+| `tj-reader` | 1.0.1 | MIT | https://github.com/HapyRain/apbu-first-officer |
+| `tj-voicegen` | 1.0.1 | MIT | https://github.com/HapyRain/apbu-first-officer |
 | `tokio` | 1.55.0 | MIT | https://github.com/tokio-rs/tokio |
 | `tokio-macros` | 2.7.2 | MIT | https://github.com/tokio-rs/tokio |
 | `tokio-native-tls` | 0.3.1 | MIT | https://github.com/tokio-rs/tls |

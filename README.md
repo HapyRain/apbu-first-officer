@@ -2,11 +2,11 @@
 
 **简体中文** | [English](README_EN.md)
 
-**v1.0.0** · **MIT License** · Windows 10/11 x64 · Rust 桌面飞行导航副驾
+**v1.0.1** · **MIT License** · Windows 10/11 x64 · Rust 桌面飞行导航副驾
 
 ![APBU First Officer Hero Banner](docs/images/banner.jpg)
 
-> **实机演示（Bilibili）**：[BV1Kt1ZzuERM](https://www.bilibili.com/video/BV1Kt1ZzuERM)（录制于 v0.1.1；**v1.0.0** 已支持中英双语界面与语音、航空缩写 HUD、深浅双主题、自然整句 `km/h` 播报与起飞简报）。
+> **实机演示（Bilibili）**：[BV1Kt1ZzuERM](https://www.bilibili.com/video/BV1Kt1ZzuERM)（录制于 v0.1.1；**v1.0.1** 已支持中英双语界面与语音、公麦播报（虚拟麦克风）、航空缩写 HUD、深浅双主题、自然整句 `km/h` 播报与起飞简报）。
 
 为《ALL PASSENGERS BUCKLE UP》Demo（Bonkworks，UE 5.8）打造的**非官方**语音与 HUD 副驾。纯外部只读（仅 `PROCESS_VM_READ | PROCESS_QUERY_INFORMATION` + `ReadProcessMemory`，不注入、不改文件、无运行时联网），所有语音离线播放。
 
@@ -30,7 +30,7 @@
 
 ## 2 分钟上手
 
-1. 解压 **`APBU-First-Officer-v1.0.0-win64-portable.zip`**（保持 `assets\` 与 `apbu-first-officer.exe` 同目录；有提供时也可用 `*-setup.exe` 安装包）。
+1. 解压 **`APBU-First-Officer-v1.0.1-win64-portable.zip`**（保持 `assets\` 与 `apbu-first-officer.exe` 同目录；有提供时也可用 `*-setup.exe` 安装包）。
 2. 按 3 步首次引导完成显示与风格设置（右上角可随时切换 **深色/浅色** 与 **中文/EN**）。
 3. 游戏内将显示模式设为 **无边框窗口化**（独占全屏会遮挡悬浮条，语音不受影响）。
 4. 坐上主驾 / 副驾位后，HUD 自动浮出并开始播报。
