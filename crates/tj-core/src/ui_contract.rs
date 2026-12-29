@@ -165,6 +165,7 @@ pub struct EngineDiagnostics {
 
 /// Commands sent from `tj-app` to the `tj-core` Engine thread (`T2`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum AppCommand {
     /// Apply a config snapshot. `revision` is the store's monotonic config revision so T2 can
     /// drop a stale snapshot that arrives after a newer one (command queue vs latest-slot).
@@ -205,6 +206,19 @@ impl UserConfig {
         } else {
             AudioConfig::default().volume
         };
+        self.audio.mic_broadcast_volume = if self.audio.mic_broadcast_volume.is_finite() {
+            self.audio.mic_broadcast_volume.clamp(0.0, 1.0)
+        } else {
+            AudioConfig::default().mic_broadcast_volume
+        };
+        if let Some(dev) = self.audio.mic_broadcast_device.as_mut() {
+            let trimmed = dev.trim();
+            if trimmed.is_empty() {
+                self.audio.mic_broadcast_device = None;
+            } else if trimmed.len() != dev.len() {
+                *dev = trimmed.to_string();
+            }
+        }
         self.hud.opacity = if self.hud.opacity.is_finite() {
             self.hud.opacity.clamp(0.35, 1.0)
         } else {
@@ -218,10 +232,22 @@ impl UserConfig {
         if self.audio.last_zh_pack == Some(VoicePackId::ProNavEn) {
             self.audio.last_zh_pack = None;
         }
-        if self.audio.voice_pack != VoicePackId::ProNavEn {
-            self.audio.last_zh_pack = Some(self.audio.voice_pack);
-        } else if self.general.language == UiLanguage::ZhCn {
-            self.audio.voice_pack = self.audio.last_zh_pack.unwrap_or(VoicePackId::ProNav);
+        match self.general.language {
+            UiLanguage::ZhCn => {
+                if self.audio.voice_pack == VoicePackId::ProNavEn {
+                    self.audio.voice_pack = self.audio.last_zh_pack.unwrap_or(VoicePackId::ProNav);
+                }
+                self.audio.last_zh_pack = Some(self.audio.voice_pack);
+            }
+            UiLanguage::EnUs => {
+                // Only record a ZH preference when no valid one is already stored, so malformed
+                // TOML (`language=en_us, voice_pack=pro_nav, last_zh_pack=meme_copilot`) keeps meme.
+                if self.audio.last_zh_pack.is_none()
+                    && self.audio.voice_pack != VoicePackId::ProNavEn
+                {
+                    self.audio.last_zh_pack = Some(self.audio.voice_pack);
+                }
+            }
         }
         self.audio.voice_pack =
             VoicePackId::effective_for_language(self.general.language, self.audio.voice_pack);
@@ -255,6 +281,17 @@ pub struct AudioConfig {
     pub earcon_enabled: bool,
     /// Whether `Crashed` / `DitchedWater` is announced while in Standby mode (default `true`).
     pub announce_crash_in_standby: bool,
+    /// Optional playback endpoint name (e.g. `CABLE Input (VB-Audio Virtual Cable)`) for public
+    /// mic broadcast. Enable state itself is strictly runtime-only and always boots `false`.
+    #[serde(default)]
+    pub mic_broadcast_device: Option<String>,
+    /// Independent master volume `0.0..=1.0` for public mic broadcast output.
+    #[serde(default = "default_mic_broadcast_volume")]
+    pub mic_broadcast_volume: f32,
+}
+
+fn default_mic_broadcast_volume() -> f32 {
+    0.85
 }
 
 /// `[categories]` configuration section (exact 5 canonical categories).
@@ -317,6 +354,7 @@ pub struct HotkeyConfig {
     pub toggle_drag_lock: String,
     pub cycle_voice_pack: String,
     pub cycle_guidance_tier: String,
+    pub toggle_mic_broadcast: String,
 }
 
 impl Default for UserConfig {
@@ -343,6 +381,8 @@ impl Default for AudioConfig {
             muted: false,
             earcon_enabled: true,
             announce_crash_in_standby: true,
+            mic_broadcast_device: None,
+            mic_broadcast_volume: default_mic_broadcast_volume(),
         }
     }
 }
@@ -384,6 +424,7 @@ impl Default for HotkeyConfig {
             toggle_drag_lock: "Ctrl+Alt+L".into(),
             cycle_voice_pack: "Ctrl+Alt+V".into(),
             cycle_guidance_tier: "Ctrl+Alt+G".into(),
+            toggle_mic_broadcast: "Ctrl+Alt+Shift+B".into(),
         }
     }
 }

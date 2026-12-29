@@ -51,6 +51,18 @@ impl FuelMonitor {
         eta_sec: Option<u32>,
         out: &mut Vec<DomainEvent>,
     ) {
+        self.update_with_role(snap, dt_ms, eta_sec, true, out);
+    }
+
+    /// Role-aware fuel monitor update so Standby does not burn cockpit fuel cooldowns.
+    pub fn update_with_role(
+        &mut self,
+        snap: &GameSnapshot,
+        dt_ms: u64,
+        eta_sec: Option<u32>,
+        is_cockpit: bool,
+        out: &mut Vec<DomainEvent>,
+    ) {
         let Some(f) = snap.flight else {
             return;
         };
@@ -70,16 +82,21 @@ impl FuelMonitor {
             self.samples.clear();
             self.burn_rate_per_s = None;
         } else {
-            if let Some(&(_, prev_fuel)) = self.samples.back() {
-                if f.fuel - prev_fuel > 0.05 {
+            if let Some(&(prev_t, prev_fuel)) = self.samples.back() {
+                if now_ms < prev_t || f.fuel - prev_fuel > 0.05 {
                     self.samples.clear();
                     self.burn_rate_per_s = None;
-                    self.last_caution_ms = None;
+                    if f.fuel - prev_fuel > 0.05 {
+                        self.last_caution_ms = None;
+                    }
                 }
             }
 
-            // Maintain 30 s FIFO ring buffer
+            // Maintain bounded 30 s FIFO ring buffer (hard cap prevents growth on frozen timestamps).
             self.samples.push_back((now_ms, f.fuel));
+            while self.samples.len() > 600 {
+                self.samples.pop_front();
+            }
             while let Some(&(t_old, _)) = self.samples.front() {
                 if now_ms.saturating_sub(t_old) > 30_000 {
                     self.samples.pop_front();
@@ -120,10 +137,10 @@ impl FuelMonitor {
             _ => None,
         };
 
-        // FuelLowCritical (P1, ALL tiers)
+        // FuelLowCritical (P1, ALL tiers) — only consume cooldown when in cockpit
         let crit_cond = f.fuel <= 0.12
             || matches!((eta_sec, projected), (Some(eta), Some(proj)) if eta > 20 && proj < 0.02 && f.fuel < 0.30);
-        if crit_cond {
+        if is_cockpit && crit_cond {
             let since = *self.critical_since_ms.get_or_insert(now_ms);
             if now_ms.saturating_sub(since) >= 3_000
                 && self
@@ -143,7 +160,7 @@ impl FuelMonitor {
         // FuelLowCaution (P2, Standard/Detailed)
         let caut_cond = f.fuel <= 0.25
             || matches!((eta_sec, projected), (Some(eta), Some(proj)) if eta > 30 && proj < 0.08 && f.fuel < 0.55);
-        if caut_cond && !crit_cond {
+        if is_cockpit && caut_cond && !crit_cond {
             let since = *self.caution_since_ms.get_or_insert(now_ms);
             if now_ms.saturating_sub(since) >= 5_000
                 && self
@@ -281,8 +298,14 @@ impl SystemsTracker {
         let Some(f) = snap.flight else {
             if !active_flight {
                 self.clear_active_emergencies();
+                // Preserve prev_phase across a transient missing-Plane frame into GameOver so the
+                // Crashed/Ditched edge is not swallowed on the following frame.
+                if !prev_active_flight {
+                    self.prev_phase = Some(snap.phase);
+                }
+            } else {
+                self.prev_phase = Some(snap.phase);
             }
-            self.prev_phase = Some(snap.phase);
             return;
         };
         let now_ms = snap.captured_at_ms;
@@ -295,17 +318,19 @@ impl SystemsTracker {
         // Crashed / Ditched rising edges (also catch direct active flight -> GameOver jump)
         let crash_phase_ok =
             active_flight || (snap.phase == FlightPhase::GameOver && prev_active_flight);
-        if crash_phase_ok && ditched && !self.prev_ditched {
-            out.push(DomainEvent::Ditched);
+        if crash_phase_ok {
+            if ditched && !self.prev_ditched {
+                out.push(DomainEvent::Ditched);
+            }
+            if crashed && !self.prev_crashed {
+                out.push(DomainEvent::Crashed {
+                    alt: f.alt,
+                    mid_air: airborne && f.alt > 20.0,
+                });
+            }
+            self.prev_ditched = ditched;
+            self.prev_crashed = crashed;
         }
-        if crash_phase_ok && crashed && !self.prev_crashed {
-            out.push(DomainEvent::Crashed {
-                alt: f.alt,
-                mid_air: airborne && f.alt > 20.0,
-            });
-        }
-        self.prev_ditched = ditched;
-        self.prev_crashed = crashed;
         self.prev_phase = Some(snap.phase);
 
         if !active_flight || crashed {
@@ -440,12 +465,12 @@ impl SystemsTracker {
             .is_some_and(|t| now_ms.saturating_sub(t) <= 1_500);
         if ap_phase_ok && self.prev_ap == Some(true) && !ap_on {
             if !engine_recent {
-                match f.ap_trip_at {
+                // Live telemetry uses -100.0 as the "no AP trip timestamp" sentinel; treat <= 0.0 as None.
+                match f.ap_trip_at.filter(|&ts| ts > 0.0) {
                     Some(ts) => {
-                        let trip_changed = ts > 0.0
-                            && self
-                                .prev_ap_trip_at
-                                .is_none_or(|prev_ts| (ts - prev_ts).abs() > 0.1);
+                        let trip_changed = self
+                            .prev_ap_trip_at
+                            .is_none_or(|prev_ts| (ts - prev_ts).abs() > 0.1);
                         if trip_changed {
                             self.pending_ap_trip_ms = None;
                             out.push(DomainEvent::AutopilotTripped { inferred: false });
@@ -454,14 +479,17 @@ impl SystemsTracker {
                         }
                     }
                     None => {
-                        self.pending_ap_trip_ms = None;
                         let power_recent = self
                             .last_power_trip_ms
                             .is_some_and(|t| now_ms.saturating_sub(t) <= 1_000);
                         let solo_standby =
                             session == SessionMode::Solo && role == RoleMode::Standby;
                         if power_recent || self.stall_active || self.gpws_active || solo_standby {
+                            self.pending_ap_trip_ms = None;
                             out.push(DomainEvent::AutopilotTripped { inferred: true });
+                        } else {
+                            // Keep 1-tick lag tolerance for a positive `ap_trip_at` arriving next frame.
+                            self.pending_ap_trip_ms = Some(now_ms);
                         }
                     }
                 }
@@ -470,11 +498,10 @@ impl SystemsTracker {
             }
         } else if let Some(trip_ms) = self.pending_ap_trip_ms {
             if ap_phase_ok && !ap_on && !engine_recent && now_ms.saturating_sub(trip_ms) <= 500 {
-                if let Some(ts) = f.ap_trip_at {
-                    let trip_changed = ts > 0.0
-                        && self
-                            .prev_ap_trip_at
-                            .is_none_or(|prev_ts| (ts - prev_ts).abs() > 0.1);
+                if let Some(ts) = f.ap_trip_at.filter(|&ts| ts > 0.0) {
+                    let trip_changed = self
+                        .prev_ap_trip_at
+                        .is_none_or(|prev_ts| (ts - prev_ts).abs() > 0.1);
                     if trip_changed {
                         self.pending_ap_trip_ms = None;
                         out.push(DomainEvent::AutopilotTripped { inferred: false });
@@ -487,7 +514,7 @@ impl SystemsTracker {
             }
         }
         self.prev_ap = Some(ap_on);
-        self.prev_ap_trip_at = f.ap_trip_at;
+        self.prev_ap_trip_at = f.ap_trip_at.filter(|&t| t.is_finite());
 
         // 6. Weather changes (debounce 1.0 s)
         if airborne {

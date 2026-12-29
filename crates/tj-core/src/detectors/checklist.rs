@@ -104,9 +104,9 @@ impl ChecklistTracker {
             self.update_pre_takeoff(snap, now_ms, out);
         }
 
-        // Post-takeoff Gear / Flaps latches (Cruise && Airborne && Rem > 12 km)
+        // Post-takeoff Gear / Flaps latches (Cruise && Airborne && Rem > 12 km && Cockpit)
         let far_from_dest = f.rem_m().is_none_or(|r| r > 12_000.0);
-        if snap.phase == FlightPhase::Cruise && airborne && !crashed && far_from_dest {
+        if is_cockpit && snap.phase == FlightPhase::Cruise && airborne && !crashed && far_from_dest {
             self.update_post_takeoff(now_ms, f.alt, f.flags, out);
         } else {
             self.gear_down_since_ms = None;
@@ -148,20 +148,23 @@ impl ChecklistTracker {
         let ramp_down = is_exterior_door_open(snap, StationKind::Ramp);
         let belt_on = f.flags.contains(FlightFlags::BELT);
 
-        // 1. Exterior doors
+        // 1. Exterior doors (2 s debounce when reopening after PreTakeoffReady was announced)
         if !open_doors.is_empty() {
             if !self.doors_latched {
-                self.doors_latched = true;
-                self.any_pre_takeoff_reminder = true;
-                self.ready_latched = false;
-                out.push(DomainEvent::PreTakeoffDoorsOpen {
-                    doors: open_doors.clone(),
-                });
-            } else if self.doors_reopen_since_ms.is_none() && self.ready_latched {
-                self.doors_reopen_since_ms = Some(now_ms);
-            } else if let Some(since) = self.doors_reopen_since_ms {
-                if now_ms.saturating_sub(since) >= 2_000 {
-                    self.doors_reopen_since_ms = None;
+                if self.ready_latched {
+                    let since = *self.doors_reopen_since_ms.get_or_insert(now_ms);
+                    if now_ms.saturating_sub(since) >= 2_000 {
+                        self.doors_reopen_since_ms = None;
+                        self.doors_latched = true;
+                        self.any_pre_takeoff_reminder = true;
+                        self.ready_latched = false;
+                        out.push(DomainEvent::PreTakeoffDoorsOpen {
+                            doors: open_doors.clone(),
+                        });
+                    }
+                } else {
+                    self.doors_latched = true;
+                    self.any_pre_takeoff_reminder = true;
                     self.ready_latched = false;
                     out.push(DomainEvent::PreTakeoffDoorsOpen {
                         doors: open_doors.clone(),

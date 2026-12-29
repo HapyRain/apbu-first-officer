@@ -101,9 +101,20 @@ impl HazardTracker {
         is_replay: bool,
         out: &mut Vec<DomainEvent>,
     ) {
+        self.update_with_context(snap, is_replay, true, out);
+    }
+
+    /// Role-aware hazard update so Standby does not consume cockpit-only cabin mess latches.
+    pub fn update_with_context(
+        &mut self,
+        snap: &GameSnapshot,
+        is_replay: bool,
+        is_cockpit: bool,
+        out: &mut Vec<DomainEvent>,
+    ) {
         // Strict phase gate: never emit hazards or keep stale lamps in Lobby / Results / GameOver / Landed
         if !snap.phase.allows_hazard_alerts() {
-            self.clear_all_active_hazards(snap.window_broken);
+            self.clear_all_active_hazards(snap.window_broken, snap.window_patched);
             return;
         }
 
@@ -113,7 +124,7 @@ impl HazardTracker {
             .flight
             .is_some_and(|f| f.flags.contains(FlightFlags::CRASHED));
         if crashed {
-            self.clear_all_active_hazards(snap.window_broken);
+            self.clear_all_active_hazards(snap.window_broken, snap.window_patched);
             return;
         }
 
@@ -212,11 +223,12 @@ impl HazardTracker {
         }
 
         // 3. Breach & WinBroken (active flight phases Takeoff..Approach)
-        // Mask out already-patched windows so mid-flight attaches never trigger false P0 breach.
-        let unpatched_win = snap.window_broken & !snap.window_patched;
-        let new_win_bits = unpatched_win & !self.prev_win_broken;
-        self.prev_win_broken = unpatched_win;
+        // Mask out already-patched windows and update baseline ONLY during active flight so a
+        // broken window observed in Boarding is never silently swallowed before takeoff.
         if snap.phase.is_active_flight() {
+            let unpatched_win = snap.window_broken & !snap.window_patched;
+            let new_win_bits = unpatched_win & !self.prev_win_broken;
+            self.prev_win_broken = unpatched_win;
             if new_win_bits != 0 || breach_hazard_slot.is_some() {
                 self.breach_absent_since_ms = None;
                 if !self.breach_active || new_win_bits != 0 {
@@ -236,6 +248,7 @@ impl HazardTracker {
             }
         } else {
             self.clear_airborne_hazards();
+            self.prev_win_broken = 0;
         }
 
         // 4. Icing (max(ice_l, ice_r) >= 0.20 OR valid Ice hazard >= 0.15)
@@ -291,8 +304,8 @@ impl HazardTracker {
             }
         }
 
-        // 6. Cabin mess (Puddle / Vomit / Leak / Overflow)
-        if snap.phase.is_active_flight() {
+        // 6. Cabin mess (Puddle / Vomit / Leak / Overflow) — only latch while in cockpit
+        if snap.phase.is_active_flight() && is_cockpit {
             for (kind, slot) in mess_samples {
                 let entry = self.mess.entry((kind, slot)).or_insert(MessSlotState {
                     active: false,
@@ -320,9 +333,9 @@ impl HazardTracker {
         self.mess.clear();
     }
 
-    fn clear_all_active_hazards(&mut self, window_broken: i16) {
+    fn clear_all_active_hazards(&mut self, window_broken: i16, window_patched: i16) {
         self.fires.clear();
         self.clear_airborne_hazards();
-        self.prev_win_broken = window_broken;
+        self.prev_win_broken = window_broken & !window_patched;
     }
 }

@@ -263,7 +263,14 @@ fn approach_landing_logic_no_gpws_when_configured_and_one_shot_cues() {
     let mut ev = Vec::new();
     let mut t = 0u64;
 
-    // 进入进近（480 m）→ ApproachEntered
+    // 先在 Cruise，再进入进近（480 m）→ ApproachEntered（中途附着保持静默）
+    coach.update(
+        &airborne_approach_snap(t, FlightPhase::Cruise, 520.0, -2.0, 0.0, 0.0, 90.0, configured),
+        400,
+        &mut ev,
+    );
+    assert!(ev.is_empty());
+    t += 400;
     coach.update(
         &airborne_approach_snap(t, FlightPhase::Approach, 480.0, -8.0, -2.0, 0.0, 80.0, configured),
         400,
@@ -561,23 +568,25 @@ fn flight_reset_on_seed_swap_and_second_pre_takeoff_ready() {
     let out1 = eng.process_event(SourceEvent::Snapshot(s.clone()), &cfg);
     assert!(out1.voices.iter().any(|v| v.clip_id == ClipId::PreTakeoffReady));
 
-    // Reopen door -> clears latch -> close door -> PreTakeoffReady fires a 2nd time
+    // Reopen door and hold >= 2 s (debounce after PreTakeoffReady) -> clears latch -> close -> Ready fires a 2nd time
     s.captured_at_ms = 4_000;
     s.stations.insert(
         StationKey { kind: StationKind::MainDoor, index: 0 },
         StationState { state: 1, timer: 0.0, progress: 0.0, occupied: false },
     );
     let _ = eng.process_event(SourceEvent::Snapshot(s.clone()), &cfg);
-    s.captured_at_ms = 5_000;
+    s.captured_at_ms = 6_100;
+    let _ = eng.process_event(SourceEvent::Snapshot(s.clone()), &cfg);
+    s.captured_at_ms = 6_500;
     s.stations.get_mut(&StationKey { kind: StationKind::MainDoor, index: 0 }).unwrap().state = 0;
     let out2 = eng.process_event(SourceEvent::Snapshot(s.clone()), &cfg);
     assert!(out2.voices.iter().any(|v| v.clip_id == ClipId::PreTakeoffReady));
 
     // Toggle belt sign off then on -> resets latch -> PreTakeoffReady fires again
-    s.captured_at_ms = 5_500;
+    s.captured_at_ms = 7_000;
     s.flight.as_mut().unwrap().flags -= FlightFlags::BELT;
     let _ = eng.process_event(SourceEvent::Snapshot(s.clone()), &cfg);
-    s.captured_at_ms = 5_800;
+    s.captured_at_ms = 7_300;
     s.flight.as_mut().unwrap().flags |= FlightFlags::BELT;
     let out3 = eng.process_event(SourceEvent::Snapshot(s.clone()), &cfg);
     assert!(out3.voices.iter().any(|v| v.clip_id == ClipId::PreTakeoffReady));

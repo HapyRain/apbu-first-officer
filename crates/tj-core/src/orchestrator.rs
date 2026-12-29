@@ -197,7 +197,8 @@ impl CopilotEngine {
         self.last_telemetry = None;
         self.last_checklist = ChecklistDots::default();
         self.role = RoleMode::Standby;
-        self.now_ms = 0;
+        self.session = SessionMode::Solo;
+        self.crew_count = 0;
     }
 
     /// Applies an updated [`UserConfig`] immediately (e.g. while paused in replay or between
@@ -206,6 +207,10 @@ impl CopilotEngine {
         if self.last_config != *config {
             let lang_changed = self.last_config.general.language != config.general.language;
             self.last_config = config.clone();
+            self.last_config.audio.voice_pack = crate::VoicePackId::effective_for_language(
+                config.general.language,
+                config.audio.voice_pack,
+            );
             if lang_changed {
                 self.caption_pill = None;
             }
@@ -284,8 +289,8 @@ impl CopilotEngine {
                 world_epoch,
                 captured_at_ms,
             } => {
-                self.now_ms = captured_at_ms;
                 self.reset_world(world_epoch);
+                self.now_ms = captured_at_ms;
                 self.prev_world_epoch = Some(world_epoch);
                 self.phase = FlightPhase::Lobby;
                 self.last_domain_events.push(DomainEvent::WorldReset {
@@ -353,58 +358,73 @@ impl CopilotEngine {
 
     fn process_snapshot(
         &mut self,
-        snap: &GameSnapshot,
+        raw_snap: &GameSnapshot,
         config: &UserConfig,
         step: &mut EngineStepOutput,
     ) {
         self.snapshots_processed = self.snapshots_processed.saturating_add(1);
-        let now_ms = snap.captured_at_ms.max(self.now_ms);
-        self.now_ms = now_ms;
 
-        // 1. Detect World Reset vs Flight Reset
-        // Exclude Lobby (where Lobby(None) emits phase_start = 0.0) from rollback detection.
-        let phase_rollback = snap.phase != FlightPhase::Lobby
+        // 1. Detect World Reset vs Flight Reset (check world reset BEFORE clamping `now_ms`,
+        //    so a new world starts cleanly at its own clock origin).
+        // Exclude Lobby (where Lobby(None) emits phase_start = 0.0) and transient 0.0 reads
+        // from rollback detection so a single uninitialized frame cannot wipe live flight state.
+        let phase_rollback = raw_snap.phase != FlightPhase::Lobby
+            && raw_snap.phase_start > 0.0
             && self
                 .prev_phase_start
-                .is_some_and(|prev_ps| snap.phase_start + 10.0 < prev_ps);
+                .is_some_and(|prev_ps| raw_snap.phase_start + 10.0 < prev_ps);
         let world_changed = self
             .prev_world_epoch
-            .is_some_and(|prev| snap.world_epoch != prev)
+            .is_some_and(|prev| raw_snap.world_epoch != prev)
             || phase_rollback;
 
-        let cur_dest = snap.flight.map(|f| f.dest_x);
-        let cur_seed = snap.contract.as_ref().map(|c| c.seed);
+        let cur_dest = raw_snap.flight.map(|f| f.dest_x);
+        let cur_seed = raw_snap.contract.as_ref().map(|c| c.seed);
         if world_changed {
-            self.reset_world(snap.world_epoch);
+            self.reset_world(raw_snap.world_epoch);
+            self.now_ms = raw_snap.captured_at_ms;
             self.last_domain_events.push(DomainEvent::WorldReset {
                 world_epoch: self.world_epoch,
                 flight_epoch: self.flight_epoch,
             });
             step.clear_audio_queue = Some(false);
-        } else if let Some(prev_phase) = self.prev_phase {
-            let entering_lobby =
-                prev_phase != FlightPhase::Lobby && snap.phase == FlightPhase::Lobby;
-            let entering_boarding =
-                prev_phase != FlightPhase::Boarding && snap.phase == FlightPhase::Boarding;
-            let seed_changed = matches!(
-                (self.prev_contract_seed, cur_seed),
-                (Some(p), Some(c)) if p != c
-            );
-            let dest_changed = matches!(
-                (self.prev_dest_x, cur_dest),
-                (Some(p), Some(c)) if (c - p).abs() > 500.0
-            );
-            let contract_swapped = prev_phase == FlightPhase::Boarding
-                && snap.phase == FlightPhase::Boarding
-                && (seed_changed || dest_changed);
+        } else {
+            self.now_ms = raw_snap.captured_at_ms.max(self.now_ms);
+            if let Some(prev_phase) = self.prev_phase {
+                let entering_lobby =
+                    prev_phase != FlightPhase::Lobby && raw_snap.phase == FlightPhase::Lobby;
+                let entering_boarding = prev_phase != FlightPhase::Boarding
+                    && raw_snap.phase == FlightPhase::Boarding;
+                let seed_changed = matches!(
+                    (self.prev_contract_seed, cur_seed),
+                    (Some(p), Some(c)) if p != c
+                );
+                let dest_changed = matches!(
+                    (self.prev_dest_x, cur_dest),
+                    (Some(p), Some(c)) if (c - p).abs() > 500.0
+                );
+                let contract_swapped = prev_phase == FlightPhase::Boarding
+                    && raw_snap.phase == FlightPhase::Boarding
+                    && (seed_changed || dest_changed);
 
-            if entering_lobby || entering_boarding || contract_swapped {
-                self.reset_flight();
-                self.last_domain_events.push(DomainEvent::FlightReset {
-                    flight_epoch: self.flight_epoch,
-                });
+                if entering_lobby || entering_boarding || contract_swapped {
+                    self.reset_flight();
+                    self.last_domain_events.push(DomainEvent::FlightReset {
+                        flight_epoch: self.flight_epoch,
+                    });
+                }
             }
         }
+        let now_ms = self.now_ms;
+        let mono_snap_owned;
+        let snap = if raw_snap.captured_at_ms < now_ms {
+            let mut s = raw_snap.clone();
+            s.captured_at_ms = now_ms;
+            mono_snap_owned = s;
+            &mono_snap_owned
+        } else {
+            raw_snap
+        };
         self.world_epoch = snap.world_epoch;
         self.prev_world_epoch = Some(snap.world_epoch);
 
@@ -462,15 +482,25 @@ impl CopilotEngine {
 
         self.checklist.update(snap, role, &mut events);
         self.approach
-            .update_with_replay(snap, self.is_replay, &mut events);
+            .update_with_context(snap, self.is_replay, role.is_cockpit(), &mut events);
         self.hazards
-            .update_with_replay(snap, self.is_replay, &mut events);
+            .update_with_context(snap, self.is_replay, role.is_cockpit(), &mut events);
         self.kitchen_fire
             .update(snap, self.hazards.has_active_fire_or_breach(), &mut events);
         self.fuel
-            .update(snap, dt_ms, nav_out.eta_sec, &mut events);
+            .update_with_role(snap, dt_ms, nav_out.eta_sec, role.is_cockpit(), &mut events);
         self.systems
             .update_with_replay(snap, self.is_replay, role, session, &mut events);
+
+        // If TakeoffStarted fired before contract data arrived, upgrade once when it appears in Takeoff.
+        if snap.phase == FlightPhase::Takeoff
+            && snap.contract.is_some()
+            && self.latched_keys.contains("takeoff_awaiting_contract")
+            && !self.latched_keys.contains("takeoff_map_briefing")
+        {
+            self.latched_keys.remove("takeoff_awaiting_contract");
+            events.push(DomainEvent::TakeoffStarted);
+        }
 
         // 4. Update cached UiViewModel fields (including active_alerts) before routing
         //    events so routine P3 advisories can see current-tick emergencies immediately.
@@ -510,7 +540,7 @@ impl CopilotEngine {
                     clip_id: req.clip_id,
                     extra_active_count: extra,
                     shown_at_ms: now_ms,
-                    expires_at_ms: now_ms.saturating_add(4_000),
+                    expires_at_ms: now_ms.saturating_add(req.ttl_ms.clamp(4_000, 15_000) as u64),
                 });
             }
         }
@@ -519,8 +549,13 @@ impl CopilotEngine {
         if !(snap.phase == FlightPhase::Lobby && snap.phase_start == 0.0) {
             self.prev_phase_start = Some(snap.phase_start);
         }
-        self.prev_dest_x = cur_dest;
-        self.prev_contract_seed = cur_seed;
+        // Keep last known contract seed / destination across transient None frames during Boarding.
+        if let Some(dest) = cur_dest {
+            self.prev_dest_x = Some(dest);
+        }
+        if let Some(seed) = cur_seed {
+            self.prev_contract_seed = Some(seed);
+        }
         self.prev_role = Some(role);
         self.prev_session = Some(session);
         self.last_domain_events.extend(events);
@@ -571,8 +606,9 @@ impl CopilotEngine {
             },
 
             DomainEvent::PreTakeoffDoorsOpen { doors } => {
-                // Reopening doors invalidates the previous PreTakeoffReady announcement.
+                // Reopening doors invalidates the previous PreTakeoffReady announcement and its cooldown.
                 self.latched_keys.remove("pre_takeoff_ready");
+                self.cooldowns.remove("pre_takeoff_doors");
                 let clip = if doors.len() >= 2 {
                     ClipId::PreTakeoffDoorsMulti
                 } else {
@@ -624,9 +660,13 @@ impl CopilotEngine {
                 self.try_emit_clip(ClipId::PreTakeoffReady, "pre_takeoff_ready", config, now_ms, step);
             }
             DomainEvent::TakeoffStarted => {
-                // Emit the higher-priority briefing instead of TakeoffStarted when present so
-                // the HUD caption and spoken audio never start out of order.
-                let briefing_emitted = if let Some(contract) = snap.contract.as_ref() {
+                // Only emit TakeoffMapBriefing when the airport biome is known so caption & voice
+                // always match; if contract is temporarily absent, remember to upgrade once on arrival.
+                let known_contract = snap
+                    .contract
+                    .as_ref()
+                    .filter(|c| airport_name_zh(c.biome).is_some());
+                let briefing_emitted = if let Some(contract) = known_contract {
                     let dominant_weather = dominant_contract_weather(&contract.weather_cells);
                     let has_ridge = contract.ridge_x.is_some_and(|x| x > 500.0)
                         && contract.ridge_alt.is_some_and(|a| a > 80.0);
@@ -683,7 +723,12 @@ impl CopilotEngine {
                 };
                 if briefing_emitted {
                     self.latched_keys.insert("takeoff_started".to_owned());
+                    self.latched_keys.remove("takeoff_awaiting_contract");
                 } else {
+                    if snap.contract.is_none() {
+                        self.latched_keys
+                            .insert("takeoff_awaiting_contract".to_owned());
+                    }
                     self.try_emit_clip(
                         ClipId::TakeoffStarted,
                         "takeoff_started",
@@ -781,6 +826,7 @@ impl CopilotEngine {
                 self.try_emit_clip(ClipId::NavBackOnRoute, "nav_back_on_route", config, now_ms, step);
             }
             DomainEvent::UpcomingTurnAhead {
+                vertex_idx,
                 dist_km,
                 direction,
                 ..
@@ -794,9 +840,11 @@ impl CopilotEngine {
                 // Caption and speech use the same 0.5 km-rounded distance spoken by the tokens.
                 let shown_km = round_half_km(*dist_km);
                 let is_en = config.general.language == UiLanguage::EnUs;
-                self.try_emit_clip_dynamic(
+                let cooldown_key = format!("nav_upcoming_turn_{vertex_idx}");
+                self.try_emit_clip_dynamic_keyed(
                     clip,
                     "nav_upcoming_turn",
+                    &cooldown_key,
                     || {
                         let caption = if is_en {
                             format!(
@@ -854,7 +902,12 @@ impl CopilotEngine {
                     step,
                 );
             }
-            DomainEvent::UpcomingWeatherCellAhead { dist_km, kind, .. } => {
+            DomainEvent::UpcomingWeatherCellAhead {
+                cell_idx,
+                dist_km,
+                kind,
+                ..
+            } => {
                 let (clip, label, label_en) = match kind {
                     WeatherKind::Storm => (ClipId::NavUpcomingWeatherStorm, "雷暴区", "STRM"),
                     WeatherKind::Ice => (ClipId::NavUpcomingWeatherIce, "结冰区", "ICE"),
@@ -869,9 +922,11 @@ impl CopilotEngine {
                 let shown_km = round_half_km(*dist_km);
                 let kind = *kind;
                 let is_en = config.general.language == UiLanguage::EnUs;
-                self.try_emit_clip_dynamic(
+                let cooldown_key = format!("nav_upcoming_weather_{cell_idx}");
+                self.try_emit_clip_dynamic_keyed(
                     clip,
                     "nav_upcoming_weather",
+                    &cooldown_key,
                     || {
                         let caption = if is_en {
                             format!("{shown_km:.1} km · {label_en} ahead")
@@ -1184,13 +1239,15 @@ impl CopilotEngine {
                 self.try_emit_clip(clip, "kitchen_fire", config, now_ms, step);
             }
             DomainEvent::KitchenFireCleared => {
-                self.try_emit_clip(
-                    ClipId::KitchenFireCleared,
-                    "kitchen_fire_cleared",
-                    config,
-                    now_ms,
-                    step,
-                );
+                if !self.hazards.has_active_fire_or_breach() {
+                    self.try_emit_clip(
+                        ClipId::KitchenFireCleared,
+                        "kitchen_fire_cleared",
+                        config,
+                        now_ms,
+                        step,
+                    );
+                }
             }
             DomainEvent::BreachDetected { .. } => {
                 let clip = if is_multi {
@@ -1347,12 +1404,35 @@ impl CopilotEngine {
     where
         F: FnOnce() -> (String, Vec<SpeechToken>),
     {
-        let Some(policy) = self.admit_clip(clip_id, event_key, config, now_ms, false, false)
+        self.try_emit_clip_dynamic_keyed(clip_id, event_key, event_key, build, config, now_ms, step)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_emit_clip_dynamic_keyed<F>(
+        &mut self,
+        clip_id: ClipId,
+        event_key: &'static str,
+        cooldown_key: &str,
+        build: F,
+        config: &UserConfig,
+        now_ms: u64,
+        step: &mut EngineStepOutput,
+    ) -> bool
+    where
+        F: FnOnce() -> (String, Vec<SpeechToken>),
+    {
+        let Some(policy) =
+            self.admit_clip_keyed(clip_id, cooldown_key, config, now_ms, false, false)
         else {
             return false;
         };
         let (caption, spoken_tokens) = build();
-        self.push_voice(policy, clip_id, event_key, caption, spoken_tokens, now_ms, step);
+        let req_event_key = if cooldown_key == event_key {
+            Cow::Borrowed(event_key)
+        } else {
+            Cow::Owned(cooldown_key.to_owned())
+        };
+        self.push_voice_cow(policy, clip_id, req_event_key, caption, spoken_tokens, now_ms, step);
         true
     }
 
@@ -1367,9 +1447,14 @@ impl CopilotEngine {
         bypass_standby: bool,
         bypass_cooldown: bool,
     ) -> bool {
-        let Some(policy) =
-            self.admit_clip(clip_id, event_key, config, now_ms, bypass_standby, bypass_cooldown)
-        else {
+        let Some(policy) = self.admit_clip_keyed(
+            clip_id,
+            event_key,
+            config,
+            now_ms,
+            bypass_standby,
+            bypass_cooldown,
+        ) else {
             return false;
         };
         let caption = if config.general.language == UiLanguage::EnUs {
@@ -1391,10 +1476,10 @@ impl CopilotEngine {
 
     /// Runs the tier / category / standby / latch / cooldown gates. On success the latch or
     /// cooldown timestamp is recorded and the clip policy is returned.
-    fn admit_clip(
+    fn admit_clip_keyed(
         &mut self,
         clip_id: ClipId,
-        event_key: &'static str,
+        cooldown_key: &str,
         config: &UserConfig,
         now_ms: u64,
         bypass_standby: bool,
@@ -1424,19 +1509,19 @@ impl CopilotEngine {
 
         // 4. Latch / Cooldown gate
         if policy.latched {
-            if self.latched_keys.contains(event_key) {
+            if self.latched_keys.contains(cooldown_key) {
                 return None;
             }
-            self.latched_keys.insert(event_key.to_owned());
+            self.latched_keys.insert(cooldown_key.to_owned());
         } else if !bypass_cooldown && policy.cooldown_ms > 0 {
-            if let Some(&last_ms) = self.cooldowns.get(event_key) {
+            if let Some(&last_ms) = self.cooldowns.get(cooldown_key) {
                 if now_ms.saturating_sub(last_ms) < policy.cooldown_ms as u64 {
                     return None;
                 }
             }
         }
 
-        self.cooldowns.insert(event_key.to_owned(), now_ms);
+        self.cooldowns.insert(cooldown_key.to_owned(), now_ms);
         Some(policy)
     }
 
@@ -1451,6 +1536,28 @@ impl CopilotEngine {
         now_ms: u64,
         step: &mut EngineStepOutput,
     ) {
+        self.push_voice_cow(
+            policy,
+            clip_id,
+            Cow::Borrowed(event_key),
+            caption,
+            spoken_tokens,
+            now_ms,
+            step,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_voice_cow(
+        &mut self,
+        policy: ClipPolicy,
+        clip_id: ClipId,
+        event_key: Cow<'static, str>,
+        caption: String,
+        spoken_tokens: Vec<SpeechToken>,
+        now_ms: u64,
+        step: &mut EngineStepOutput,
+    ) {
         self.voice_requests_emitted = self.voice_requests_emitted.saturating_add(1);
         step.voices.push(VoiceRequest {
             clip_id,
@@ -1458,7 +1565,7 @@ impl CopilotEngine {
             ttl_ms: policy.ttl_ms,
             caption,
             category: policy.category,
-            event_key: Cow::Borrowed(event_key),
+            event_key,
             created_at_ms: now_ms,
             spoken_tokens,
             language: self.last_config.general.language,

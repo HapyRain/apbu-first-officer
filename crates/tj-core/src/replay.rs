@@ -309,6 +309,11 @@ impl SnapshotSource for SnapLogReplaySource {
             return Some(self.prepare_restart());
         }
 
+        // Check EOF before parking on pause so pausing right at the end still publishes finished=true.
+        if self.cursor >= self.snapshots.len() {
+            return self.wait_after_eof();
+        }
+
         // Wait while paused in realtime mode
         if matches!(self.speed, ReplaySpeed::Realtime(_)) {
             while self.controller.is_paused() {
@@ -323,8 +328,6 @@ impl SnapshotSource for SnapLogReplaySource {
         }
 
         let Some(mut snap) = self.snapshots.get(self.cursor).cloned() else {
-            // EOF: Instant/test mode ends immediately (`None`, as before). Realtime mode parks
-            // the source thread at EOF so "从头重播" (ReplayCommand::Restart) can revive it.
             return self.wait_after_eof();
         };
 
@@ -652,7 +655,7 @@ fn parse_phase(s: &str) -> Option<(FlightPhase, f32)> {
     let ps = if ps_str == "None" {
         0.0
     } else {
-        parse_finite_f32(ps_str).unwrap_or(0.0)
+        parse_finite_f32(ps_str)?
     };
     Some((phase, ps))
 }

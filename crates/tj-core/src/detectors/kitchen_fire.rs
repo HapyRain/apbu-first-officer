@@ -70,6 +70,8 @@ impl KitchenFireDetector {
                         if self.prev_mw_state != Some(3) {
                             self.mw3_entered_ms = Some(now_ms);
                             self.mw_done_alerted = false;
+                            // New microwave cycle invalidates any previous burnt-cycle correlation.
+                            self.mw_burnt_at_ms = None;
                         } else if let Some(entered) = self.mw3_entered_ms {
                             let held_ms = now_ms.saturating_sub(entered);
                             if held_ms >= 7_000 && !self.mw_done_alerted {
@@ -79,10 +81,12 @@ impl KitchenFireDetector {
                                 });
                             }
                         }
-                    } else if self.prev_mw_state == Some(3) && mw == 0 {
+                    } else if self.prev_mw_state == Some(3) {
                         if let Some(entered) = self.mw3_entered_ms.take() {
                             if now_ms.saturating_sub(entered) >= 6_000 {
                                 self.mw_burnt_at_ms = Some(now_ms);
+                            } else if mw == 0 {
+                                self.mw_burnt_at_ms = None;
                             }
                         }
                         self.mw_done_alerted = false;
@@ -140,7 +144,6 @@ impl KitchenFireDetector {
         } else if let Some(last_drop) = self.last_drop_ms {
             if now_ms.saturating_sub(last_drop) > 3_000 {
                 if self.kitchen_fire_active {
-                    self.kitchen_fire_active = false;
                     out.push(DomainEvent::KitchenFireCleared);
                 }
                 self.reset_bleed();

@@ -361,6 +361,7 @@ pub enum DomainEvent {
     },
     BackOnRoute,
     UpcomingTurnAhead {
+        vertex_idx: usize,
         dist_km: f32,
         direction: TurnDirection,
         turn_deg: f32,
@@ -372,6 +373,7 @@ pub enum DomainEvent {
         recommended_alt_m: f32,
     },
     UpcomingWeatherCellAhead {
+        cell_idx: usize,
         dist_km: f32,
         kind: WeatherKind,
         power: f32,

@@ -84,6 +84,18 @@ impl ApproachCoach {
         is_replay: bool,
         out: &mut Vec<DomainEvent>,
     ) {
+        self.update_with_context(snap, is_replay, true, out);
+    }
+
+    /// Role-aware approach update so Standby never burns cockpit coaching latches while backup
+    /// GPWS, touchdown, and full-stop tracking remain active.
+    pub fn update_with_context(
+        &mut self,
+        snap: &GameSnapshot,
+        is_replay: bool,
+        is_cockpit: bool,
+        out: &mut Vec<DomainEvent>,
+    ) {
         let now_ms = snap.captured_at_ms;
         let Some(f) = snap.flight else {
             // Preserve prev_phase / prev_airborne so a missing Plane frame cannot swallow ApproachEntered.
@@ -93,8 +105,23 @@ impl ApproachCoach {
         let airborne = f.flags.contains(FlightFlags::AIRBORNE);
         let crashed = f.flags.contains(FlightFlags::CRASHED);
 
-        // Cruise -> Approach transition
-        if snap.phase == FlightPhase::Approach
+        // Reset per-approach latches on a go-around (Approach -> Cruise).
+        if self.prev_phase == Some(FlightPhase::Approach) && snap.phase == FlightPhase::Cruise {
+            self.approach_entered_latched = false;
+            self.flaps_latched = false;
+            self.belt_latched = false;
+            self.descent_latched = false;
+            self.flare_latched = false;
+            self.last_gear_emit_ms = None;
+            self.last_bank_ms = None;
+            self.last_backup_gpws_ms = None;
+            self.touchdown_latched = false;
+        }
+
+        // Cruise -> Approach transition (require prior phase so mid-flight attach stays quiet)
+        if self.prev_phase.is_some()
+            && is_cockpit
+            && snap.phase == FlightPhase::Approach
             && self.prev_phase != Some(FlightPhase::Approach)
             && !self.approach_entered_latched
         {
@@ -182,7 +209,7 @@ impl ApproachCoach {
             }
 
             // 1. ApproachGearMissing (Alt < 300 m && !GEAR for >= 1.0 s, cd 15 s)
-            if f.alt < 300.0 && !gear {
+            if is_cockpit && f.alt < 300.0 && !gear {
                 let since = *self.gear_missing_since_ms.get_or_insert(now_ms);
                 if now_ms.saturating_sub(since) >= 1_000
                     && self
@@ -197,7 +224,7 @@ impl ApproachCoach {
             }
 
             // 2. ApproachFlapsMissing (Alt < 220 m && GEAR && !FLAPS for >= 2.0 s, once)
-            if f.alt < 220.0 && gear && !flaps && !self.flaps_latched {
+            if is_cockpit && f.alt < 220.0 && gear && !flaps && !self.flaps_latched {
                 let since = *self.flaps_missing_since_ms.get_or_insert(now_ms);
                 if now_ms.saturating_sub(since) >= 2_000 {
                     self.flaps_latched = true;
@@ -208,7 +235,7 @@ impl ApproachCoach {
             }
 
             // 3. ApproachBeltSignOff (Alt < 350 m && !BELT for >= 3.0 s, once)
-            if f.alt < 350.0 && !belt && !self.belt_latched {
+            if is_cockpit && f.alt < 350.0 && !belt && !self.belt_latched {
                 let since = *self.belt_off_since_ms.get_or_insert(now_ms);
                 if now_ms.saturating_sub(since) >= 3_000 {
                     self.belt_latched = true;
@@ -219,8 +246,9 @@ impl ApproachCoach {
             }
 
             // 4. DescentTooFast：低空（40–150 m）且 VS < -16 m/s，每次进近只提醒一次。
-            let too_fast =
-                (DESCENT_MIN_ALT_M..DESCENT_MAX_ALT_M).contains(&f.alt) && f.vs < DESCENT_VS_MPS;
+            let too_fast = is_cockpit
+                && (DESCENT_MIN_ALT_M..DESCENT_MAX_ALT_M).contains(&f.alt)
+                && f.vs < DESCENT_VS_MPS;
             if too_fast && !self.descent_latched {
                 let since = *self.descent_fast_since_ms.get_or_insert(now_ms);
                 let debounce = if replay { 500 } else { 900 };
@@ -236,7 +264,8 @@ impl ApproachCoach {
             }
 
             // 5. Flare cue：贴近地面的最后几米（2–20 m），下降率偏大或机头下俯时才提示一次。
-            let flare = (FLARE_MIN_ALT_M..FLARE_MAX_ALT_M).contains(&f.alt)
+            let flare = is_cockpit
+                && (FLARE_MIN_ALT_M..FLARE_MAX_ALT_M).contains(&f.alt)
                 && (f.vs < FLARE_VS_MPS
                     || (f.pitch < FLARE_PITCH_DEG && f.vs < FLARE_PITCH_VS_MPS));
             if flare && !self.flare_latched {
@@ -254,7 +283,7 @@ impl ApproachCoach {
             }
 
             // 6. Bank too steep (Alt < 120 m && |Roll| > 20 deg for >= 1.2 s, cd 12 s)
-            if f.alt < 120.0 && f.roll.abs() > 20.0 {
+            if is_cockpit && f.alt < 120.0 && f.roll.abs() > 20.0 {
                 let since = *self.bank_steep_since_ms.get_or_insert(now_ms);
                 if now_ms.saturating_sub(since) >= 1_200
                     && self

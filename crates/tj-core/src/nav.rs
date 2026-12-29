@@ -64,7 +64,11 @@ struct ActiveThreatState {
     kind: ThreatKind,
     born_bits: u32,
     seen_at_ms: u64,
+    announced: bool,
 }
+
+const MAX_ROUTE_HIST_LEN: usize = 64;
+const MAX_OFF_HIST_LEN: usize = 32;
 
 /// Stateful navigation, milestone, ETA, off-route direction, and threat propagation tracker.
 #[derive(Debug, Default)]
@@ -91,8 +95,10 @@ pub struct NavTracker {
     has_announced_off_route: bool,
     last_off_route_emit_ms: Option<u64>,
 
-    // Active threat propagation
+    // Active threat propagation & world-clock anchor `(phase_start_bits, observed_at_ms)`
     active_threat: Option<ActiveThreatState>,
+    last_seen_phase_start: Option<u32>,
+    world_clock_anchor: Option<(u32, u64)>,
 
     // Lookahead navigation & cruise/pre-approach planning latches
     announced_turn_vertices: HashSet<usize>,
@@ -140,6 +146,26 @@ impl NavTracker {
         };
 
         let now_ms = snap.captured_at_ms;
+        if snap.phase_start.is_finite() && snap.phase_start > 0.0 {
+            let ps_bits = snap.phase_start.to_bits();
+            match self.last_seen_phase_start {
+                None => {
+                    // First frame (possibly mid-flight attach): record phase_start without assuming
+                    // it equals `now_ms`; only anchor once we observe an actual phase transition.
+                    self.last_seen_phase_start = Some(ps_bits);
+                }
+                Some(prev_bits) => {
+                    let changed = (f32::from_bits(prev_bits) - snap.phase_start).abs() > 0.05;
+                    if changed || self.world_clock_anchor.is_some_and(|(_, obs)| now_ms < obs) {
+                        self.last_seen_phase_start = Some(ps_bits);
+                        self.world_clock_anchor = Some((ps_bits, now_ms));
+                    }
+                }
+            }
+        } else {
+            self.last_seen_phase_start = None;
+            self.world_clock_anchor = None;
+        }
         let dt_s = (dt_ms as f32 / 1000.0).clamp(0.0, 5.0);
         let airborne = f.flags.contains(FlightFlags::AIRBORNE);
         let crashed = f.flags.contains(FlightFlags::CRASHED);
@@ -250,8 +276,19 @@ impl NavTracker {
             out.severity = OffRouteSeverity::OnCourse;
         }
 
-        // 4. Threat live propagation
-        self.update_threat(snap, now_ms, f.x, f.y, f.alt, f.heading, f.speed, airborne && !crashed && snap.phase.is_active_flight(), &mut out);
+        // 4. Threat live propagation (compute HUD indicator in all roles; defer voice latch in Standby)
+        self.update_threat(
+            snap,
+            now_ms,
+            f.x,
+            f.y,
+            f.alt,
+            f.heading,
+            f.speed,
+            airborne && !crashed && snap.phase.is_active_flight(),
+            is_cockpit,
+            &mut out,
+        );
 
         // 5. Lookahead navigation (upcoming turns, ridge, weather cells) & cruise/approach planning
         if is_cockpit {
@@ -345,6 +382,11 @@ impl NavTracker {
             return;
         }
 
+        if let Some(back) = self.route_hist.back() {
+            if now_ms < back.t_ms {
+                self.route_hist.clear();
+            }
+        }
         while let Some(front) = self.route_hist.front() {
             if now_ms.saturating_sub(front.t_ms) > 2_500 {
                 self.route_hist.pop_front();
@@ -389,6 +431,9 @@ impl NavTracker {
             y,
             off,
         });
+        while self.route_hist.len() > MAX_ROUTE_HIST_LEN {
+            self.route_hist.pop_front();
+        }
     }
 
     fn update_off_route(
@@ -399,11 +444,19 @@ impl NavTracker {
         source: NavAlgoSource,
         out: &mut NavOutput,
     ) {
-        // Rolling 3 s off-route slope for convergence suppression
+        // Rolling 3 s off-route slope for convergence suppression (hard-capped on frozen clocks)
+        if let Some(back) = self.off_hist.back() {
+            if now_ms < back.t_ms {
+                self.off_hist.clear();
+            }
+        }
         self.off_hist.push_back(OffRouteSample {
             t_ms: now_ms,
             off: off_route,
         });
+        while self.off_hist.len() > MAX_OFF_HIST_LEN {
+            self.off_hist.pop_front();
+        }
         while let Some(front) = self.off_hist.front() {
             if now_ms.saturating_sub(front.t_ms) > 3_000 {
                 self.off_hist.pop_front();
@@ -559,6 +612,7 @@ impl NavTracker {
         heading: f32,
         speed: f32,
         active_airborne: bool,
+        is_cockpit: bool,
         out: &mut NavOutput,
     ) {
         if !active_airborne {
@@ -589,22 +643,47 @@ impl NavTracker {
             }
         };
 
-        let seen_at_ms = if is_new {
+        let (seen_at_ms, already_announced) = if is_new {
             self.active_threat = Some(ActiveThreatState {
                 kind: threat.kind,
                 born_bits,
                 seen_at_ms: now_ms,
+                announced: false,
             });
-            now_ms
+            (now_ms, false)
         } else {
-            self.active_threat.map(|s| s.seen_at_ms).unwrap_or(now_ms)
+            let st = self.active_threat.unwrap();
+            (st.seen_at_ms, st.announced)
         };
 
-        let dt_s = (now_ms.saturating_sub(seen_at_ms) as f64 / 1000.0).clamp(0.0, 60.0);
-        let indicator = propagate_threat(&threat, dt_s, px as f64, py as f64, alt as f64, heading, speed);
+        // Prefer UE world-clock delta from `born_world_s` anchored via `phase_start` so mid-flight
+        // attach or brief airborne bounces keep threat extrapolation accurate.
+        let world_dt_s = self.world_clock_anchor.and_then(|(ps_bits, obs_ms)| {
+            if !threat.born_world_s.is_finite() || threat.born_world_s <= 0.0 {
+                return None;
+            }
+            let world_now_s =
+                f32::from_bits(ps_bits) as f64 + now_ms.saturating_sub(obs_ms) as f64 / 1000.0;
+            let dt = world_now_s - threat.born_world_s as f64;
+            (dt >= -0.5).then_some(dt.clamp(0.0, 60.0))
+        });
+        let dt_s = world_dt_s
+            .unwrap_or_else(|| (now_ms.saturating_sub(seen_at_ms) as f64 / 1000.0).clamp(0.0, 60.0));
+        let indicator = propagate_threat(
+            &threat,
+            dt_s,
+            px as f64,
+            py as f64,
+            alt as f64,
+            heading,
+            speed,
+        );
         out.threat = Some(indicator);
 
-        if is_new {
+        if is_cockpit && !already_announced {
+            if let Some(st) = self.active_threat.as_mut() {
+                st.announced = true;
+            }
             out.events.push(DomainEvent::ThreatDetected {
                 kind: threat.kind,
                 dist_m: indicator.dist_m,
@@ -671,6 +750,7 @@ impl NavTracker {
                                     TurnDirection::Right
                                 };
                                 out.events.push(DomainEvent::UpcomingTurnAhead {
+                                    vertex_idx: k,
                                     dist_km: dist / 1000.0,
                                     direction,
                                     turn_deg: delta.abs(),
@@ -739,6 +819,7 @@ impl NavTracker {
                         if (1_200.0..=4_500.0).contains(&edge_dist) {
                             self.announced_weather_cells.insert(idx);
                             out.events.push(DomainEvent::UpcomingWeatherCellAhead {
+                                cell_idx: idx,
                                 dist_km: edge_dist / 1000.0,
                                 kind: cell.kind,
                                 power: cell.power,
