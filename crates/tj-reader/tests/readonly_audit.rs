@@ -32,6 +32,23 @@ fn strip_comments(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        // Preserve string literals so `"//"` or `"/*"` never swallows code after them.
+        if bytes[i] == b'"' {
+            out.push('"');
+            i += 1;
+            while i < bytes.len() {
+                out.push(bytes[i] as char);
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    out.push(bytes[i] as char);
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
         if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
@@ -71,11 +88,24 @@ fn contains_unsafe_keyword(code: &str) -> bool {
 
 const FORBIDDEN_HEX_CONSTANTS: &[&str] = &["0x0020", "0x1f0fff", "0x1fffff"];
 
+fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let entries = fs::read_dir(dir).expect("read source dir");
+    for entry in entries {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
 fn contains_hex_constant(code_lower: &str, needle: &str) -> bool {
-    let bytes = code_lower.as_bytes();
+    let normalized = code_lower.replace('_', "");
+    let bytes = normalized.as_bytes();
     let nb = needle.as_bytes();
     let mut from = 0usize;
-    while let Some(rel) = code_lower[from..].find(needle) {
+    while let Some(rel) = normalized[from..].find(needle) {
         let idx = from + rel;
         let end = idx + nb.len();
         let prev_ok = idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
@@ -96,13 +126,7 @@ fn strictly_read_only_win32_apis_and_confined_unsafe() {
 
     let mut files = Vec::new();
     for dir in [&src_dir, &examples_dir] {
-        let entries = fs::read_dir(dir).expect("read source dir");
-        for entry in entries {
-            let path = entry.expect("dir entry").path();
-            if path.extension().and_then(|s| s.to_str()) == Some("rs") {
-                files.push(path);
-            }
-        }
+        collect_rs_files(dir, &mut files);
     }
 
     let mut checked = 0usize;
@@ -138,6 +162,17 @@ fn strictly_read_only_win32_apis_and_confined_unsafe() {
             "banned non-reflected offset 0x924 found in {file_name}"
         );
 
+        if file_name == "win32.rs" {
+            assert!(
+                code.contains("PROCESS_VM_READ.0 | PROCESS_QUERY_INFORMATION.0"),
+                "expected READ_ONLY_ACCESS mask in win32.rs"
+            );
+        } else {
+            assert!(
+                !code.contains("OpenProcess("),
+                "OpenProcess call must remain confined to win32.rs, found in {file_name}"
+            );
+        }
         if file_name == "lib.rs" {
             // Only the crate-level lint/attribute directives may mention unsafe_code.
             let stripped_attrs = code

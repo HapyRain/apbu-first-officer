@@ -10,7 +10,7 @@ use std::mem::size_of;
 
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH, ERROR_PARTIAL_COPY, FILETIME, HANDLE, HWND,
-    LPARAM, RECT, STILL_ACTIVE,
+    LPARAM, RECT,
 };
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -19,7 +19,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::Memory::{VirtualQueryEx, MEMORY_BASIC_INFORMATION};
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+    GetProcessTimes, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClientRect, GetForegroundWindow, GetWindow, GetWindowThreadProcessId,
@@ -212,9 +212,22 @@ impl MemoryAccess for Win32Process {
     }
 
     fn is_process_alive(&self) -> bool {
-        let mut exit_code = 0u32;
-        let ok = unsafe { GetExitCodeProcess(self.handle.raw(), &mut exit_code) };
-        ok.is_ok() && exit_code == STILL_ACTIVE.0 as u32
+        // Stay strictly within READ_ONLY_ACCESS (0x0410, no SYNCHRONIZE). `GetProcessTimes`
+        // leaves `exit` zero while the process is running and non-zero once it has terminated.
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ok = unsafe {
+            GetProcessTimes(
+                self.handle.raw(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        ok.is_ok() && exit.dwLowDateTime == 0 && exit.dwHighDateTime == 0
     }
 }
 

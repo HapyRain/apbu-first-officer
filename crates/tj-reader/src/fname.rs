@@ -388,8 +388,10 @@ pub(crate) fn read_section_bytes(mem: &dyn MemoryAccess, start: u64, size: usize
     if mem.read_bytes(start, &mut out) {
         return Some(out);
     }
-    // Partial fallback: read page-by-page skipping unreadable tail pages.
+    // Partial fallback: read page-by-page skipping unreadable tail pages (and bail quickly on
+    // unreadable leading pages so malformed sections never issue thousands of failed RPM calls).
     let mut good_end = 0usize;
+    let mut leading_misses = 0u32;
     let mut off = 0usize;
     while off < clamped {
         let len = (clamped - off).min(0x1000);
@@ -397,6 +399,11 @@ pub(crate) fn read_section_bytes(mem: &dyn MemoryAccess, start: u64, size: usize
             good_end = off + len;
         } else if good_end > 0 {
             break;
+        } else {
+            leading_misses += 1;
+            if leading_misses >= 8 {
+                break;
+            }
         }
         off += len;
     }

@@ -88,13 +88,11 @@ impl ScanCache {
             file.flush()?;
             file.sync_all()?;
         }
-        if let Err(_e) = fs::rename(&tmp_path, path) {
-            // Fallback for platforms where rename refuses to replace an existing file.
-            let _ = fs::remove_file(path);
-            if let Err(e2) = fs::rename(&tmp_path, path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(ReaderError::CacheIo(e2));
-            }
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            // Preserve the existing valid cache file on transient rename failures (e.g. AV/indexer
+            // lock) instead of deleting it blindly.
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ReaderError::CacheIo(err));
         }
         Ok(())
     }

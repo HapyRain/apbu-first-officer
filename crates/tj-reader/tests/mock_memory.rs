@@ -1070,12 +1070,25 @@ fn layered_sampler_world_unloaded_and_epoch_bump() {
     for t in 11..20 {
         let _ = sampler.step(t * 100);
     }
-    match sampler.step(2000) {
-        SampleStep::Event(SourceEvent::WorldUnloaded { world_epoch, .. }) => {
-            assert_eq!(world_epoch, 3);
+    // First empty Tier-C scan preserves world state and schedules an urgent confirmation scan.
+    assert!(
+        !matches!(
+            sampler.step(2000),
+            SampleStep::Event(SourceEvent::WorldUnloaded { .. })
+        ),
+        "single empty Tier-C scan must not emit premature WorldUnloaded"
+    );
+    // Second consecutive empty Tier-C scan confirms teardown quickly (~300 ms later).
+    let mut unloaded_epoch = None;
+    for t in 21..41 {
+        if let SampleStep::Event(SourceEvent::WorldUnloaded { world_epoch, .. }) =
+            sampler.step(t * 100)
+        {
+            unloaded_epoch = Some(world_epoch);
+            break;
         }
-        other => panic!("expected WorldUnloaded, got {other:?}"),
     }
+    assert_eq!(unloaded_epoch, Some(3), "expected WorldUnloaded on confirming scan");
 }
 
 #[test]
@@ -1502,15 +1515,31 @@ fn request_rescan_propagates_world_unloaded_and_direct_gs_switch() {
     // Next tick reads gs2 cleanly (populating last_phase = Cruise).
     assert!(matches!(sampler.step(400), SampleStep::Event(SourceEvent::Snapshot(_))));
 
-    // Simulate phase change + TJGameState vanishing before tick 10 -> WorldUnloaded propagated.
+    // Simulate phase change + TJGameState vanishing before tick 10:
+    // first miss preserves world state, urgent follow-up scan confirms WorldUnloaded.
     mem.write_u8(gs2 + 0x311, FlightPhase::Landed as u8);
     mem.write_u64(chunk0 + (FUOBJECT_ITEM_SIZE + FUOBJECT_ITEM_OBJECT_OFF) as u64, 0);
-    match sampler.step(600) {
-        SampleStep::Event(SourceEvent::WorldUnloaded { world_epoch, .. }) => {
-            assert_eq!(world_epoch, epoch_gs1 + 2);
+    assert!(
+        !matches!(
+            sampler.step(600),
+            SampleStep::Event(SourceEvent::WorldUnloaded { .. })
+        ),
+        "single empty Tier-C scan must not emit premature WorldUnloaded"
+    );
+    let mut unloaded_epoch = None;
+    for t in 7..27 {
+        if let SampleStep::Event(SourceEvent::WorldUnloaded { world_epoch, .. }) =
+            sampler.step(t * 100)
+        {
+            unloaded_epoch = Some(world_epoch);
+            break;
         }
-        other => panic!("expected WorldUnloaded, got {other:?}"),
     }
+    assert_eq!(
+        unloaded_epoch,
+        Some(epoch_gs1 + 2),
+        "expected WorldUnloaded on confirming scan"
+    );
 }
 
 #[test]

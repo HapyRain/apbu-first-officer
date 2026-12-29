@@ -117,6 +117,8 @@ pub struct LayeredSampler<M: MemoryAccess> {
     consecutive_failures: u32,
     gobj_fail_streak: u32,
     gs_fail_streak: u32,
+    empty_gs_streak: u8,
+    pending_urgent_rescan: bool,
     plane_miss_streak: u32,
     seat_miss_streak: u32,
 
@@ -179,6 +181,8 @@ impl<M: MemoryAccess> LayeredSampler<M> {
             consecutive_failures: 0,
             gobj_fail_streak: 0,
             gs_fail_streak: 0,
+            empty_gs_streak: 0,
+            pending_urgent_rescan: false,
             plane_miss_streak: 0,
             seat_miss_streak: 0,
             active_gs: None,
@@ -269,6 +273,7 @@ impl<M: MemoryAccess> LayeredSampler<M> {
             return SampleStep::Idle;
         };
         self.gs_fail_streak = 0;
+        self.consecutive_failures = 0;
 
         // Detect world/plane/phase-rewind transitions -> world_epoch bump.
         let mut urgent_rescan = false;
@@ -424,8 +429,16 @@ impl<M: MemoryAccess> LayeredSampler<M> {
         }
 
         // Event-driven rescan (250 ms cooldown for transitions/first miss; 1000 ms backoff for repeats).
-        let should_rescan = if urgent_rescan {
-            self.can_rescan_after(now_ms, RESCAN_MIN_INTERVAL_MS)
+        let urgent_due = urgent_rescan || self.pending_urgent_rescan;
+        let should_rescan = if urgent_due {
+            if self.can_rescan_after(now_ms, RESCAN_MIN_INTERVAL_MS) {
+                self.pending_urgent_rescan = false;
+                true
+            } else {
+                // Remember deferred urgent transition so it fires as soon as cooldown expires.
+                self.pending_urgent_rescan = true;
+                false
+            }
         } else if backoff_rescan {
             self.can_rescan_after(now_ms, RESCAN_BACKOFF_INTERVAL_MS)
         } else {
@@ -666,6 +679,20 @@ impl<M: MemoryAccess> LayeredSampler<M> {
         };
 
         let old_gs = self.active_gs;
+        if old_gs.is_some() && new_gs.is_none() {
+            // Require two consecutive empty Tier-C scans before declaring WorldUnloaded so a
+            // single transient TJGameState read miss never wipes live flight state. Schedule an
+            // urgent follow-up scan so genuine teardown confirms within ~250 ms.
+            self.empty_gs_streak = self.empty_gs_streak.saturating_add(1);
+            if self.empty_gs_streak < 2 {
+                self.pending_urgent_rescan = true;
+                self.filtered_scratch = filtered;
+                tracing::debug!("single Tier-C scan missed TJGameState; preserving world state");
+                return Ok(None);
+            }
+        }
+        self.empty_gs_streak = 0;
+
         self.active_gs = new_gs;
         self.local_pc = local_pc;
         // Swap so the previous live Vec allocations become next scan's scratch capacity.
@@ -706,6 +733,8 @@ impl<M: MemoryAccess> LayeredSampler<M> {
     }
 
     fn clear_world_caches(&mut self) {
+        self.empty_gs_streak = 0;
+        self.pending_urgent_rescan = false;
         self.last_plane_ptr = 0;
         self.last_phase = None;
         self.last_phase_start = None;
@@ -1169,6 +1198,26 @@ impl SnapshotSource for LiveMemorySource {
                 }
 
                 ReaderState::AccessDenied { pid, creation_time } => {
+                    // Periodically retry OpenProcess when creation_time == 0 so if an elevated
+                    // game exits and a readable new game reuses the PID, we re-attach instead of
+                    // staying stuck in AccessDenied forever.
+                    if creation_time == 0 {
+                        if let Ok(reopened) = crate::win32::Win32Process::open(
+                            pid,
+                            0,
+                            &self.config.target_exe,
+                        ) {
+                            let new_ct = reopened.creation_time();
+                            drop(reopened);
+                            self.state = ReaderState::Attaching {
+                                pid,
+                                creation_time: new_ct,
+                                started_at: Instant::now(),
+                                emitted: false,
+                            };
+                            continue;
+                        }
+                    }
                     if !crate::win32::is_pid_same_process(pid, creation_time, &self.config.target_exe) {
                         self.state = ReaderState::Disconnected {
                             reason: format!("elevated process {pid} exited or was reused"),
