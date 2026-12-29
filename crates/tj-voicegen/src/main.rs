@@ -492,11 +492,13 @@ async fn cmd_build(
             .as_ref()
             .map_or_else(|| provider_kind.id_str(), |p| p.id_str());
 
+        let mut matched_filter = false;
         for entry in &manifest.clips {
             if let Some(filter) = clip_filter {
                 if entry.id.as_str() != filter {
                     continue;
                 }
+                matched_filter = true;
             }
             for (variant_index, text) in entry.variants.iter().enumerate() {
                 let rel_path = format!("clips/{}_v{variant_index}.{ext}", entry.id.as_str());
@@ -560,6 +562,7 @@ async fn cmd_build(
                 if tok.id.as_str() != filter {
                     continue;
                 }
+                matched_filter = true;
             }
             let rel_path = format!("tokens/{}.{ext}", tok.id.as_str());
             valid_token_files.insert(rel_path.clone());
@@ -610,6 +613,12 @@ async fn cmd_build(
                     sample_rate: manifest.doubao.sample_rate,
                 },
             ));
+        }
+
+        if let Some(filter) = clip_filter {
+            if !matched_filter {
+                bail!("--clip `{filter}` did not match any clip or token in {}", pack_id.as_str());
+            }
         }
 
         println!(

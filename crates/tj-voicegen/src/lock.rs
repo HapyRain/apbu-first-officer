@@ -63,16 +63,16 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 pub fn compute_dsp_profile_hash(dsp: &DspConfig) -> String {
     let canonical = format!(
-        "{}\x1f{:.2}\x1f{:.2}\x1f{:.2}\x1f{:.2}\x1f{}\x1f{}\x1f{}\x1f{:.2}",
+        "{}\x1f{:x}\x1f{:x}\x1f{:x}\x1f{:x}\x1f{}\x1f{}\x1f{}\x1f{:x}",
         DSP_VERSION,
-        dsp.target_lufs,
-        dsp.true_peak_dbtp,
-        dsp.trim_lead_threshold_db,
-        dsp.trim_trail_threshold_db,
+        dsp.target_lufs.to_bits(),
+        dsp.true_peak_dbtp.to_bits(),
+        dsp.trim_lead_threshold_db.to_bits(),
+        dsp.trim_trail_threshold_db.to_bits(),
         dsp.lead_pad_ms,
         dsp.trail_pad_ms,
         dsp.codec,
-        dsp.vorbis_quality,
+        dsp.vorbis_quality.to_bits(),
     );
     sha256_hex(canonical.as_bytes())
 }
@@ -82,11 +82,11 @@ pub fn compute_source_hash(input: &SourceHashInput<'_>) -> String {
         .emotion_scale
         .map_or_else(String::new, |v| v.to_string());
     let canonical = format!(
-        "v1\x1f{}\x1f{}\x1f{}\x1f{:.3}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+        "v2\x1f{}\x1f{}\x1f{}\x1f{:x}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
         input.provider_id,
         input.resource_id,
         input.voice_type,
-        input.speed_ratio,
+        input.speed_ratio.to_bits(),
         input.emotion,
         scale,
         input.loudness_rate,
@@ -147,10 +147,13 @@ impl BuildLock {
     pub fn load_or_empty(path: &Path, pack_id: &str, dsp_profile_hash: &str) -> Self {
         match fs::read_to_string(path) {
             Ok(raw) => match serde_json::from_str::<Self>(&raw) {
-                Ok(mut lock) if lock.schema_version == BUILD_LOCK_SCHEMA_VERSION => {
-                    // Keep the header in sync with the active DSP profile so the lock file
-                    // never advertises a stale profile after a DSP_VERSION bump.
+                Ok(mut lock)
+                    if lock.schema_version == BUILD_LOCK_SCHEMA_VERSION
+                        && lock.pack_id == pack_id =>
+                {
+                    // Keep the header in sync with the active DSP profile and generator version.
                     lock.dsp_profile_hash = dsp_profile_hash.to_string();
+                    lock.generator_version = env!("CARGO_PKG_VERSION").to_string();
                     return lock;
                 }
                 Ok(lock) => {
