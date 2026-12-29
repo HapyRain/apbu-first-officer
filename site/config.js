@@ -21,10 +21,10 @@ window.SITE_CONFIG = {
       url: "https://github.com/HapyRain/apbu-first-officer/releases/download/v1.0.1/APBU-First-Officer-v1.0.1-win64-portable.zip",
       releasePage: "https://github.com/HapyRain/apbu-first-officer/releases/tag/v1.0.1",
     },
-    // 占位：上传百度网盘后，把分享链接和提取码填到这里，按钮会自动激活并显示复制提取码
+    // 百度网盘国内高速镜像
     baidu: {
-      url: "",
-      code: "",
+      url: "https://pan.baidu.com/s/1HgRBgx-w8wC1Xo0oHGBJug?pwd=1202",
+      code: "1202",
     },
   },
 
