@@ -183,9 +183,10 @@ fn resolve_caption_pill(
 ) -> Option<CaptionPill> {
     let lang_matches_pack =
         (audio.active_pack == tj_core::VoicePackId::ProNavEn) == lang.is_en();
+    let audio_live = !vm.muted || audio.mic_broadcast_enabled;
 
     // 1. Follow the real audio playback state (only when active pack matches HUD language).
-    if !vm.muted && lang_matches_pack {
+    if audio_live && lang_matches_pack {
         if let Some(np) = audio.now_playing.as_ref() {
             let pill = CaptionPill {
                 text: np.caption.to_string(),
@@ -212,7 +213,7 @@ fn resolve_caption_pill(
     }
 
     // 2. Tail grace after playback ended (refreshed every frame while the clip was playing).
-    if !vm.muted && lang_matches_pack {
+    if audio_live && lang_matches_pack {
         if let Some((pill, until)) = st.hold.as_ref() {
             if now < *until {
                 return Some(pill.clone());
@@ -236,7 +237,7 @@ fn resolve_caption_pill(
     let est_now_ms =
         base_ms.saturating_add(now.saturating_duration_since(base_at).as_millis() as u64);
     let est = vm.caption_pill.as_ref().filter(|p| est_now_ms < p.expires_at_ms);
-    if !vm.muted {
+    if audio_live {
         if let (Some(p), Some((clip, expires))) = (est, st.played_estimate.as_ref()) {
             if p.clip_id == *clip && p.expires_at_ms == *expires {
                 return None;
@@ -1252,6 +1253,34 @@ mod tests {
                 .unwrap()
                 .text,
             "静音字幕"
+        );
+    }
+
+    #[test]
+    fn local_mute_with_mic_broadcast_follows_now_playing_caption() {
+        let now = Instant::now();
+        let vm = test_vm(
+            true,
+            10_000,
+            Some(pill("旧估算字幕", ClipId::NavUpcomingRidgeClimb, 5_000)),
+        );
+        let audio = AudioStatus {
+            active_pack: tj_core::VoicePackId::ProNav,
+            mic_broadcast_enabled: true,
+            now_playing: Some(now_playing(
+                ClipId::NavUpcomingRidgeClimb,
+                "前方山脊拉升",
+                8_200,
+            )),
+            ..AudioStatus::default()
+        };
+        let mut follow = CaptionFollow::default();
+        assert_eq!(
+            resolve_caption_pill(&vm, &audio, tj_core::UiLanguage::ZhCn, now, &mut follow)
+                .unwrap()
+                .text,
+            "前方山脊拉升",
+            "local mute with active public mic broadcast must keep following real now_playing"
         );
     }
 

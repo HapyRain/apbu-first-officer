@@ -912,12 +912,12 @@ fn draw_zone_c(
         draw_tel_pair(painter, pos2(x0 + s(54.0), top_y), "S", &format!("{:.0}", tel.speed_mps * tj_core::MPS_TO_KMH), &lbl_font, &val_font, ui_palette::TEXT_PRIMARY, s, alpha);
 
         let vs_color = if vm.phase == FlightPhase::Approach {
-            if tel.vs_mps < -6.5 {
+            if tel.vs_mps <= -7.0 {
                 HUD_CRIMSON
-            } else if tel.vs_mps < -5.0 {
+            } else if tel.vs_mps < -2.2 {
                 HUD_AMBER
             } else {
-                ui_palette::TEXT_PRIMARY
+                HUD_EMERALD
             }
         } else {
             ui_palette::TEXT_PRIMARY
@@ -1099,6 +1099,29 @@ fn draw_zone_d_pill(
         return;
     }
 
+    // Show transient user-action Toasts (e.g. mic/mute toggle) above non-P0 lamps/captions so
+    // hotkey feedback is never silently swallowed; P0 emergencies always remain strictly on top.
+    if let Some(t) = toast {
+        if Instant::now() < t.expires_at {
+            draw_pill(
+                painter,
+                rect,
+                (0x11, 0x1B, 0x2A, 0xEB),
+                AlertIconKind::Info,
+                HUD_CYAN,
+                &t.text,
+                0,
+                false,
+                true,
+                Priority::P3Low,
+                scale,
+                alpha,
+                now_secs,
+            );
+            return;
+        }
+    }
+
     // Keep active P1 warning lamps visible over routine P2/P3 captions.
     let has_p1_lamp = vm
         .active_alerts
@@ -1157,27 +1180,6 @@ fn draw_zone_d_pill(
             alpha,
             now_secs,
         );
-        return;
-    }
-
-    if let Some(t) = toast {
-        if Instant::now() < t.expires_at {
-            draw_pill(
-                painter,
-                rect,
-                (0x11, 0x1B, 0x2A, 0xEB),
-                AlertIconKind::Info,
-                HUD_CYAN,
-                &t.text,
-                0,
-                false,
-                true,
-                Priority::P3Low,
-                scale,
-                alpha,
-                now_secs,
-            );
-        }
     }
 }
 

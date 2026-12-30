@@ -1,11 +1,10 @@
-use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{after, bounded, never, select, Receiver, Sender, TryRecvError};
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
-use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
+use rodio::{OutputStream, OutputStreamBuilder, Sink};
 use tj_core::{icon_for_clip, ClipId, EarconKind, Priority, VoicePackId, VoiceRequest};
 
 use crate::earcon_synth::earcon_lead_in_ms;
@@ -22,7 +21,7 @@ use crate::wasapi_watch::{DeviceEvent, WasapiWatcher};
 
 const VOICE_CHANNEL_CAP: usize = 32;
 const CMD_CHANNEL_CAP: usize = 64;
-const DEVICE_EVENT_CAP: usize = 8;
+const DEVICE_EVENT_CAP: usize = 32;
 const PACK_LOAD_CAP: usize = 4;
 const DEVICE_DEBOUNCE: Duration = Duration::from_millis(250);
 const SPEAKING_POLL_INTERVAL: Duration = Duration::from_millis(15);
@@ -224,49 +223,30 @@ struct AudioBackend {
     voice_sink: Sink,
 }
 
-#[derive(Clone)]
-enum VoicePayload {
-    Pcm(PcmClip),
-    OggBytes(Arc<[u8]>),
-}
-
-/// A validated, ready-to-play voice clip that can feed both local and virtual-mic sinks cleanly.
+/// A validated, decoded PCM clip ready to feed local and/or virtual-mic sinks with bounded size.
 #[derive(Clone)]
 struct PreparedVoice {
-    payload: VoicePayload,
+    pcm: PcmClip,
     duration: Duration,
 }
 
-fn prepare_voice(variant: &CachedVariant, decode_once_to_pcm: bool) -> Option<PreparedVoice> {
+enum PrepareOutcome {
+    Ready(PreparedVoice),
+    NoBackend,
+    Unplayable,
+}
+
+fn prepare_voice(variant: &CachedVariant) -> Option<PreparedVoice> {
     match variant {
         CachedVariant::Pcm(pcm) => Some(PreparedVoice {
             duration: pcm.duration(),
-            payload: VoicePayload::Pcm(pcm.clone()),
+            pcm: pcm.clone(),
         }),
-        CachedVariant::CompressedOgg(bytes) if decode_once_to_pcm => {
-            match decode_audio_arc_to_pcm(Arc::clone(bytes)) {
-                Ok(pcm) => Some(PreparedVoice {
-                    duration: pcm.duration(),
-                    payload: VoicePayload::Pcm(pcm),
-                }),
-                Err(err) => {
-                    tracing::warn!(%err, "failed to decode compressed voice clip for dual output");
-                    None
-                }
-            }
-        }
-        CachedVariant::CompressedOgg(bytes) => match Decoder::new(Cursor::new(Arc::clone(bytes))) {
-            Ok(decoder) => {
-                // Exact Vorbis duration when the container exposes it; otherwise a conservative
-                // bitrate estimate (~16 KB/s average for our normalized OGG clips).
-                let duration = decoder.total_duration().unwrap_or_else(|| {
-                    Duration::from_secs_f32((bytes.len() as f32 / 16_000.0).clamp(1.0, 12.0))
-                });
-                Some(PreparedVoice {
-                    payload: VoicePayload::OggBytes(Arc::clone(bytes)),
-                    duration,
-                })
-            }
+        CachedVariant::CompressedOgg(bytes) => match decode_audio_arc_to_pcm(Arc::clone(bytes)) {
+            Ok(pcm) => Some(PreparedVoice {
+                duration: pcm.duration(),
+                pcm,
+            }),
             Err(err) => {
                 tracing::warn!(%err, "failed to decode compressed voice clip");
                 None
@@ -275,26 +255,11 @@ fn prepare_voice(variant: &CachedVariant, decode_once_to_pcm: bool) -> Option<Pr
     }
 }
 
-fn append_payload_to_sink(sink: &Sink, payload: &VoicePayload) -> bool {
+fn append_pcm_to_sink(sink: &Sink, pcm: &PcmClip) -> bool {
     sink.clear();
-    match payload {
-        VoicePayload::Pcm(pcm) => {
-            sink.append(pcm.to_samples_buffer());
-            sink.play();
-            true
-        }
-        VoicePayload::OggBytes(bytes) => match Decoder::new(Cursor::new(Arc::clone(bytes))) {
-            Ok(decoder) => {
-                sink.append(decoder);
-                sink.play();
-                true
-            }
-            Err(err) => {
-                tracing::warn!(%err, "failed to re-decode compressed voice clip for playback");
-                false
-            }
-        },
-    }
+    sink.append(pcm.to_samples_buffer());
+    sink.play();
+    true
 }
 
 /// Pure per-tick decision for the playback state machine (see [`classify_tick`]).
@@ -746,7 +711,9 @@ impl AudioEngine {
                 break;
             };
             attempts += 1;
-            self.dispatch_play_now(next_req, now);
+            if !self.dispatch_play_now(next_req, now) {
+                break;
+            }
         }
     }
 
@@ -1157,7 +1124,7 @@ impl AudioEngine {
             .and_then(|p| p.get_variant(clip, 0).cloned())
             .or_else(|| self.loader.load_single_clip_variant(pack, clip, 0));
 
-        let Some(prepared) = variant.as_ref().and_then(|v| prepare_voice(v, false)) else {
+        let Some(prepared) = variant.as_ref().and_then(prepare_voice) else {
             tracing::warn!(
                 pack = pack.as_str(),
                 clip = clip.as_str(),
@@ -1171,8 +1138,20 @@ impl AudioEngine {
             return;
         }
 
-        self.queue.clear_all();
-        self.clear_sinks();
+        if self.mic_enabled {
+            // Never interrupt a live public-mic broadcast or wipe queued flight alerts on audition.
+            if matches!(self.playback, PlaybackState::Idle) {
+                self.clear_local_sinks();
+            } else {
+                if let Some(backend) = &self.backend {
+                    append_pcm_to_sink(&backend.voice_sink, &prepared.pcm);
+                }
+                return;
+            }
+        } else {
+            self.queue.clear_all();
+            self.clear_sinks();
+        }
         let policy = clip.policy();
         let caption = if pack == VoicePackId::ProNavEn {
             clip.caption_en()
@@ -1225,19 +1204,27 @@ impl AudioEngine {
         };
 
         match should_preempt(playing, &req) {
-            PreemptAction::PlayNow => {
-                if let Some(prepared) = self.resolve_and_prepare(&req) {
+            PreemptAction::PlayNow => match self.resolve_and_prepare(&req) {
+                PrepareOutcome::Ready(prepared) => {
                     if is_terminal {
                         self.queue.clear_all();
                     }
                     let caption: Arc<str> = Arc::from(req.caption);
                     self.start_playback(req.priority, req.clip_id, caption, prepared, now);
                 }
-            }
-            PreemptAction::PreemptNow => {
+                PrepareOutcome::NoBackend => {
+                    // Retain the request while backends recover instead of silently dropping it.
+                    if is_terminal {
+                        self.queue.clear_all();
+                    }
+                    self.queue.push(req, now);
+                }
+                PrepareOutcome::Unplayable => {}
+            },
+            PreemptAction::PreemptNow => match self.resolve_and_prepare(&req) {
                 // Validate incoming audio and backend availability before clearing queue or
                 // interrupting active playback so a missing/corrupt clip never silences alerts.
-                if let Some(prepared) = self.resolve_and_prepare(&req) {
+                PrepareOutcome::Ready(prepared) => {
                     if is_terminal {
                         self.queue.clear_all();
                     } else {
@@ -1248,7 +1235,14 @@ impl AudioEngine {
                     let caption: Arc<str> = Arc::from(req.caption);
                     self.start_playback(req.priority, req.clip_id, caption, prepared, now);
                 }
-            }
+                PrepareOutcome::NoBackend => {
+                    if is_terminal {
+                        self.queue.clear_all();
+                    }
+                    self.queue.push(req, now);
+                }
+                PrepareOutcome::Unplayable => {}
+            },
             PreemptAction::Enqueue => {
                 self.queue.push(req, now);
             }
@@ -1278,11 +1272,7 @@ impl AudioEngine {
         }
     }
 
-    fn resolve_playable_variant(
-        &mut self,
-        clip_id: ClipId,
-        decode_once_to_pcm: bool,
-    ) -> Option<PreparedVoice> {
+    fn resolve_playable_variant(&mut self, clip_id: ClipId) -> Option<PreparedVoice> {
         let pack = self.active_pack.as_ref()?;
         let count = pack.variant_count(clip_id);
         if count == 0 {
@@ -1293,7 +1283,7 @@ impl AudioEngine {
         for offset in 0..count {
             let idx = (start_idx + offset) % count;
             if let Some(variant) = pack.get_variant(clip_id, idx) {
-                if let Some(prepared) = prepare_voice(variant, decode_once_to_pcm) {
+                if let Some(prepared) = prepare_voice(variant) {
                     return Some(prepared);
                 }
             }
@@ -1301,7 +1291,7 @@ impl AudioEngine {
         None
     }
 
-    fn resolve_and_prepare(&mut self, req: &VoiceRequest) -> Option<PreparedVoice> {
+    fn resolve_and_prepare(&mut self, req: &VoiceRequest) -> PrepareOutcome {
         let (play_local, play_mic) = should_route_audio(self.muted, self.mic_enabled);
         if play_local && matches!(req.priority, Priority::P0Critical | Priority::P1High) {
             self.ensure_backend_for_important_audio();
@@ -1312,28 +1302,38 @@ impl AudioEngine {
         let local_ready = play_local && self.backend.is_some();
         let mic_ready = play_mic && self.mic_backend.is_some();
         if !local_ready && !mic_ready {
-            return None;
+            return PrepareOutcome::NoBackend;
         }
-        let dual_output = local_ready && mic_ready;
         if !req.spoken_tokens.is_empty() {
             if let Some(pcm) = self
                 .active_pack
                 .as_ref()
                 .and_then(|p| p.concat_tokens(&req.spoken_tokens))
             {
-                return Some(PreparedVoice {
+                return PrepareOutcome::Ready(PreparedVoice {
                     duration: pcm.duration(),
-                    payload: VoicePayload::Pcm(pcm),
+                    pcm,
                 });
             }
         }
-        self.resolve_playable_variant(req.clip_id, dual_output)
+        match self.resolve_playable_variant(req.clip_id) {
+            Some(prepared) => PrepareOutcome::Ready(prepared),
+            None => PrepareOutcome::Unplayable,
+        }
     }
 
-    fn dispatch_play_now(&mut self, req: VoiceRequest, now: Instant) {
-        if let Some(prepared) = self.resolve_and_prepare(&req) {
-            let caption: Arc<str> = Arc::from(req.caption);
-            self.start_playback(req.priority, req.clip_id, caption, prepared, now);
+    fn dispatch_play_now(&mut self, req: VoiceRequest, now: Instant) -> bool {
+        match self.resolve_and_prepare(&req) {
+            PrepareOutcome::Ready(prepared) => {
+                let caption: Arc<str> = Arc::from(req.caption);
+                self.start_playback(req.priority, req.clip_id, caption, prepared, now);
+                true
+            }
+            PrepareOutcome::NoBackend => {
+                self.queue.push(req, now);
+                false
+            }
+            PrepareOutcome::Unplayable => true,
         }
     }
 
@@ -1422,12 +1422,12 @@ impl AudioEngine {
         let mut played = false;
         if play_local {
             if let Some(backend) = &self.backend {
-                played |= append_payload_to_sink(&backend.voice_sink, &prepared.payload);
+                played |= append_pcm_to_sink(&backend.voice_sink, &prepared.pcm);
             }
         }
         if play_mic {
             if let Some(backend) = &self.mic_backend {
-                played |= append_payload_to_sink(&backend.voice_sink, &prepared.payload);
+                played |= append_pcm_to_sink(&backend.voice_sink, &prepared.pcm);
             }
         }
         played
@@ -1737,7 +1737,7 @@ mod tests {
             clip_id: ClipId::GpwsPullUp,
             caption: Arc::from("近地警告 · 立即拉起！"),
             pending_voice: PreparedVoice {
-                payload: VoicePayload::Pcm(dummy_pcm()),
+                pcm: dummy_pcm(),
                 duration: Duration::from_millis(900),
             },
             deadline,
@@ -2001,5 +2001,34 @@ mod tests {
         assert!(!eng.mic_enabled);
         assert_eq!(eng.queue.len(), 0);
         assert!(!eng.status.lock().unwrap().mic_broadcast_enabled);
+    }
+
+    #[test]
+    fn play_now_queues_request_when_no_backend_ready() {
+        let mut clips = HashMap::new();
+        clips.insert(ClipId::GpwsPullUp, vec![CachedVariant::Pcm(dummy_pcm())]);
+        clips.insert(ClipId::NavRem50km, vec![CachedVariant::Pcm(dummy_pcm())]);
+        let mut eng = test_engine(Some(dummy_pack(VoicePackId::ProNav, clips)), false);
+        eng.muted = true;
+        eng.mic_enabled = true;
+        eng.mic_device_name = Some("CABLE Input".to_string());
+        // Both local (muted) and mic (backend None in retry cooldown) are unavailable.
+        eng.handle_voice_request(req(ClipId::NavRem50km, Priority::P3Low));
+        eng.handle_voice_request(req(ClipId::GpwsPullUp, Priority::P0Critical));
+        assert_eq!(
+            eng.queue.len(),
+            2,
+            "Idle requests must be retained in queue when no backend is ready"
+        );
+        // Terminal crash alert clears stale items and retains the terminal alert itself.
+        eng.handle_voice_request(req(ClipId::Crashed, Priority::P0Critical));
+        assert_eq!(eng.queue.len(), 1);
+        assert_eq!(eng.queue.pop_next_valid(Instant::now()).unwrap().clip_id, ClipId::Crashed);
+    }
+
+    #[test]
+    fn prepare_voice_rejects_corrupt_ogg_through_bounded_decode() {
+        let corrupt = CachedVariant::CompressedOgg(Arc::from(b"OggS-truncated".as_slice()));
+        assert!(prepare_voice(&corrupt).is_none());
     }
 }

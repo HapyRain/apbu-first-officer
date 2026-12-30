@@ -330,7 +330,22 @@ impl GObjects {
         pe: &PeInfo,
         fname: &mut FNamePool,
     ) -> Result<HealthGateResult, ReaderError> {
+        let count_ok =
+            (MIN_BOOT_ELEMENTS..=MAX_BOOT_ELEMENTS).contains(&(self.num_elements as i32));
+        if !count_ok {
+            let report = HealthGateReport {
+                num_elements: self.num_elements as i32,
+                sampled_objects: 0,
+                valid_class_names: 0,
+                valid_rate: 0.0,
+                has_core_classes: false,
+                passed: false,
+            };
+            return Ok((report, Vec::new(), HashMap::new()));
+        }
+
         let items = self.read_all_items(mem)?;
+        let total_items = items.len();
         let headers = self.read_headers_coalesced(mem, items);
 
         let mut cls_names: HashMap<u64, String> = HashMap::new();
@@ -371,19 +386,16 @@ impl GObjects {
             }
         }
 
-        let sampled = headers.len();
-        let valid_rate = if sampled == 0 {
+        let valid_rate = if total_items == 0 {
             0.0
         } else {
-            valid as f64 / sampled as f64
+            valid as f64 / total_items as f64
         };
-        let count_ok =
-            (MIN_BOOT_ELEMENTS..=MAX_BOOT_ELEMENTS).contains(&(self.num_elements as i32));
-        let passed = count_ok && valid_rate >= MIN_VALID_CLASS_RATE && has_class && has_script_struct;
+        let passed = valid_rate >= MIN_VALID_CLASS_RATE && has_class && has_script_struct;
 
         let report = HealthGateReport {
             num_elements: self.num_elements as i32,
-            sampled_objects: sampled,
+            sampled_objects: total_items,
             valid_class_names: valid,
             valid_rate,
             has_core_classes: has_class && has_script_struct,

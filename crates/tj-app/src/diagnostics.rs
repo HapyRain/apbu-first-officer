@@ -153,7 +153,9 @@ pub fn sanitize_text(input: &str) -> String {
         ("COMPUTERNAME", "<HOST>"),
     ] {
         if let Ok(val) = std::env::var(var) {
-            if !val.is_empty() {
+            // Skip 1-char env values for bare identifier scrubbing so single letters stay readable;
+            // path variants and `\Users\<name>` segments still scrub them inside paths.
+            if val.chars().count() >= 2 {
                 out = replace_identifier_case_insensitive(&out, &val, placeholder);
             }
         }
@@ -402,6 +404,15 @@ fn scrub_users_dir_segment(input: &str) -> String {
             Some((7, b'\\'))
         } else if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(br"/users/") {
             Some((7, b'/'))
+        } else if (i == 0
+            || matches!(
+                bytes[i - 1],
+                b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'=' | b',' | b'(' | b':'
+            ))
+            && rest.len() >= 7
+            && rest[..7].eq_ignore_ascii_case(br"users\\")
+        {
+            Some((7, b'\\'))
         } else if (i == 0
             || matches!(
                 bytes[i - 1],
@@ -1144,5 +1155,12 @@ mod tests {
 
         assert!(strip_by_pid_from_json("not json").is_none());
         assert!(strip_by_pid_from_json("{\"by_build\": {} }").is_some());
+    }
+
+    #[test]
+    fn scrub_users_dir_handles_json_escaped_no_drive_segment() {
+        let out = scrub_users_dir_segment(r#"path="Users\\Alice\\AppData\\Roaming""#);
+        assert!(!out.contains("Alice"), "{out}");
+        assert!(out.contains(r"Users\\<USER>"), "{out}");
     }
 }
