@@ -269,6 +269,13 @@ summary:focus-visible {
   gap: 10px;
 }
 
+.hero-tag {
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: rgba(245, 246, 248, 0.88);
+}
+
 .hero h1 {
   margin: 0;
   font-size: clamp(2.15rem, 3.8vw, 2.75rem);

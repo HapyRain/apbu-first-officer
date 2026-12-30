@@ -6,7 +6,8 @@
 
   const I18N = {
     zh: {
-      page_title: "APBU First Officer",
+      page_title: "胡闹航班-飞行导航副驾驶 | APBU First Officer",
+      hero_tag: "胡闹航班-飞行导航副驾驶",
       hero_by: "作者",
       hero_desc:
         "《ALL PASSENGERS BUCKLE UP》非官方开源副驾工具。提供顶部悬浮条、离线语音报点与一键公麦播报，24 MB 解压即用。",
@@ -73,7 +74,8 @@
         "《ALL PASSENGERS BUCKLE UP》非官方开源伴侣工具，与 Bonkworks 无关联，不含任何游戏素材。",
     },
     en: {
-      page_title: "APBU First Officer",
+      page_title: "APBU First Officer — Flight Navigation Copilot",
+      hero_tag: "ALL PASSENGERS BUCKLE UP · Copilot",
       hero_by: "by",
       hero_desc:
         "Unofficial open-source copilot for ALL PASSENGERS BUCKLE UP. Top-edge HUD overlay, offline voice callouts, and optional game-mic broadcast in a 24 MB portable zip.",
