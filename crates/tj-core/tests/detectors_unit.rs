@@ -228,6 +228,128 @@ fn microwave_done_tip_and_kitchen_fire_path_a() {
     assert!(fired);
 }
 
+#[test]
+fn kitchen_fire_path_a_survives_new_short_microwave_cycle() {
+    let mut det = KitchenFireDetector::new();
+    let mut ev = Vec::new();
+    // On ground (Path B requires airborne), so only Path A can detect the kitchen fire.
+    let flags = FlightFlags::GEAR | FlightFlags::POWER | FlightFlags::ENG0 | FlightFlags::ENG1;
+    let mut s = make_snap(0, FlightPhase::Boarding, flags);
+    s.stations.insert(
+        StationKey { kind: StationKind::Microwave, index: 0 },
+        StationState { state: 3, timer: 0.0, progress: 1.0, occupied: false },
+    );
+    det.update(&s, false, &mut ev);
+
+    // First cycle burns (>= 6 s in state 3 -> 0 at 7_000 ms)
+    s.captured_at_ms = 7_000;
+    s.stations.get_mut(&StationKey { kind: StationKind::Microwave, index: 0 }).unwrap().state = 0;
+    det.update(&s, false, &mut ev);
+
+    // A quick second microwave cycle (3 -> 0 in 1 s) must not erase the previous burn anchor.
+    s.captured_at_ms = 8_000;
+    s.stations.get_mut(&StationKey { kind: StationKind::Microwave, index: 0 }).unwrap().state = 3;
+    det.update(&s, false, &mut ev);
+    s.captured_at_ms = 9_000;
+    s.stations.get_mut(&StationKey { kind: StationKind::Microwave, index: 0 }).unwrap().state = 0;
+    det.update(&s, false, &mut ev);
+
+    // Steady -0.2/s hull bleed for 3 s starting inside the 15 s correlation window.
+    let mut fired = false;
+    for i in 1..=6u64 {
+        s.captured_at_ms = 9_000 + i * 500;
+        s.flight.as_mut().unwrap().hull = 100.0 - i as f32 * 0.1;
+        det.update(&s, false, &mut ev);
+        if ev.iter().any(|e| matches!(e, DomainEvent::KitchenFireDetected { microwave_correlated: true, .. })) {
+            fired = true;
+        }
+    }
+    assert!(fired, "Path A kitchen fire must still correlate after a brief subsequent microwave cycle");
+}
+
+#[test]
+fn breach_cleared_aligns_to_1500ms_deadband_and_suppresses_3s_rebound() {
+    let mut hz = HazardTracker::new();
+    let mut ev = Vec::new();
+    let flags = FlightFlags::AIRBORNE | FlightFlags::POWER | FlightFlags::ENG0 | FlightFlags::ENG1;
+
+    let mut s = make_snap(0, FlightPhase::Cruise, flags);
+    s.hazards = vec![HazardInfo {
+        entity_id: 1,
+        kind: HazardKind::Breach,
+        slot: 1,
+        level: 0.20,
+        progress: 0.0,
+    }];
+    hz.update(&s, 100, &mut ev);
+    assert!(ev.iter().any(|e| matches!(e, DomainEvent::BreachDetected { .. })));
+    ev.clear();
+
+    // Dead-band: dropping to 0.12 while active must keep Breach alive (no premature clear).
+    s.captured_at_ms = 2_000;
+    s.hazards[0].level = 0.12;
+    hz.update(&s, 2_000, &mut ev);
+    assert!(ev.is_empty());
+
+    // Clear after 1.5 s absent (aligned with Fire).
+    s.captured_at_ms = 2_100;
+    s.hazards.clear();
+    hz.update(&s, 100, &mut ev);
+    assert!(ev.is_empty());
+    s.captured_at_ms = 3_600;
+    hz.update(&s, 1_500, &mut ev);
+    assert!(ev.iter().any(|e| matches!(e, DomainEvent::BreachCleared)));
+    ev.clear();
+
+    // Hazard-only rebound 3 s after clear is suppressed (prevents flip-flop P0 spam).
+    s.captured_at_ms = 6_600;
+    s.hazards = vec![HazardInfo {
+        entity_id: 1,
+        kind: HazardKind::Breach,
+        slot: 1,
+        level: 0.20,
+        progress: 0.0,
+    }];
+    hz.update(&s, 3_000, &mut ev);
+    assert!(!ev.iter().any(|e| matches!(e, DomainEvent::BreachDetected { .. })));
+
+    // Sustained past the 5 s suppression window re-arms cleanly.
+    s.captured_at_ms = 8_700;
+    hz.update(&s, 2_100, &mut ev);
+    assert!(ev.iter().any(|e| matches!(e, DomainEvent::BreachDetected { .. })));
+    ev.clear();
+
+    // Clear again, then verify a real NEW broken window bit bypasses suppression immediately.
+    s.captured_at_ms = 9_000;
+    s.hazards.clear();
+    hz.update(&s, 300, &mut ev);
+    s.captured_at_ms = 10_500;
+    hz.update(&s, 1_500, &mut ev);
+    assert!(ev.iter().any(|e| matches!(e, DomainEvent::BreachCleared)));
+    ev.clear();
+
+    s.captured_at_ms = 11_500;
+    s.window_broken = 1;
+    hz.update(&s, 1_000, &mut ev);
+    assert!(ev.iter().any(|e| matches!(e, DomainEvent::BreachDetected { .. })));
+}
+
+#[test]
+fn approach_descent_too_fast_fires_at_minus_6_with_gear_and_ignores_dive_below_22() {
+    let gear_flags = FlightFlags::AIRBORNE | FlightFlags::GEAR | FlightFlags::FLAPS | FlightFlags::POWER;
+    let mut coach = ApproachCoach::new();
+    let mut ev = Vec::new();
+    // Extreme dive (VS = -25 < -22) is excluded from DescentTooFast (handled by GPWS).
+    coach.update(&airborne_approach_snap(0, FlightPhase::Approach, 100.0, -25.0, -15.0, 0.0, 80.0, gear_flags), 100, &mut ev);
+    coach.update(&airborne_approach_snap(1_000, FlightPhase::Approach, 80.0, -25.0, -15.0, 0.0, 80.0, gear_flags), 1_000, &mut ev);
+    assert!(!ev.iter().any(|e| matches!(e, DomainEvent::ApproachDescentTooFast { .. })));
+
+    // Moderate excessive sink rate (VS = -6.5) with gear at 100 m triggers once.
+    coach.update(&airborne_approach_snap(2_000, FlightPhase::Approach, 100.0, -6.5, -3.0, 0.0, 55.0, gear_flags), 1_000, &mut ev);
+    coach.update(&airborne_approach_snap(3_000, FlightPhase::Approach, 93.0, -6.5, -3.0, 0.0, 55.0, gear_flags), 1_000, &mut ev);
+    assert_eq!(ev.iter().filter(|e| matches!(e, DomainEvent::ApproachDescentTooFast { .. })).count(), 1);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn airborne_approach_snap(
     ms: u64,

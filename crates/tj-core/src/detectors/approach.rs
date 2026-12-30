@@ -2,10 +2,11 @@ use crate::detectors::BACKUP_GPWS_EXTREME_VS_MPS;
 use crate::model::DomainEvent;
 use crate::snapshot::{FlightFlags, FlightPhase, GameSnapshot};
 
-/// 低速进近检查：低于此高度且下降率超过阈值才提醒“下降率偏大”。
-const DESCENT_MIN_ALT_M: f32 = 40.0;
-const DESCENT_MAX_ALT_M: f32 = 150.0;
-const DESCENT_VS_MPS: f32 = -16.0;
+/// 低空进近下沉率提醒：对齐真实着陆区间（排除 < -22 m/s 坠毁俯冲，交给 GPWS）。
+const DESCENT_MIN_ALT_M: f32 = 15.0;
+const DESCENT_MAX_ALT_M: f32 = 160.0;
+const DESCENT_VS_MPS: f32 = -6.0;
+const DESCENT_CRASH_VS_MPS: f32 = -22.0;
 
 /// 拉平提示：只在真正贴近跑道/地面的最后几米触发一次。
 const FLARE_MIN_ALT_M: f32 = 2.0;
@@ -245,10 +246,12 @@ impl ApproachCoach {
                 self.belt_off_since_ms = None;
             }
 
-            // 4. DescentTooFast：低空（40–150 m）且 VS < -16 m/s，每次进近只提醒一次。
+            // 4. DescentTooFast：末段进近（15–160 m、已放轮）且 VS ∈ (-22, -6.0] m/s，每次进近提醒一次。
             let too_fast = is_cockpit
-                && (DESCENT_MIN_ALT_M..DESCENT_MAX_ALT_M).contains(&f.alt)
-                && f.vs < DESCENT_VS_MPS;
+                && gear
+                && (DESCENT_MIN_ALT_M..=DESCENT_MAX_ALT_M).contains(&f.alt)
+                && f.vs <= DESCENT_VS_MPS
+                && f.vs > DESCENT_CRASH_VS_MPS;
             if too_fast && !self.descent_latched {
                 let since = *self.descent_fast_since_ms.get_or_insert(now_ms);
                 let debounce = if replay { 500 } else { 900 };

@@ -1151,10 +1151,25 @@ impl CopilotEngine {
                     step,
                 );
             }
-            DomainEvent::ApproachDescentTooFast { .. } => {
-                self.try_emit_clip(
+            DomainEvent::ApproachDescentTooFast { vs, .. } => {
+                let sink = vs.abs();
+                let speed_kmh = snap
+                    .flight
+                    .map(|f| f.speed * crate::MPS_TO_KMH)
+                    .unwrap_or(0.0);
+                let tgt = (speed_kmh / 68.8).clamp(2.0, 4.0);
+                let is_en = config.general.language == UiLanguage::EnUs;
+                self.try_emit_clip_dynamic(
                     ClipId::ApproachDescentTooFast,
                     "approach_descent_too_fast",
+                    || {
+                        let caption = if is_en {
+                            format!("Sink {sink:.1} m/s high · tgt {tgt:.1} (smooth ≤2.2)")
+                        } else {
+                            format!("下沉率 {sink:.1} m/s 偏快 · 参考 {tgt:.1}（丝滑 ≤2.2）")
+                        };
+                        (caption, Vec::new())
+                    },
                     config,
                     now_ms,
                     step,

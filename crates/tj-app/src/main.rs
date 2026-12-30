@@ -494,7 +494,43 @@ fn run_engine_thread(
                                     ctrl.garbage_stations_filtered(),
                                 );
                             }
+                            let threat_vel_mps = match &ev {
+                                SourceEvent::Snapshot(s) => s.threat.map(|t| {
+                                    (t.vel[0] * t.vel[0] + t.vel[1] * t.vel[1] + t.vel[2] * t.vel[2])
+                                        .sqrt()
+                                }),
+                                _ => None,
+                            };
                             let step = engine.process_event(ev, &cfg);
+                            for dom_ev in engine.last_domain_events() {
+                                match dom_ev {
+                                    tj_core::DomainEvent::ThreatDetected {
+                                        kind,
+                                        dist_m,
+                                        rel_bearing_deg,
+                                        delta_alt_m,
+                                    } => {
+                                        tracing::info!(
+                                            threat_kind = ?kind,
+                                            vel_mps = threat_vel_mps.unwrap_or(-1.0),
+                                            dist_m,
+                                            rel_bearing_deg,
+                                            delta_alt_m,
+                                            "threat detected"
+                                        );
+                                    }
+                                    tj_core::DomainEvent::BreachDetected {
+                                        slot,
+                                        win_broken_mask,
+                                    } => {
+                                        tracing::info!(?slot, win_broken_mask, "breach detected");
+                                    }
+                                    tj_core::DomainEvent::BreachCleared => {
+                                        tracing::info!("breach cleared");
+                                    }
+                                    _ => {}
+                                }
+                            }
                             if let Some(interrupt) = step.clear_audio_queue {
                                 audio.send_command(AudioCommand::ClearQueue {
                                     interrupt_current: interrupt,

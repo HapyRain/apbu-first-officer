@@ -39,6 +39,7 @@ pub struct HazardTracker {
     prev_win_broken: i16,
     breach_active: bool,
     breach_absent_since_ms: Option<u64>,
+    breach_cleared_at_ms: Option<u64>,
 
     // Icing
     icing_pending_since_ms: Option<u64>,
@@ -134,6 +135,7 @@ impl HazardTracker {
         let mut ice_hazard_count: u8 = 0;
         let mut mess_samples: Vec<(HazardKind, i32)> = Vec::new();
 
+        let breach_floor = if self.breach_active { 0.10 } else { 0.15 };
         for h in &snap.hazards {
             if !is_valid_hazard(h) {
                 self.filtered_count += 1;
@@ -141,7 +143,7 @@ impl HazardTracker {
             }
             match h.kind {
                 HazardKind::Fire => fire_samples.push((h.slot, h.level)),
-                HazardKind::Breach if h.level >= 0.15 => {
+                HazardKind::Breach if h.level >= breach_floor => {
                     breach_hazard_slot = Some(h.slot);
                 }
                 HazardKind::Ice if h.level >= 0.15 => {
@@ -231,8 +233,14 @@ impl HazardTracker {
             self.prev_win_broken = unpatched_win;
             if new_win_bits != 0 || breach_hazard_slot.is_some() {
                 self.breach_absent_since_ms = None;
-                if !self.breach_active || new_win_bits != 0 {
+                let suppressed = new_win_bits == 0
+                    && !self.breach_active
+                    && self
+                        .breach_cleared_at_ms
+                        .is_some_and(|t| now_ms.saturating_sub(t) < 5_000);
+                if !suppressed && (!self.breach_active || new_win_bits != 0) {
                     self.breach_active = true;
+                    self.breach_cleared_at_ms = None;
                     out.push(DomainEvent::BreachDetected {
                         slot: breach_hazard_slot,
                         win_broken_mask: unpatched_win,
@@ -240,9 +248,10 @@ impl HazardTracker {
                 }
             } else if self.breach_active {
                 let since = *self.breach_absent_since_ms.get_or_insert(now_ms);
-                if now_ms.saturating_sub(since) >= 2_000 {
+                if now_ms.saturating_sub(since) >= 1_500 {
                     self.breach_active = false;
                     self.breach_absent_since_ms = None;
+                    self.breach_cleared_at_ms = Some(now_ms);
                     out.push(DomainEvent::BreachCleared);
                 }
             }
@@ -330,6 +339,7 @@ impl HazardTracker {
         self.hull_low_since_ms = None;
         self.breach_active = false;
         self.breach_absent_since_ms = None;
+        self.breach_cleared_at_ms = None;
         self.mess.clear();
     }
 

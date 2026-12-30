@@ -70,8 +70,6 @@ impl KitchenFireDetector {
                         if self.prev_mw_state != Some(3) {
                             self.mw3_entered_ms = Some(now_ms);
                             self.mw_done_alerted = false;
-                            // New microwave cycle invalidates any previous burnt-cycle correlation.
-                            self.mw_burnt_at_ms = None;
                         } else if let Some(entered) = self.mw3_entered_ms {
                             let held_ms = now_ms.saturating_sub(entered);
                             if held_ms >= 7_000 && !self.mw_done_alerted {
@@ -85,8 +83,6 @@ impl KitchenFireDetector {
                         if let Some(entered) = self.mw3_entered_ms.take() {
                             if now_ms.saturating_sub(entered) >= 6_000 {
                                 self.mw_burnt_at_ms = Some(now_ms);
-                            } else if mw == 0 {
-                                self.mw_burnt_at_ms = None;
                             }
                         }
                         self.mw_done_alerted = false;

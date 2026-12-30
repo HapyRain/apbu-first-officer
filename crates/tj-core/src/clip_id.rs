@@ -283,7 +283,7 @@ const CLIP_POLICIES: [ClipPolicy; ClipId::COUNT] = [
     p("landing_complete_arrived", P3Low, Minimal, false, false, 5000, 0, LandingFlavor, true, "已停稳 · 欢迎到达目的地"),
     // 62–78: P0 critical emergencies (17)
     p("gpws_pull_up", P0Critical, Minimal, true, false, 2000, 8_000, Hazards, false, "近地警告 · 立即拉起！"),
-    p("stall_recover", P0Critical, Minimal, true, false, 2000, 8_000, Hazards, false, "失速警告 · 推杆增速！"),
+    p("stall_recover", P0Critical, Minimal, true, false, 2000, 15_000, Hazards, false, "失速警告 · 推杆增速！"),
     p("crashed", P0Critical, Minimal, true, true, 2000, 30_000, Hazards, false, "飞机坠毁！"),
     p("ditched_water", P0Critical, Minimal, true, true, 2000, 30_000, Hazards, false, "水上迫降！"),
     p("hazard_fire_start_solo", P0Critical, Minimal, true, false, 2000, 12_000, Hazards, false, "客舱起火 · 开AP去灭火"),
