@@ -15,7 +15,6 @@
       cta_github: "GitHub Release 下载",
       cta_baidu: "百度网盘下载",
       cta_baidu_pending: "百度网盘（待更新）",
-      code_label: "提取码",
       release_notes: "更新日志",
       star_prompt: "开源免费 · 觉得好用的话，欢迎去 GitHub 点个 Star",
       star_btn: "Star on GitHub",
@@ -67,7 +66,6 @@
         "确认 assets 目录与 apbu-first-officer.exe 位于同一文件夹，不要单独移动 exe。也可在「设置 → 关于」里点重连音频。",
       btn_copy: "复制",
       copied: "已复制到剪贴板",
-      copied_code_prefix: "已复制提取码 ",
       copy_fail: "复制失败，请手动选中复制",
       baidu_pending_toast: "百度网盘链接暂未配置，请先使用 GitHub Release 下载",
       footer_disclaimer:
@@ -83,7 +81,6 @@
       cta_github: "GitHub Release",
       cta_baidu: "Baidu Netdisk",
       cta_baidu_pending: "Baidu Netdisk (Soon)",
-      code_label: "Code",
       release_notes: "Release notes",
       star_prompt: "Free & open source · If this helps, consider starring on GitHub",
       star_btn: "Star on GitHub",
@@ -135,7 +132,6 @@
         "Keep the assets folder beside apbu-first-officer.exe. You can also click Reconnect Audio under Settings → About.",
       btn_copy: "Copy",
       copied: "Copied to clipboard",
-      copied_code_prefix: "Copied code ",
       copy_fail: "Copy failed — please copy manually",
       baidu_pending_toast: "Baidu Netdisk link is not configured yet — use GitHub Release for now",
       footer_disclaimer:
@@ -285,13 +281,12 @@
   }
 
   function syncConfig() {
-    const version = cfg.version || "v1.0.1";
+    const version = cfg.version || "v1.0.2";
     const sizeLabel = cfg.fileSizeLabel || "24.0 MiB";
     const directUrl = ((cfg.downloads && cfg.downloads.direct && cfg.downloads.direct.url) || "").trim();
     const ghUrl = ((cfg.downloads && cfg.downloads.github && cfg.downloads.github.url) || "").trim();
     const releasePage = ((cfg.downloads && cfg.downloads.github && cfg.downloads.github.releasePage) || "").trim();
     const bdUrl = ((cfg.downloads && cfg.downloads.baidu && cfg.downloads.baidu.url) || "").trim();
-    const bdCode = ((cfg.downloads && cfg.downloads.baidu && cfg.downloads.baidu.code) || "").trim();
     const links = cfg.links || {};
     const dict = I18N[curLang];
 
@@ -352,11 +347,9 @@
       }
     }
 
-    // Baidu Netdisk button + explicit extraction code chip.
+    // Baidu Netdisk button (password is embedded in the share URL).
     const baiduBtn = document.getElementById("baiduBtn");
     const baiduBtnLabel = document.getElementById("baiduBtnLabel");
-    const baiduCodeChip = document.getElementById("baiduCodeChip");
-    const baiduCodeText = document.getElementById("baiduCodeText");
 
     if (baiduBtn && baiduBtnLabel) {
       if (bdUrl) {
@@ -373,16 +366,6 @@
         baiduBtn.classList.add("btn-disabled");
         baiduBtn.setAttribute("aria-disabled", "true");
         baiduBtnLabel.textContent = dict.cta_baidu_pending;
-      }
-    }
-
-    if (baiduCodeChip && baiduCodeText) {
-      if (bdUrl && bdCode) {
-        baiduCodeChip.hidden = false;
-        baiduCodeText.textContent = bdCode;
-      } else {
-        baiduCodeChip.hidden = true;
-        baiduCodeText.textContent = "";
       }
     }
   }
@@ -516,28 +499,15 @@
       });
     });
 
-    document.getElementById("copyBaiduCode")?.addEventListener("click", () => {
-      copyText((cfg.downloads && cfg.downloads.baidu && cfg.downloads.baidu.code) || "");
-    });
     document.getElementById("copyEmailBtn")?.addEventListener("click", () => {
       copyText((cfg.links && cfg.links.email) || "");
     });
 
     document.getElementById("baiduBtn")?.addEventListener("click", (ev) => {
       const bdUrl = ((cfg.downloads && cfg.downloads.baidu && cfg.downloads.baidu.url) || "").trim();
-      const bdCode = ((cfg.downloads && cfg.downloads.baidu && cfg.downloads.baidu.code) || "").trim();
       if (!bdUrl) {
         ev.preventDefault();
         showToast(I18N[curLang].baidu_pending_toast);
-        return;
-      }
-      if (bdCode && navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard
-          .writeText(bdCode)
-          .then(() => showToast(`${I18N[curLang].copied_code_prefix}${bdCode}`))
-          .catch(() => {
-            // Silent bonus copy; explicit visible code chip remains available.
-          });
       }
     });
   });
