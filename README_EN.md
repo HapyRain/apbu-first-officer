@@ -2,11 +2,11 @@
 
 [简体中文](README.md) | **English**
 
-**v1.0.1** · **MIT License** · Windows 10/11 x64 · Rust desktop flight navigation copilot
+**v1.0.2** · **MIT License** · Windows 10/11 x64 · Rust desktop flight navigation copilot
 
 ![APBU First Officer Hero Banner](docs/images/banner.jpg)
 
-> **Live Demo (Bilibili)**: [BV1Kt1ZzuERM](https://www.bilibili.com/video/BV1Kt1ZzuERM) (recorded on v0.1.1; **v1.0.1** adds bilingual UI & voice, public mic broadcast (virtual mic), aviation-abbreviation HUD, Light/Dark themes, natural whole-sentence `km/h` callouts, and takeoff briefings).
+> **Live Demo (Bilibili)**: [BV1Kt1ZzuERM](https://www.bilibili.com/video/BV1Kt1ZzuERM) (recorded on v0.1.1; **v1.0.2** adds bilingual UI & voice, public mic broadcast (virtual mic), aviation-abbreviation HUD, Light/Dark themes, natural whole-sentence `km/h` callouts, and takeoff briefings).
 
 An **unofficial** voice and HUD copilot for *ALL PASSENGERS BUCKLE UP* Demo (Bonkworks, UE 5.8). Strictly read-only (`PROCESS_VM_READ | PROCESS_QUERY_INFORMATION` + `ReadProcessMemory` — no injection, no game file changes, no runtime network calls). All voice packs play locally offline.
 
@@ -30,7 +30,7 @@ An **unofficial** voice and HUD copilot for *ALL PASSENGERS BUCKLE UP* Demo (Bon
 
 ## Quick Start (2 Minutes)
 
-1. Extract **`APBU-First-Officer-v1.0.1-win64-portable.zip`** (keep `assets\` beside `apbu-first-officer.exe`; or use `*-setup.exe` when provided).
+1. Extract **`APBU-First-Officer-v1.0.2-win64-portable.zip`** (keep `assets\` beside `apbu-first-officer.exe`; or use `*-setup.exe` when provided).
 2. Finish the 3-step onboarding guide (switch **Dark/Light** and **中文/EN** anytime in the top bar).
 3. Set the game display mode to **Borderless Windowed** (exclusive fullscreen hides overlays; voice still works).
 4. Sit in the Pilot or Copilot seat — the HUD appears and begins callouts automatically.

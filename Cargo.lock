@@ -4020,7 +4020,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tj-app"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -4045,7 +4045,7 @@ dependencies = [
 
 [[package]]
 name = "tj-audio"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "crossbeam-channel",
  "rand 0.8.8",
@@ -4061,7 +4061,7 @@ dependencies = [
 
 [[package]]
 name = "tj-core"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "bitflags 2.13.2",
  "serde",
@@ -4072,7 +4072,7 @@ dependencies = [
 
 [[package]]
 name = "tj-reader"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "memchr",
  "serde",
@@ -4085,7 +4085,7 @@ dependencies = [
 
 [[package]]
 name = "tj-voicegen"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
