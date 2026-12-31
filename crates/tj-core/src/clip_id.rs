@@ -6,12 +6,12 @@ use thiserror::Error;
 
 use crate::model::{GuidanceCategory, GuidanceTier, Priority};
 
-/// Canonical voice clip identifier (122 variants) shared 1:1 across
+/// Canonical voice clip identifier (126 variants) shared 1:1 across
 /// `tj-core`, `tj-audio`, `tj-voicegen`, and voicepack `manifest.toml` files.
 ///
-/// Priority distribution: `P0 = 17`, `P1 = 21`, `P2 = 47`, `P3 = 37` (total `122`).
-/// Standby-allowed: `27` (15 unconditional P0 + 2 crash-gated P0 + 5 AirborneDoorOpen* +
-/// 2 PowerTrip* + 2 IcingWarning* + 1 HullLowWarning).
+/// Priority distribution: `P0 = 17`, `P1 = 22`, `P2 = 49`, `P3 = 38` (total `126`).
+/// Standby-allowed: `31` (15 unconditional P0 + 2 crash-gated P0 + 5 AirborneDoorOpen* +
+/// 2 PowerTrip* + 2 IcingWarning* + 1 HullLowWarning + 4 mobile/audio routing clips).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
@@ -158,6 +158,11 @@ pub enum ClipId {
     ApproachBriefNight,
     ApproachBriefHighDanger,
     TakeoffMapBriefing,
+    // Mobile navigator & audio routing (123–126)
+    MobileNavConnected,
+    MobileNavDisconnected,
+    AudioRoutedPhone,
+    AudioRoutedPc,
 }
 
 /// Static policy metadata for a [`ClipId`].
@@ -348,13 +353,18 @@ const CLIP_POLICIES: [ClipPolicy; ClipId::COUNT] = [
     p("approach_brief_night", P2Normal, Standard, false, false, 20_000, 60_000, Navigation, true, "前方夜间进近 · 请提前控速对准"),
     p("approach_brief_high_danger", P2Normal, Standard, false, false, 25_000, 60_000, Navigation, true, "高危航段进近 · 提前放轮减速"),
     p("takeoff_map_briefing", P3Low, Standard, false, false, 12_000, 0, Navigation, true, "本班已进入起飞阶段，请保持稳定"),
+    // 123–126: Mobile navigator & audio routing (Standby-allowed)
+    p("mobile_nav_connected", P2Normal, Minimal, true, false, 4000, 0, Navigation, false, "手机导航已连接"),
+    p("mobile_nav_disconnected", P1High, Minimal, true, false, 3000, 0, Navigation, false, "手机断连 · 切回电脑播报"),
+    p("audio_routed_phone", P2Normal, Minimal, true, false, 4000, 0, Navigation, false, "已切换至手机播报"),
+    p("audio_routed_pc", P2Normal, Minimal, true, false, 4000, 0, Navigation, false, "已切换至电脑播报"),
 ];
 
 impl ClipId {
     /// Total number of canonical clip identifiers.
-    pub const COUNT: usize = 122;
+    pub const COUNT: usize = 126;
 
-    /// All 122 canonical `ClipId` variants in specification table order.
+    /// All 126 canonical `ClipId` variants in specification table order.
     pub const ALL: &'static [ClipId] = &[
         Self::SeatEnteredPilot,
         Self::SeatEnteredCopilot,
@@ -478,6 +488,10 @@ impl ClipId {
         Self::ApproachBriefNight,
         Self::ApproachBriefHighDanger,
         Self::TakeoffMapBriefing,
+        Self::MobileNavConnected,
+        Self::MobileNavDisconnected,
+        Self::AudioRoutedPhone,
+        Self::AudioRoutedPc,
     ];
 
     /// O(1) policy lookup by enum discriminant.
@@ -617,6 +631,10 @@ impl ClipId {
             Self::ApproachBriefNight => "Night APP · Stabilize early",
             Self::ApproachBriefHighDanger => "High risk APP · Prep early",
             Self::TakeoffMapBriefing => "TKOF briefing · Watch route",
+            Self::MobileNavConnected => "MOBILE NAV · Connected",
+            Self::MobileNavDisconnected => "MOBILE LOST · PC audio active",
+            Self::AudioRoutedPhone => "AUDIO · Routed to phone",
+            Self::AudioRoutedPc => "AUDIO · Routed to PC",
         }
     }
 

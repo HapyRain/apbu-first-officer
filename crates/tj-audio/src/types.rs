@@ -34,6 +34,25 @@ pub struct OutputDeviceInfo {
     pub is_virtual_hint: bool,
 }
 
+/// Encoded voice clip routed from the desktop audio engine to the mobile navigator.
+#[derive(Debug, Clone)]
+pub struct RemoteAudioClip {
+    pub seq: u64,
+    pub clip_id: ClipId,
+    pub priority: Priority,
+    pub caption: Arc<str>,
+    pub duration_ms: u64,
+    pub interrupt: bool,
+    pub wav_bytes: Arc<[u8]>,
+}
+
+/// Control/audio event pushed from the desktop audio engine to the mobile LAN server.
+#[derive(Debug, Clone)]
+pub enum RemoteAudioEvent {
+    Clip(RemoteAudioClip),
+    Clear { hard: bool },
+}
+
 /// Canonical control commands sent to the audio thread (`cross_audit.md` §4.4).
 #[derive(Debug, Clone)]
 pub enum AudioCommand {
@@ -59,6 +78,14 @@ pub enum AudioCommand {
     ForceReconnectDevice,
     /// Explicitly request rebuilding the virtual-mic output stream even if the name is unchanged.
     ForceReconnectMic,
+    /// Atomically configure remote mobile audio routing and PC-local suppression so both
+    /// outputs can never briefly drift into dual-silence or double-playback.
+    SetRemoteRouting {
+        remote_sink: Option<crossbeam_channel::Sender<RemoteAudioEvent>>,
+        local_suppressed: bool,
+    },
+    /// Play a system clip immediately from the active pack (`force_local` overrides suppression).
+    PlaySystemClip { clip: ClipId, force_local: bool },
     /// Stop the audio thread cleanly.
     Shutdown,
 }

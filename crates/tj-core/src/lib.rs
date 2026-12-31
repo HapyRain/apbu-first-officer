@@ -24,8 +24,9 @@ pub use detectors::{
 };
 pub use model::{
     ApproachPlanKind, DoorId, DomainEvent, EarconKind, EngineSide, EngineStepOutput,
-    GuidanceCategory, GuidanceTier, NavAlgoSource, OffRouteSeverity, Priority, RoleMode,
-    SessionMode, SpeedAdvisoryKind, TurnDirection, UiLanguage, UiTheme, VoicePackId, VoiceRequest,
+    GuidanceCategory, GuidanceTier, MobileAudioTarget, NavAlgoSource, NavDisplayMode,
+    OffRouteSeverity, Priority, RoleMode, SessionMode, SpeedAdvisoryKind, TurnDirection,
+    UiLanguage, UiTheme, VoicePackId, VoiceRequest,
 };
 pub use nav::{find_active_segment, polyline_lookahead, propagate_threat, wrap_deg_180, NavOutput, NavTracker, MILESTONES_M};
 pub use orchestrator::{icon_for_clip, CopilotEngine};
@@ -54,5 +55,6 @@ pub use source::{
 pub use ui_contract::{
     ActiveAlertLamp, AlertIconKind, AppCommand, AudioConfig, CaptionPill, CategoryToggles,
     ChecklistDotStatus, ChecklistDots, EngineDiagnostics, GeneralConfig, HotkeyConfig, HudAnchor,
-    HudConfig, NavViewModel, TelemetryStrip, ThreatHudIndicator, UiViewModel, UserConfig,
+    HudConfig, MapViewModel, MobileConfig, NavViewModel, TelemetryStrip, ThreatHudIndicator,
+    UiViewModel, UserConfig,
 };

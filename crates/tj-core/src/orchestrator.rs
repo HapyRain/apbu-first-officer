@@ -22,8 +22,8 @@ use crate::speech_tokens::{
     SpeechToken,
 };
 use crate::ui_contract::{
-    ActiveAlertLamp, AlertIconKind, CaptionPill, ChecklistDots, EngineDiagnostics, NavViewModel,
-    TelemetryStrip, UiViewModel, UserConfig,
+    ActiveAlertLamp, AlertIconKind, CaptionPill, ChecklistDots, EngineDiagnostics, MapViewModel,
+    NavViewModel, TelemetryStrip, UiViewModel, UserConfig,
 };
 
 /// Top-level APBU First Officer guidance engine combining all detectors, policy gating,
@@ -68,6 +68,7 @@ pub struct CopilotEngine {
     last_nav: NavViewModel,
     last_telemetry: Option<TelemetryStrip>,
     last_checklist: ChecklistDots,
+    last_map: Option<MapViewModel>,
     active_alerts: Vec<ActiveAlertLamp>,
     caption_pill: Option<CaptionPill>,
     last_p0_ms: Option<u64>,
@@ -121,6 +122,7 @@ impl CopilotEngine {
             last_nav: NavViewModel::default(),
             last_telemetry: None,
             last_checklist: ChecklistDots::default(),
+            last_map: None,
             active_alerts: Vec::new(),
             caption_pill: None,
             last_p0_ms: None,
@@ -168,6 +170,7 @@ impl CopilotEngine {
         self.last_nav = NavViewModel::default();
         self.last_telemetry = None;
         self.last_checklist = ChecklistDots::default();
+        self.last_map = None;
     }
 
     fn reset_world(&mut self, new_world_epoch: u64) {
@@ -196,6 +199,7 @@ impl CopilotEngine {
         self.last_nav = NavViewModel::default();
         self.last_telemetry = None;
         self.last_checklist = ChecklistDots::default();
+        self.last_map = None;
         self.role = RoleMode::Standby;
         self.session = SessionMode::Solo;
         self.crew_count = 0;
@@ -342,6 +346,7 @@ impl CopilotEngine {
             checklist: self.last_checklist,
             active_alerts: self.active_alerts.clone(),
             caption_pill,
+            map: self.last_map.clone(),
             standby_p0_wakeup,
             diagnostics: EngineDiagnostics {
                 snapshots_processed: self.snapshots_processed,
@@ -1594,6 +1599,7 @@ impl CopilotEngine {
         now_ms: u64,
     ) {
         self.last_checklist = checklist_dots(snap);
+        self.last_map = build_map_view_model(self.phase, snap, nav_out);
 
         self.last_nav = NavViewModel {
             rem_km: nav_out.rem_m.map(|m| m / 1000.0),
@@ -1629,6 +1635,12 @@ impl CopilotEngine {
             endurance_sec: self.fuel.endurance_sec(f.fuel),
             pax_seated,
             pax_unbuckled,
+            pitch_deg: if f.pitch.is_finite() { f.pitch } else { 0.0 },
+            roll_deg: if f.roll.is_finite() { f.roll } else { 0.0 },
+            ap_heading: f.ap_heading.filter(|v| v.is_finite()),
+            ap_altitude: f.ap_altitude.filter(|v| v.is_finite()),
+            ice_l: if f.ice_l.is_finite() { f.ice_l } else { 0.0 },
+            ice_r: if f.ice_r.is_finite() { f.ice_r } else { 0.0 },
         });
 
         // Rebuild active alert lamps sorted by priority
@@ -1730,6 +1742,79 @@ impl CopilotEngine {
     }
 }
 
+/// Builds the mobile navigator map projection for the current snapshot.
+///
+/// Returns `None` in the lobby or when neither a contract nor a flight is present. With a contract,
+/// all route/terrain/weather metadata is copied from it; with only flight telemetry (e.g. early
+/// replay logs), sensible fallbacks are derived from the flight destination.
+fn build_map_view_model(
+    phase: FlightPhase,
+    snap: &GameSnapshot,
+    nav_out: &crate::nav::NavOutput,
+) -> Option<MapViewModel> {
+    if matches!(
+        phase,
+        FlightPhase::Lobby | FlightPhase::Results | FlightPhase::GameOver
+    ) {
+        return None;
+    }
+    let contract = snap.contract.as_ref();
+    let flight = snap.flight;
+    if contract.is_none() && flight.is_none() {
+        return None;
+    }
+
+    let aircraft_x = flight.and_then(|f| f.x);
+    let aircraft_y = flight.and_then(|f| f.y);
+
+    if let Some(c) = contract {
+        let dest_x = flight
+            .map(|f| f.dest_x)
+            .filter(|x| x.is_finite() && *x > 0.0)
+            .unwrap_or(c.distance_km * 1000.0);
+        return Some(MapViewModel {
+            aircraft_x,
+            aircraft_y,
+            dest_x,
+            distance_km: c.distance_km,
+            has_contract: true,
+            biome: c.biome,
+            danger: c.danger,
+            is_night: c.is_night,
+            ridge_x: c.ridge_x,
+            ridge_alt: c.ridge_alt,
+            waypoints: c.waypoints.clone(),
+            weather_cells: c.weather_cells.clone(),
+        });
+    }
+
+    let f = flight?;
+    let valid_dest_x = if f.dest_x.is_finite() && f.dest_x > 0.0 {
+        f.dest_x
+    } else {
+        0.0
+    };
+    let distance_km = if valid_dest_x > 0.0 {
+        valid_dest_x / 1000.0
+    } else {
+        nav_out.rem_m.map_or(0.0, |m| m / 1000.0)
+    };
+    Some(MapViewModel {
+        aircraft_x,
+        aircraft_y,
+        dest_x: valid_dest_x,
+        distance_km,
+        has_contract: false,
+        biome: 0,
+        danger: 0,
+        is_night: false,
+        ridge_x: None,
+        ridge_alt: None,
+        waypoints: Vec::new(),
+        weather_cells: Vec::new(),
+    })
+}
+
 /// HUD icon classification for a clip (shared by the orchestrator's caption pill and the
 /// audio engine's live `NowPlaying` status).
 pub fn icon_for_clip(clip: ClipId) -> AlertIconKind {
@@ -1798,7 +1883,11 @@ pub fn icon_for_clip(clip: ClipId) -> AlertIconKind {
         | ClipId::NavUpcomingRidgeClimb
         | ClipId::ApproachBriefNight
         | ClipId::ApproachBriefHighDanger
-        | ClipId::TakeoffMapBriefing => AlertIconKind::Nav,
+        | ClipId::TakeoffMapBriefing
+        | ClipId::MobileNavConnected
+        | ClipId::MobileNavDisconnected
+        | ClipId::AudioRoutedPhone
+        | ClipId::AudioRoutedPc => AlertIconKind::Nav,
         ClipId::WeatherTurbulence
         | ClipId::WeatherStorm
         | ClipId::WeatherAirPockets
@@ -2004,5 +2093,127 @@ mod tests {
         let en_cfg = en_cfg.sanitized();
         assert_eq!(en_cfg.audio.voice_pack, VoicePackId::ProNavEn);
         assert_eq!(en_cfg.audio.last_zh_pack, Some(VoicePackId::MemeCopilot));
+    }
+
+    #[test]
+    fn view_model_map_fills_from_contract_and_falls_back_to_flight() {
+        let mut eng = CopilotEngine::new();
+        let cfg = UserConfig::default();
+        assert_eq!(eng.view_model().map, None);
+
+        // Lobby with neither contract nor flight => None.
+        let mut lobby = make_snap(1_000, FlightPhase::Lobby, None);
+        lobby.flight = None;
+        let _ = eng.process_event(SourceEvent::Snapshot(lobby), &cfg);
+        assert_eq!(eng.view_model().map, None);
+
+        // Boarding with contract => populated from contract.
+        let contract = ContractInfo {
+            biome: 3,
+            distance_km: 42.5,
+            danger: 2,
+            seed: 7,
+            is_night: true,
+            ridge_x: Some(15_000.0),
+            ridge_alt: Some(800.0),
+            weather_cells: vec![crate::snapshot::WeatherCell {
+                x: 20_000.0,
+                y: 100.0,
+                radius: 3_000.0,
+                kind: WeatherKind::Storm,
+                power: 0.7,
+            }],
+            waypoints: vec![crate::snapshot::Waypoint {
+                x: 10_000.0,
+                y: 200.0,
+                alt: Some(700.0),
+            }],
+        };
+        let mut boarding = make_snap(1_100, FlightPhase::Boarding, Some(contract));
+        if let Some(f) = boarding.flight.as_mut() {
+            f.x = Some(1234.0);
+            f.y = Some(56.0);
+            f.dest_x = 42_500.0;
+        }
+        let _ = eng.process_event(SourceEvent::Snapshot(boarding), &cfg);
+        let map = eng
+            .view_model()
+            .map
+            .expect("map should be populated in boarding with contract");
+        assert_eq!(map.aircraft_x, Some(1234.0));
+        assert_eq!(map.aircraft_y, Some(56.0));
+        assert_eq!(map.dest_x, 42_500.0);
+        assert_eq!(map.distance_km, 42.5);
+        assert_eq!(map.biome, 3);
+        assert_eq!(map.danger, 2);
+        assert!(map.is_night);
+        assert_eq!(map.ridge_x, Some(15_000.0));
+        assert_eq!(map.ridge_alt, Some(800.0));
+        assert_eq!(map.waypoints.len(), 1);
+        assert_eq!(map.weather_cells.len(), 1);
+
+        // Flight without contract still yields a map with fallbacks.
+        let mut flight_only = make_snap(1_500, FlightPhase::Cruise, None);
+        if let Some(f) = flight_only.flight.as_mut() {
+            f.x = Some(500.0);
+            f.y = Some(20.0);
+            f.dest_x = 80_000.0;
+        }
+        let _ = eng.process_event(SourceEvent::Snapshot(flight_only), &cfg);
+        let map = eng
+            .view_model()
+            .map
+            .expect("map should be populated for flight without contract");
+        assert_eq!(map.aircraft_x, Some(500.0));
+        assert_eq!(map.aircraft_y, Some(20.0));
+        assert_eq!(map.dest_x, 80_000.0);
+        assert!(!map.has_contract);
+        assert_eq!(map.biome, 0);
+        assert_eq!(map.danger, 0);
+        assert!(!map.is_night);
+        assert_eq!(map.ridge_x, None);
+        assert_eq!(map.ridge_alt, None);
+        assert!(map.waypoints.is_empty());
+        assert!(map.weather_cells.is_empty());
+
+        // Returning to lobby with neither contract nor flight clears the map.
+        let mut back = make_snap(2_000, FlightPhase::Lobby, None);
+        back.flight = None;
+        let _ = eng.process_event(SourceEvent::Snapshot(back), &cfg);
+        assert_eq!(eng.view_model().map, None);
+
+        // Lobby with stale contract/flight still returns None (no fake briefing).
+        let mut lobby_stale = make_snap(2_500, FlightPhase::Lobby, None);
+        lobby_stale.contract = Some(ContractInfo {
+            biome: 2,
+            distance_km: 42.5,
+            danger: 3,
+            seed: 9,
+            is_night: false,
+            ridge_x: None,
+            ridge_alt: None,
+            waypoints: Vec::new(),
+            weather_cells: Vec::new(),
+        });
+        let _ = eng.process_event(SourceEvent::Snapshot(lobby_stale), &cfg);
+        assert_eq!(eng.view_model().map, None);
+
+        // Results and GameOver phases also clear the map so old pre-flight briefings vanish.
+        for end_phase in [FlightPhase::Results, FlightPhase::GameOver] {
+            let mut end_snap = make_snap(3_000, end_phase, None);
+            end_snap.contract = Some(ContractInfo {
+                biome: 2,
+                distance_km: 42.5,
+                danger: 3,
+                seed: 9,
+                is_night: false,
+                ridge_x: None,
+                ridge_alt: None,
+                waypoints: Vec::new(),
+                weather_cells: Vec::new(),
+            });
+            let _ = eng.process_event(SourceEvent::Snapshot(end_snap), &cfg);
+            assert_eq!(eng.view_model().map, None, "{end_phase:?} must clear map");
+        }
     }
 }

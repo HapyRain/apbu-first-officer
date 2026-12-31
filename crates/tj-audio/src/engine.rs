@@ -7,7 +7,7 @@ use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::{OutputStream, OutputStreamBuilder, Sink};
 use tj_core::{icon_for_clip, ClipId, EarconKind, Priority, VoicePackId, VoiceRequest};
 
-use crate::earcon_synth::earcon_lead_in_ms;
+use crate::earcon_synth::{build_remote_wav, earcon_lead_in_ms, EARCON_SAMPLE_RATE};
 use crate::pack_loader::{
     decode_audio_arc_to_pcm, load_earcons, CachedVariant, LoadedEarcons, LoadedVoicePack, PcmClip,
     VoicePackLoader,
@@ -15,7 +15,7 @@ use crate::pack_loader::{
 use crate::queue::{should_preempt, PreemptAction, PriorityAudioQueue, VariantSelector};
 use crate::types::{
     perceptual_gain, AudioCommand, AudioConfig, AudioDeviceState, AudioStatus, NowPlaying,
-    OutputDeviceInfo, VoiceOutput,
+    OutputDeviceInfo, RemoteAudioClip, RemoteAudioEvent, VoiceOutput,
 };
 use crate::wasapi_watch::{DeviceEvent, WasapiWatcher};
 
@@ -52,6 +52,23 @@ fn sanitize_volume(volume: f32) -> f32 {
 /// Returns `(play_local, play_mic)` routing flags; local mute and public mic broadcast are independent.
 pub const fn should_route_audio(local_muted: bool, mic_enabled: bool) -> (bool, bool) {
     (!local_muted, mic_enabled)
+}
+
+/// Extended routing truth table: `(play_local, play_mic, play_remote)`.
+///
+/// - Local mute silences PC local and remote targets but leaves public mic broadcast independent.
+/// - PC-local suppression only silences the PC local target (mic and remote stay active).
+/// - Remote routing requires an active remote sink and an unmuted engine.
+fn route_targets_pure(
+    local_muted: bool,
+    mic_enabled: bool,
+    local_suppressed: bool,
+    remote_sink_present: bool,
+) -> (bool, bool, bool) {
+    let (play_local, play_mic) = should_route_audio(local_muted, mic_enabled);
+    let play_remote = play_local && remote_sink_present;
+    let play_local = play_local && !local_suppressed;
+    (play_local, play_mic, play_remote)
 }
 
 /// Heuristic identifying virtual audio cable / software mixer playback endpoints.
@@ -171,6 +188,7 @@ impl VoiceOutput for RodioVoiceOutput {
                 | AudioCommand::SetMicBroadcastDevice(_)
                 | AudioCommand::SetMuted(_)
                 | AudioCommand::SwitchPack(_)
+                | AudioCommand::SetRemoteRouting { .. }
         );
         if is_critical {
             if let Err(err) = self.cmd_tx.send_timeout(cmd, CRITICAL_CMD_SEND_TIMEOUT) {
@@ -262,6 +280,19 @@ fn append_pcm_to_sink(sink: &Sink, pcm: &PcmClip) -> bool {
     true
 }
 
+/// Duration in milliseconds of a 16-bit PCM WAV produced by [`build_remote_wav`].
+fn remote_wav_duration_ms(wav: &[u8], pcm: &PcmClip) -> u64 {
+    let channels = u64::from(pcm.channels.max(1));
+    let sample_rate = u64::from(if pcm.sample_rate == 0 {
+        EARCON_SAMPLE_RATE
+    } else {
+        pcm.sample_rate
+    });
+    let data_bytes = wav.len().saturating_sub(44) as u64;
+    let frames = data_bytes / (channels * 2);
+    frames.saturating_mul(1000) / sample_rate.max(1)
+}
+
 /// Pure per-tick decision for the playback state machine (see [`classify_tick`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TickPhase {
@@ -320,9 +351,12 @@ enum PlaybackState {
         caption: Arc<str>,
         pending_voice: PreparedVoice,
         deadline: Instant,
+        seq: u64,
         play_local: bool,
         play_mic: bool,
         allow_mic: bool,
+        play_remote: bool,
+        remote_lead_in_ms: u64,
     },
     Speaking {
         priority: Priority,
@@ -346,6 +380,8 @@ struct AudioEngine {
     queue: PriorityAudioQueue,
     variants: VariantSelector,
     playback: PlaybackState,
+    remote_sink: Option<Sender<RemoteAudioEvent>>,
+    local_output_suppressed: bool,
     volume: f32,
     muted: bool,
     earcon_enabled: bool,
@@ -409,6 +445,8 @@ impl AudioEngine {
             queue: PriorityAudioQueue::new(),
             variants: VariantSelector::new(),
             playback: PlaybackState::Idle,
+            remote_sink: None,
+            local_output_suppressed: false,
             volume: sanitize_volume(config.volume),
             muted: config.muted,
             earcon_enabled: config.earcon_enabled,
@@ -522,7 +560,7 @@ impl AudioEngine {
         if let Some(mic_rebuild_at) = self.pending_mic_rebuild_at {
             consider(mic_rebuild_at.saturating_duration_since(now));
         }
-        let (play_local, play_mic) = should_route_audio(self.muted, self.mic_enabled);
+        let (play_local, _play_mic, _play_remote) = self.route_targets();
         if !self.queue.is_empty() && play_local && self.backend.is_none() {
             let next_local = self
                 .last_reconnect_attempt
@@ -535,7 +573,6 @@ impl AudioEngine {
                 .map_or(now, |t| t + self.mic_retry_interval());
             consider(next_try.saturating_duration_since(now));
         }
-        let _ = play_mic;
 
         match &self.playback {
             PlaybackState::Idle => {}
@@ -570,9 +607,12 @@ impl AudioEngine {
             self.rebuild_mic_backend();
         }
 
-        let (play_local, play_mic) = should_route_audio(self.muted, self.mic_enabled);
+        let (play_local, play_mic, play_remote) = self.route_targets();
+        let speaking = matches!(self.playback, PlaybackState::Speaking { .. });
+        let remote_playing = play_remote && speaking && self.now_playing.is_some();
         let backend_present = (play_local && self.backend.is_some())
-            || (play_mic && self.mic_backend.is_some());
+            || (play_mic && self.mic_backend.is_some())
+            || remote_playing;
         let local_empty = !play_local
             || self
                 .backend
@@ -583,29 +623,56 @@ impl AudioEngine {
                 .mic_backend
                 .as_ref()
                 .is_none_or(|b| b.voice_sink.empty());
-        match classify_tick(&self.playback, now, backend_present, local_empty && mic_empty) {
+        let sinks_empty = if remote_playing && local_empty && mic_empty {
+            // Remote-only playback has no local sink to poll; finish on the nominal duration.
+            self.now_playing
+                .as_ref()
+                .is_some_and(|np| now >= np.started_at + np.duration)
+        } else {
+            local_empty && mic_empty
+        };
+        match classify_tick(&self.playback, now, backend_present, sinks_empty) {
             TickPhase::Stay => {}
             TickPhase::StartVoice { priority, clip_id } => {
                 if let PlaybackState::EarconLeadIn {
                     caption,
                     pending_voice,
+                    seq,
                     play_local,
                     play_mic,
+                    play_remote,
+                    remote_lead_in_ms,
                     ..
                 } = std::mem::replace(&mut self.playback, PlaybackState::Idle)
                 {
-                    let (allow_local, allow_mic) =
-                        should_route_audio(self.muted, self.mic_enabled);
+                    let (allow_local, allow_mic, allow_remote) = self.route_targets();
                     let target_local = play_local && allow_local;
                     let target_mic = play_mic && allow_mic;
+                    let target_remote = play_remote && allow_remote;
                     let duration = pending_voice.duration;
-                    if self.play_prepared_voice_targets(pending_voice, target_local, target_mic) {
-                        self.begin_now_playing(clip_id, priority, caption, duration, now);
+                    let played =
+                        self.play_prepared_voice_targets(pending_voice, target_local, target_mic);
+                    if played || target_remote {
+                        let effective_dur = if !played && target_remote {
+                            duration + Duration::from_millis(remote_lead_in_ms)
+                        } else {
+                            duration
+                        };
+                        self.begin_now_playing(
+                            seq,
+                            clip_id,
+                            priority,
+                            caption,
+                            effective_dur,
+                            now,
+                        );
                         self.playback = PlaybackState::Speaking {
                             priority,
                             clip_id,
-                            deadline: now + duration + Duration::from_secs(3),
+                            deadline: now + effective_dur + Duration::from_secs(3),
                         };
+                    } else {
+                        self.now_playing = None;
                     }
                 }
             }
@@ -688,8 +755,8 @@ impl AudioEngine {
         if self.active_pack.is_none() || self.has_cross_lang_load_pending() {
             return;
         }
-        let (play_local, play_mic) = should_route_audio(self.muted, self.mic_enabled);
-        if !play_local && !play_mic {
+        let (play_local, play_mic, play_remote) = self.route_targets();
+        if !play_local && !play_mic && !play_remote {
             return;
         }
         // Always allow local backend self-healing on its 5 s cooldown even while public mic is healthy.
@@ -699,8 +766,9 @@ impl AudioEngine {
         if play_mic && self.mic_backend.is_none() {
             self.ensure_mic_backend_with_backoff();
         }
-        let has_ready_target =
-            (play_local && self.backend.is_some()) || (play_mic && self.mic_backend.is_some());
+        let has_ready_target = (play_local && self.backend.is_some())
+            || (play_mic && self.mic_backend.is_some())
+            || play_remote;
         if !has_ready_target {
             return;
         }
@@ -745,10 +813,11 @@ impl AudioEngine {
 
     fn rebuild_output_backend(&mut self) {
         // Drop old local sinks/stream completely before opening the new default endpoint.
-        // Only reset playback state if no healthy public-mic stream is still actively playing.
+        // Only reset playback state if no healthy public-mic or remote stream is still active.
         self.backend = None;
-        let mic_still_live = self.mic_enabled && self.mic_backend.is_some();
-        if !mic_still_live {
+        let other_target_live =
+            (self.mic_enabled && self.mic_backend.is_some()) || self.remote_sink.is_some();
+        if !other_target_live {
             self.playback = PlaybackState::Idle;
             self.now_playing = None;
         }
@@ -907,13 +976,13 @@ impl AudioEngine {
     /// Marks a voice clip as actually playing (starts the caption lifetime clock).
     fn begin_now_playing(
         &mut self,
+        seq: u64,
         clip_id: ClipId,
         priority: Priority,
         caption: Arc<str>,
         duration: Duration,
         now: Instant,
     ) {
-        self.playback_seq = self.playback_seq.wrapping_add(1);
         tracing::info!(
             clip = clip_id.as_str(),
             priority = ?priority,
@@ -921,13 +990,13 @@ impl AudioEngine {
             "voice playback started"
         );
         self.now_playing = Some(NowPlaying {
-            seq: self.playback_seq,
+            seq,
             clip_id,
             caption,
             priority,
             icon: icon_for_clip(clip_id),
-            started_at: now,
             duration,
+            started_at: now,
         });
     }
 
@@ -986,8 +1055,9 @@ impl AudioEngine {
             AudioCommand::SetMuted(muted) => {
                 self.muted = muted;
                 if muted {
-                    // Only silence local speakers; keep queue & mic output alive when public mic is ON.
+                    // Silence local speakers and phone remote sink; keep queue & mic output alive when public mic is ON.
                     self.clear_local_sinks();
+                    self.send_remote_clear(true);
                     if !self.mic_enabled {
                         self.queue.clear_all();
                         self.playback = PlaybackState::Idle;
@@ -1076,6 +1146,7 @@ impl AudioEngine {
                     // Never mix old-language captions/audio with the newly selected language pack.
                     self.queue.clear_all();
                     self.clear_sinks();
+                    self.send_remote_clear(true);
                 }
                 self.target_pack = Some(pack);
                 self.pack_load_gen = self.pack_load_gen.wrapping_add(1);
@@ -1094,6 +1165,7 @@ impl AudioEngine {
                 self.queue.clear_all();
                 if interrupt_current {
                     self.clear_sinks();
+                    self.send_remote_clear(true);
                 }
             }
             AudioCommand::ForceReconnectDevice => {
@@ -1105,6 +1177,58 @@ impl AudioEngine {
                     self.rebuild_mic_backend();
                 }
             }
+            AudioCommand::SetRemoteRouting {
+                remote_sink,
+                local_suppressed,
+            } => {
+                let clear_old_remote = match (&self.remote_sink, &remote_sink) {
+                    (Some(_), None) => true,
+                    (Some(old), Some(new)) => !old.same_channel(new),
+                    (None, _) => false,
+                };
+                if clear_old_remote {
+                    self.send_remote_clear(true);
+                }
+                self.remote_sink = remote_sink;
+                self.local_output_suppressed = local_suppressed;
+                if local_suppressed {
+                    self.clear_local_sinks();
+                }
+                let (allow_local, allow_mic, allow_remote) = self.route_targets();
+                let active_has_target = match &self.playback {
+                    PlaybackState::Idle => true,
+                    PlaybackState::EarconLeadIn {
+                        play_local,
+                        play_mic,
+                        play_remote,
+                        ..
+                    } => {
+                        (*play_local && allow_local && self.backend.is_some())
+                            || (*play_mic && allow_mic && self.mic_backend.is_some())
+                            || (*play_remote && allow_remote)
+                    }
+                    PlaybackState::Speaking { .. } => {
+                        let local_playing = allow_local
+                            && self
+                                .backend
+                                .as_ref()
+                                .is_some_and(|b| !b.voice_sink.empty());
+                        let mic_playing = allow_mic
+                            && self
+                                .mic_backend
+                                .as_ref()
+                                .is_some_and(|b| !b.voice_sink.empty());
+                        local_playing || mic_playing || allow_remote
+                    }
+                };
+                if !active_has_target {
+                    self.playback = PlaybackState::Idle;
+                    self.now_playing = None;
+                }
+            }
+            AudioCommand::PlaySystemClip { clip, force_local } => {
+                self.handle_play_system_clip(clip, force_local);
+            }
             AudioCommand::Shutdown => {
                 self.running = false;
             }
@@ -1112,8 +1236,177 @@ impl AudioEngine {
         self.publish_status();
     }
 
+    fn route_targets(&self) -> (bool, bool, bool) {
+        route_targets_pure(
+            self.muted,
+            self.mic_enabled,
+            self.local_output_suppressed,
+            self.remote_sink.is_some(),
+        )
+    }
+
+    /// System confirmation clips never route into the public virtual mic.
+    /// `force_local` bypasses PC-local suppression and disables remote routing for this clip.
+    fn system_clip_targets(&self, force_local: bool) -> (bool, bool, bool) {
+        if force_local {
+            (true, false, false)
+        } else {
+            let (play_local, _play_mic, play_remote) = self.route_targets();
+            (play_local, false, play_remote)
+        }
+    }
+
+    fn allocate_playback_seq(&mut self) -> u64 {
+        self.playback_seq = self.playback_seq.wrapping_add(1);
+        self.playback_seq
+    }
+
+    fn send_remote_clear(&self, hard: bool) {
+        if let Some(sink) = self.remote_sink.as_ref() {
+            if let Err(err) = sink.try_send(RemoteAudioEvent::Clear { hard }) {
+                tracing::warn!(%err, "failed to send remote audio clear; channel full or closed");
+            }
+        }
+    }
+
+    fn current_playing_priority(&self) -> Option<Priority> {
+        match &self.playback {
+            PlaybackState::Idle => None,
+            PlaybackState::EarconLeadIn { priority, .. }
+            | PlaybackState::Speaking { priority, .. } => Some(*priority),
+        }
+    }
+
+    /// Encodes the playback (earcon + lead-in + voice) as a WAV and sends it to the remote sink.
+    fn send_remote_wav(
+        &self,
+        prepared: &PreparedVoice,
+        clip_id: ClipId,
+        priority: Priority,
+        caption: &Arc<str>,
+        seq: u64,
+        interrupt: bool,
+    ) -> bool {
+        let Some(sink) = self.remote_sink.as_ref() else {
+            return false;
+        };
+        let (earcon, lead_in_ms) = if self.earcon_enabled {
+            let kind = EarconKind::for_priority(priority);
+            (Some(self.earcons.get(kind)), earcon_lead_in_ms(kind))
+        } else {
+            (None, 0)
+        };
+        let wav = build_remote_wav(earcon, EARCON_GAIN_RATIO, lead_in_ms, &prepared.pcm);
+        let duration_ms = remote_wav_duration_ms(&wav, &prepared.pcm);
+        let clip = RemoteAudioClip {
+            seq,
+            clip_id,
+            priority,
+            caption: Arc::clone(caption),
+            duration_ms,
+            interrupt,
+            wav_bytes: Arc::from(wav),
+        };
+        match sink.try_send(RemoteAudioEvent::Clip(clip)) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    clip = clip_id.as_str(),
+                    "failed to send remote audio clip; channel full or closed"
+                );
+                false
+            }
+        }
+    }
+
+    fn handle_play_system_clip(&mut self, clip: ClipId, force_local: bool) {
+        if self.muted {
+            return;
+        }
+        // Never let system confirmations interrupt active P0/P1 flight-safety alerts.
+        if matches!(
+            self.current_playing_priority(),
+            Some(Priority::P0Critical | Priority::P1High)
+        ) {
+            tracing::debug!(
+                clip = clip.as_str(),
+                "skipping system clip while P0/P1 alert is playing"
+            );
+            return;
+        }
+        let (pack_id, variant) = match self.active_pack.as_ref() {
+            Some(pack) => (pack.pack_id, pack.get_variant(clip, 0).cloned()),
+            None => {
+                tracing::warn!(clip = clip.as_str(), "system clip requested before pack load");
+                return;
+            }
+        };
+        let Some(prepared) = variant.as_ref().and_then(prepare_voice) else {
+            tracing::warn!(
+                clip = clip.as_str(),
+                "system clip variant 0 missing or undecodable"
+            );
+            return;
+        };
+        let policy = clip.policy();
+        let caption: Arc<str> = Arc::from(if pack_id == VoicePackId::ProNavEn {
+            clip.caption_en()
+        } else {
+            policy.default_caption
+        });
+        if force_local && self.backend.is_none() {
+            self.ensure_backend_for_important_audio();
+        }
+        let (play_local, _play_mic, play_remote) = self.system_clip_targets(force_local);
+        let local_ok = play_local && self.backend.is_some();
+        let remote_ok = play_remote && !self.muted && self.remote_sink.is_some();
+        if !local_ok && !remote_ok {
+            return;
+        }
+        if self.mic_enabled && !matches!(self.playback, PlaybackState::Idle) {
+            // Never clobber an active public-mic broadcast's playback state or caption.
+            if local_ok {
+                if let Some(backend) = &self.backend {
+                    append_pcm_to_sink(&backend.voice_sink, &prepared.pcm);
+                }
+            }
+            if remote_ok {
+                let seq = self.allocate_playback_seq();
+                self.send_remote_wav(&prepared, clip, policy.priority, &caption, seq, true);
+            }
+            return;
+        }
+        // System clips are out-of-band confirmations: interrupt local/remote P2/P3 only,
+        // never disturbing a live public-mic broadcast or active P0/P1 alert.
+        self.clear_local_sinks();
+        self.start_playback_inner(
+            policy.priority,
+            clip,
+            caption,
+            prepared,
+            Instant::now(),
+            play_local,
+            false,
+            false,
+            play_remote,
+            true,
+        );
+    }
+
     fn handle_audition(&mut self, pack: VoicePackId, clip: ClipId) {
         if self.muted {
+            return;
+        }
+        // Never let settings auditions interrupt active P0/P1 flight-safety alerts.
+        if matches!(
+            self.current_playing_priority(),
+            Some(Priority::P0Critical | Priority::P1High)
+        ) {
+            tracing::debug!(
+                clip = clip.as_str(),
+                "skipping audition while P0/P1 alert is playing"
+            );
             return;
         }
 
@@ -1133,40 +1426,49 @@ impl AudioEngine {
             return;
         };
 
-        self.ensure_backend_for_important_audio();
-        if self.backend.is_none() {
+        let play_local = !self.local_output_suppressed;
+        if play_local {
+            self.ensure_backend_for_important_audio();
+        }
+        let local_ok = play_local && self.backend.is_some();
+        let remote_ok = self.remote_sink.is_some();
+        if !local_ok && !remote_ok {
             return;
         }
 
-        if self.mic_enabled {
-            // Never interrupt a live public-mic broadcast or wipe queued flight alerts on audition.
-            if matches!(self.playback, PlaybackState::Idle) {
-                self.clear_local_sinks();
-            } else {
-                if let Some(backend) = &self.backend {
-                    append_pcm_to_sink(&backend.voice_sink, &prepared.pcm);
-                }
-                return;
-            }
-        } else {
-            self.queue.clear_all();
-            self.clear_sinks();
-        }
         let policy = clip.policy();
-        let caption = if pack == VoicePackId::ProNavEn {
+        let caption: Arc<str> = Arc::from(if pack == VoicePackId::ProNavEn {
             clip.caption_en()
         } else {
             policy.default_caption
-        };
+        });
+
+        if self.mic_enabled && !matches!(self.playback, PlaybackState::Idle) {
+            // Never interrupt a live public-mic broadcast or wipe queued flight alerts on audition.
+            if local_ok {
+                if let Some(backend) = &self.backend {
+                    append_pcm_to_sink(&backend.voice_sink, &prepared.pcm);
+                }
+            }
+            if remote_ok {
+                let seq = self.allocate_playback_seq();
+                self.send_remote_wav(&prepared, clip, policy.priority, &caption, seq, false);
+            }
+            return;
+        }
+        // Never wipe queued flight alerts during audition.
+        self.clear_local_sinks();
         self.start_playback_inner(
             policy.priority,
             clip,
-            Arc::from(caption),
+            caption,
             prepared,
             Instant::now(),
-            true,  // play_local
-            false, // play_mic (never blast settings auditions into a public mic!)
-            false, // allow_mic
+            play_local, // play_local (honours local suppression)
+            false,      // play_mic (never blast settings auditions into a public mic!)
+            false,      // allow_mic
+            remote_ok,  // play_remote
+            false,      // audition must never emit a fake P0 interrupt
         );
     }
 
@@ -1210,7 +1512,10 @@ impl AudioEngine {
                         self.queue.clear_all();
                     }
                     let caption: Arc<str> = Arc::from(req.caption);
-                    self.start_playback(req.priority, req.clip_id, caption, prepared, now);
+                    let interrupt = req.priority == Priority::P0Critical;
+                    self.start_playback(
+                        req.priority, req.clip_id, caption, prepared, now, interrupt,
+                    );
                 }
                 PrepareOutcome::NoBackend => {
                     // Retain the request while backends recover instead of silently dropping it.
@@ -1233,7 +1538,7 @@ impl AudioEngine {
                     self.preempted_total += 1;
                     self.clear_sinks();
                     let caption: Arc<str> = Arc::from(req.caption);
-                    self.start_playback(req.priority, req.clip_id, caption, prepared, now);
+                    self.start_playback(req.priority, req.clip_id, caption, prepared, now, true);
                 }
                 PrepareOutcome::NoBackend => {
                     if is_terminal {
@@ -1292,7 +1597,7 @@ impl AudioEngine {
     }
 
     fn resolve_and_prepare(&mut self, req: &VoiceRequest) -> PrepareOutcome {
-        let (play_local, play_mic) = should_route_audio(self.muted, self.mic_enabled);
+        let (play_local, play_mic, play_remote) = self.route_targets();
         if play_local && matches!(req.priority, Priority::P0Critical | Priority::P1High) {
             self.ensure_backend_for_important_audio();
         }
@@ -1301,7 +1606,7 @@ impl AudioEngine {
         }
         let local_ready = play_local && self.backend.is_some();
         let mic_ready = play_mic && self.mic_backend.is_some();
-        if !local_ready && !mic_ready {
+        if !local_ready && !mic_ready && !play_remote {
             return PrepareOutcome::NoBackend;
         }
         if !req.spoken_tokens.is_empty() {
@@ -1326,7 +1631,10 @@ impl AudioEngine {
         match self.resolve_and_prepare(&req) {
             PrepareOutcome::Ready(prepared) => {
                 let caption: Arc<str> = Arc::from(req.caption);
-                self.start_playback(req.priority, req.clip_id, caption, prepared, now);
+                let interrupt = req.priority == Priority::P0Critical;
+                self.start_playback(
+                    req.priority, req.clip_id, caption, prepared, now, interrupt,
+                );
                 true
             }
             PrepareOutcome::NoBackend => {
@@ -1344,10 +1652,12 @@ impl AudioEngine {
         caption: Arc<str>,
         prepared: PreparedVoice,
         now: Instant,
+        interrupt: bool,
     ) {
-        let (play_local, play_mic) = should_route_audio(self.muted, self.mic_enabled);
+        let (play_local, play_mic, play_remote) = self.route_targets();
         self.start_playback_inner(
-            priority, clip_id, caption, prepared, now, play_local, play_mic, true,
+            priority, clip_id, caption, prepared, now, play_local, play_mic, true, play_remote,
+            interrupt,
         );
     }
 
@@ -1362,10 +1672,22 @@ impl AudioEngine {
         play_local: bool,
         play_mic: bool,
         allow_mic: bool,
+        play_remote: bool,
+        interrupt: bool,
     ) {
         let local_ok = play_local && self.backend.is_some();
         let mic_ok = play_mic && self.mic_backend.is_some();
-        if !local_ok && !mic_ok {
+        let remote_ok = play_remote && !self.muted && self.remote_sink.is_some();
+        if !local_ok && !mic_ok && !remote_ok {
+            return;
+        }
+        let seq = self.allocate_playback_seq();
+        let remote_sent = if remote_ok {
+            self.send_remote_wav(&prepared, clip_id, priority, &caption, seq, interrupt)
+        } else {
+            false
+        };
+        if !local_ok && !mic_ok && !remote_sent {
             return;
         }
         self.now_playing = None;
@@ -1388,23 +1710,28 @@ impl AudioEngine {
                     backend.earcon_sink.play();
                 }
             }
-            let deadline = now + Duration::from_millis(earcon_lead_in_ms(earcon));
+            let lead_in_ms = earcon_lead_in_ms(earcon);
+            let deadline = now + Duration::from_millis(lead_in_ms);
             self.playback = PlaybackState::EarconLeadIn {
                 priority,
                 clip_id,
                 caption,
                 pending_voice: prepared,
                 deadline,
+                seq,
                 play_local: local_ok,
                 play_mic: mic_ok,
                 allow_mic,
+                play_remote: remote_sent,
+                remote_lead_in_ms: lead_in_ms,
             };
             return;
         }
 
         let duration = prepared.duration;
-        if self.play_prepared_voice_targets(prepared, local_ok, mic_ok) {
-            self.begin_now_playing(clip_id, priority, caption, duration, now);
+        let played = self.play_prepared_voice_targets(prepared, local_ok, mic_ok);
+        if played || remote_sent {
+            self.begin_now_playing(seq, clip_id, priority, caption, duration, now);
             self.playback = PlaybackState::Speaking {
                 priority,
                 clip_id,
@@ -1541,6 +1868,8 @@ mod tests {
             queue: PriorityAudioQueue::new(),
             variants: VariantSelector::with_seed(1),
             playback: PlaybackState::Idle,
+            remote_sink: None,
+            local_output_suppressed: false,
             volume: 0.85,
             muted: false,
             earcon_enabled: true,
@@ -1741,9 +2070,12 @@ mod tests {
                 duration: Duration::from_millis(900),
             },
             deadline,
+            seq: 1,
             play_local: true,
             play_mic: false,
             allow_mic: false,
+            play_remote: false,
+            remote_lead_in_ms: 0,
         };
 
         // EarconLeadIn: stays until the cue's lead-in deadline, then starts the voice.
@@ -1802,6 +2134,7 @@ mod tests {
             deadline: now + Duration::from_secs(12),
         };
         eng.begin_now_playing(
+            1,
             ClipId::GpwsPullUp,
             Priority::P0Critical,
             Arc::from("近地警告 · 立即拉起！"),
@@ -1826,6 +2159,7 @@ mod tests {
 
         // A second clip gets a monotonically increasing sequence.
         eng.begin_now_playing(
+            2,
             ClipId::NavRem50km,
             Priority::P2Normal,
             Arc::from("50 公里"),
@@ -1850,6 +2184,7 @@ mod tests {
             deadline: now + Duration::from_secs(5),
         };
         eng.begin_now_playing(
+            3,
             ClipId::GpwsPullUp,
             Priority::P1High,
             Arc::from("拉起"),
@@ -2030,5 +2365,661 @@ mod tests {
     fn prepare_voice_rejects_corrupt_ogg_through_bounded_decode() {
         let corrupt = CachedVariant::CompressedOgg(Arc::from(b"OggS-truncated".as_slice()));
         assert!(prepare_voice(&corrupt).is_none());
+    }
+
+    fn pcm_clip(rate: u32, channels: u16, samples: Vec<f32>) -> PcmClip {
+        PcmClip {
+            channels,
+            sample_rate: rate,
+            samples: Arc::from(samples),
+        }
+    }
+
+    fn wav_data_len(wav: &[u8]) -> usize {
+        u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]) as usize
+    }
+
+    #[test]
+    fn routing_truth_table_covers_mute_suppression_mic_and_remote() {
+        for muted in [false, true] {
+            for mic in [false, true] {
+                for suppressed in [false, true] {
+                    for remote in [false, true] {
+                        let (play_local, play_mic, play_remote) =
+                            route_targets_pure(muted, mic, suppressed, remote);
+                        assert_eq!(
+                            play_local,
+                            !muted && !suppressed,
+                            "local muted={muted} suppressed={suppressed}"
+                        );
+                        assert_eq!(play_mic, mic, "mic muted={muted}");
+                        assert_eq!(
+                            play_remote,
+                            !muted && remote,
+                            "remote muted={muted} sink={remote}"
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut eng = test_engine(None, false);
+        eng.mic_enabled = true;
+        eng.local_output_suppressed = true;
+        eng.remote_sink = Some(bounded(1).0);
+        assert_eq!(eng.route_targets(), (false, true, true));
+        eng.muted = true;
+        assert_eq!(eng.route_targets(), (false, true, false));
+    }
+
+    #[test]
+    fn remote_sink_plays_and_drives_now_playing_when_backend_absent_and_suppressed() {
+        let clips = HashMap::from([(
+            ClipId::NavRem50km,
+            vec![CachedVariant::Pcm(pcm_clip(24_000, 1, vec![0.2; 2400]))],
+        )]);
+        let mut eng = test_engine(Some(dummy_pack(VoicePackId::ProNav, clips)), false);
+        let (tx, rx) = bounded(8);
+        eng.handle_command(AudioCommand::SetRemoteRouting {
+            remote_sink: Some(tx),
+            local_suppressed: true,
+        });
+
+        assert!(matches!(
+            eng.resolve_and_prepare(&req(ClipId::NavRem50km, Priority::P2Normal)),
+            PrepareOutcome::Ready(_)
+        ));
+
+        let mut voice = req(ClipId::NavRem50km, Priority::P2Normal);
+        voice.caption = "剩余 50 公里".to_string();
+        eng.handle_voice_request(voice);
+        assert!(
+            matches!(
+                eng.playback,
+                PlaybackState::EarconLeadIn {
+                    play_local: false,
+                    play_remote: true,
+                    ..
+                }
+            ),
+            "remote-only playback must enter earcon lead-in even without local backend"
+        );
+
+        let ev = rx.try_recv().expect("remote clip emitted on playback start");
+        let RemoteAudioEvent::Clip(clip) = ev else {
+            panic!("expected RemoteAudioEvent::Clip");
+        };
+        assert_eq!(clip.seq, 1);
+        assert_eq!(clip.clip_id, ClipId::NavRem50km);
+        assert_eq!(clip.priority, Priority::P2Normal);
+        assert_eq!(&*clip.caption, "剩余 50 公里");
+        assert!(!clip.interrupt);
+        assert_eq!(&clip.wav_bytes[0..4], b"RIFF");
+        assert_eq!(&clip.wav_bytes[8..12], b"WAVE");
+        // 120 ms lead-in (2880 frames @ 24 kHz) + 100 ms voice (2400 frames), mono.
+        assert_eq!(wav_data_len(&clip.wav_bytes), 5280 * 2);
+        assert_eq!(clip.duration_ms, 220);
+
+        let after_lead_in = Instant::now() + Duration::from_millis(300);
+        eng.on_tick(after_lead_in);
+        let np = eng.now_playing.clone().expect("now_playing must be published");
+        assert_eq!(np.seq, clip.seq, "now_playing seq must match remote clip seq");
+        assert_eq!(np.duration, Duration::from_millis(220));
+        assert!(matches!(eng.playback, PlaybackState::Speaking { .. }));
+
+        // Stays speaking until the nominal duration elapses, then advances to Idle.
+        let mid = np.started_at + Duration::from_millis(50);
+        eng.on_tick(mid);
+        assert!(matches!(eng.playback, PlaybackState::Speaking { .. }));
+        eng.on_tick(np.started_at + np.duration + Duration::from_millis(1));
+        assert!(matches!(eng.playback, PlaybackState::Idle));
+        assert!(eng.now_playing.is_none());
+    }
+
+    #[test]
+    fn remote_sink_receives_dynamic_tokens_and_audition() {
+        let token = tj_core::SpeechToken::new("spd_300");
+        let tokens = HashMap::from([(
+            token.clone(),
+            CachedVariant::Pcm(pcm_clip(24_000, 1, vec![0.1; 480])),
+        )]);
+        let clips = HashMap::from([(
+            ClipId::AuditionSample,
+            vec![CachedVariant::Pcm(pcm_clip(24_000, 1, vec![0.1; 240]))],
+        )]);
+        let mut pack = dummy_pack(VoicePackId::ProNav, clips);
+        // dummy_pack returns Arc; rebuild with tokens included.
+        let mut inner = Arc::try_unwrap(pack).expect("unique dummy pack");
+        inner.tokens = tokens;
+        pack = Arc::new(inner);
+
+        let mut eng = test_engine(Some(pack), false);
+        eng.earcon_enabled = false;
+        let (tx, rx) = bounded(8);
+        eng.remote_sink = Some(tx);
+        eng.local_output_suppressed = true;
+
+        let mut voice = req(ClipId::NavRem50km, Priority::P3Low);
+        voice.caption = "速度 300".to_string();
+        voice.spoken_tokens.push(token);
+        eng.handle_voice_request(voice);
+
+        let RemoteAudioEvent::Clip(first) = rx.try_recv().expect("token splice sent to remote sink")
+        else {
+            panic!("expected Clip");
+        };
+        assert_eq!(first.seq, 1);
+        assert_eq!(first.clip_id, ClipId::NavRem50km);
+        assert_eq!(first.priority, Priority::P3Low);
+        assert_eq!(&*first.caption, "速度 300");
+        assert_eq!(wav_data_len(&first.wav_bytes), 480 * 2);
+        assert_eq!(first.duration_ms, 20);
+        assert!(matches!(eng.playback, PlaybackState::Speaking { .. }));
+
+        eng.handle_command(AudioCommand::AuditionClip {
+            pack: VoicePackId::ProNav,
+            clip: ClipId::AuditionSample,
+        });
+        let RemoteAudioEvent::Clip(second) = rx.try_recv().expect("audition sent to remote sink")
+        else {
+            panic!("expected Clip");
+        };
+        assert_eq!(second.seq, 2);
+        assert_eq!(second.clip_id, ClipId::AuditionSample);
+        assert_eq!(second.priority, Priority::P2Normal);
+        assert_eq!(&*second.caption, ClipId::AuditionSample.policy().default_caption);
+        assert_eq!(wav_data_len(&second.wav_bytes), 240 * 2);
+        assert_eq!(second.duration_ms, 10);
+        assert!(!second.interrupt);
+        assert_eq!(
+            eng.now_playing.as_ref().map(|np| np.seq),
+            Some(2),
+            "audition must publish now_playing with the same seq"
+        );
+    }
+
+    #[test]
+    fn play_system_clip_uses_variant_zero_and_honours_force_local_and_mute() {
+        let connected = ClipId::MobileNavConnected;
+        let clips = HashMap::from([(
+            connected,
+            vec![
+                CachedVariant::Pcm(pcm_clip(24_000, 1, vec![0.1; 240])),
+                CachedVariant::Pcm(pcm_clip(24_000, 1, vec![0.1; 2400])),
+            ],
+        )]);
+        let mut eng = test_engine(Some(dummy_pack(VoicePackId::ProNav, clips)), false);
+        eng.earcon_enabled = false;
+        let (tx, rx) = bounded(8);
+        eng.remote_sink = Some(tx);
+        eng.local_output_suppressed = true;
+
+        // force_local=false follows remote routing even with PC local suppressed and no backend.
+        assert_eq!(eng.system_clip_targets(false), (false, false, true));
+        // force_local=true bypasses local suppression and never routes to the remote sink.
+        assert_eq!(eng.system_clip_targets(true), (true, false, false));
+
+        // Even with public mic broadcast enabled, system confirmation clips never route to mic.
+        eng.mic_enabled = true;
+        assert_eq!(eng.system_clip_targets(false), (false, false, true));
+        assert_eq!(eng.system_clip_targets(true), (true, false, false));
+        eng.mic_enabled = false;
+
+        eng.handle_command(AudioCommand::PlaySystemClip {
+            clip: connected,
+            force_local: false,
+        });
+        let RemoteAudioEvent::Clip(clip) = rx.try_recv().expect("system clip sent to remote sink")
+        else {
+            panic!("expected Clip");
+        };
+        assert_eq!(clip.seq, 1);
+        assert_eq!(clip.clip_id, connected);
+        assert_eq!(clip.priority, connected.policy().priority);
+        assert_eq!(&*clip.caption, connected.policy().default_caption);
+        assert_eq!(wav_data_len(&clip.wav_bytes), 240 * 2, "must use variant 0");
+        assert_eq!(clip.duration_ms, 10);
+        assert!(clip.interrupt, "system confirmation clips must interrupt on phone");
+
+        // force_local with no local backend cannot play locally, must not leak to remote,
+        // and must NOT disturb the active playback state.
+        let prev_seq = eng.now_playing.as_ref().map(|n| n.seq);
+        eng.handle_command(AudioCommand::PlaySystemClip {
+            clip: connected,
+            force_local: true,
+        });
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(eng.playback, PlaybackState::Speaking { .. }));
+        assert_eq!(eng.now_playing.as_ref().map(|n| n.seq), prev_seq);
+
+        // Reset to Idle and confirm muted clears remote playback and blocks system clips entirely.
+        eng.playback = PlaybackState::Idle;
+        eng.now_playing = None;
+        eng.handle_command(AudioCommand::SetMuted(true));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(RemoteAudioEvent::Clear { hard: true })
+        ));
+        eng.handle_command(AudioCommand::PlaySystemClip {
+            clip: connected,
+            force_local: false,
+        });
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(eng.playback, PlaybackState::Idle));
+    }
+
+    #[test]
+    fn remote_clip_marks_p0_preemption_as_interrupt() {
+        let clips = HashMap::from([
+            (
+                ClipId::NavRem50km,
+                vec![CachedVariant::Pcm(pcm_clip(24_000, 1, vec![0.2; 2400]))],
+            ),
+            (
+                ClipId::GpwsPullUp,
+                vec![CachedVariant::Pcm(pcm_clip(24_000, 1, vec![0.3; 2400]))],
+            ),
+        ]);
+        let mut eng = test_engine(Some(dummy_pack(VoicePackId::ProNav, clips)), false);
+        eng.earcon_enabled = false;
+        let (tx, rx) = bounded(8);
+        eng.remote_sink = Some(tx);
+        eng.local_output_suppressed = true;
+
+        eng.handle_voice_request(req(ClipId::NavRem50km, Priority::P2Normal));
+        let RemoteAudioEvent::Clip(first) = rx.try_recv().expect("first clip sent") else {
+            panic!("expected Clip");
+        };
+        assert_eq!(first.seq, 1);
+        assert!(!first.interrupt);
+
+        eng.handle_voice_request(req(ClipId::GpwsPullUp, Priority::P0Critical));
+        let RemoteAudioEvent::Clip(second) = rx.try_recv().expect("preempting clip sent") else {
+            panic!("expected Clip");
+        };
+        assert_eq!(second.seq, 2);
+        assert_eq!(second.clip_id, ClipId::GpwsPullUp);
+        assert_eq!(second.priority, Priority::P0Critical);
+        assert!(second.interrupt, "P0 preemption must interrupt phone playback");
+    }
+
+    #[test]
+    fn local_output_suppression_preserves_mic_and_mute_state() {
+        let mut eng = test_engine(None, false);
+        eng.mic_enabled = true;
+        eng.handle_command(AudioCommand::SetRemoteRouting {
+            remote_sink: None,
+            local_suppressed: true,
+        });
+        assert!(eng.local_output_suppressed);
+        assert!(!eng.muted, "suppression must not change user mute state");
+        assert!(eng.mic_enabled, "suppression must not disable mic broadcast");
+        assert_eq!(eng.route_targets(), (false, true, false));
+        let st = eng.status.lock().unwrap().clone();
+        assert!(!st.muted);
+        assert!(st.mic_broadcast_enabled);
+
+        // With no remote sink and unavailable mic backend, local playback is not dispatched/dropped.
+        eng.handle_voice_request(req(ClipId::NavRem50km, Priority::P2Normal));
+        assert_eq!(eng.queue.len(), 1);
+
+        // Muted engine ignores remote sink for playback.
+        let clips = HashMap::from([(
+            ClipId::NavRem50km,
+            vec![CachedVariant::Pcm(pcm_clip(24_000, 1, vec![0.2; 240]))],
+        )]);
+        let mut muted = test_engine(Some(dummy_pack(VoicePackId::ProNav, clips)), false);
+        let (tx, rx) = bounded(4);
+        muted.remote_sink = Some(tx);
+        muted.muted = true;
+        assert!(matches!(
+            muted.resolve_and_prepare(&req(ClipId::NavRem50km, Priority::P2Normal)),
+            PrepareOutcome::NoBackend
+        ));
+        muted.handle_voice_request(req(ClipId::NavRem50km, Priority::P2Normal));
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(muted.playback, PlaybackState::Idle));
+    }
+
+    #[test]
+    fn system_clip_and_audition_never_interrupt_active_p0_or_clear_queue() {
+        let clips = HashMap::from([
+            (
+                ClipId::GpwsPullUp,
+                vec![CachedVariant::Pcm(pcm_clip(24_000, 1, vec![0.3; 2400]))],
+            ),
+            (
+                ClipId::MobileNavConnected,
+                vec![CachedVariant::Pcm(pcm_clip(24_000, 1, vec![0.1; 240]))],
+            ),
+            (
+                ClipId::NavRem50km,
+                vec![CachedVariant::Pcm(pcm_clip(24_000, 1, vec![0.1; 240]))],
+            ),
+        ]);
+        let mut eng = test_engine(Some(dummy_pack(VoicePackId::ProNav, clips)), false);
+        eng.earcon_enabled = false;
+        let (tx, rx) = bounded(8);
+        eng.remote_sink = Some(tx);
+        eng.local_output_suppressed = true;
+
+        // Start active P0 alert.
+        eng.handle_voice_request(req(ClipId::GpwsPullUp, Priority::P0Critical));
+        let RemoteAudioEvent::Clip(p0) = rx.try_recv().unwrap() else {
+            panic!("expected P0 Clip");
+        };
+        assert_eq!(p0.clip_id, ClipId::GpwsPullUp);
+
+        // System clip and P0 audition must be skipped while P0 plays.
+        eng.handle_command(AudioCommand::PlaySystemClip {
+            clip: ClipId::MobileNavConnected,
+            force_local: false,
+        });
+        eng.handle_command(AudioCommand::AuditionClip {
+            pack: VoicePackId::ProNav,
+            clip: ClipId::GpwsPullUp,
+        });
+        assert!(rx.try_recv().is_err());
+
+        // ClearQueue hard emits RemoteAudioEvent::Clear { hard: true }.
+        eng.handle_command(AudioCommand::ClearQueue {
+            interrupt_current: true,
+        });
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(RemoteAudioEvent::Clear { hard: true })
+        ));
+
+        // Auditioning a P0 clip while idle never emits interrupt=true and does not wipe queue.
+        eng.playback = PlaybackState::Idle;
+        eng.queue.push(req(ClipId::NavRem50km, Priority::P2Normal), Instant::now());
+        eng.handle_command(AudioCommand::AuditionClip {
+            pack: VoicePackId::ProNav,
+            clip: ClipId::GpwsPullUp,
+        });
+        let RemoteAudioEvent::Clip(aud) = rx.try_recv().unwrap() else {
+            panic!("expected audition Clip");
+        };
+        assert!(!aud.interrupt, "audition must never emit interrupt=true");
+        assert_eq!(eng.queue.len(), 1, "audition must preserve queued flight alerts");
+    }
+
+    #[test]
+    fn set_muted_clears_remote_sink_and_blocks_lead_in_to_speaking_with_mic_enabled() {
+        let clips = HashMap::from([(
+            ClipId::NavRem50km,
+            vec![CachedVariant::Pcm(pcm_clip(24_000, 1, vec![0.2; 2400]))],
+        )]);
+        let mut eng = test_engine(Some(dummy_pack(VoicePackId::ProNav, clips)), false);
+        eng.mic_enabled = true;
+        let (tx, rx) = bounded(8);
+        eng.handle_command(AudioCommand::SetRemoteRouting {
+            remote_sink: Some(tx),
+            local_suppressed: true,
+        });
+
+        eng.handle_voice_request(req(ClipId::NavRem50km, Priority::P2Normal));
+        assert!(matches!(
+            eng.playback,
+            PlaybackState::EarconLeadIn {
+                play_local: false,
+                play_mic: false,
+                play_remote: true,
+                ..
+            }
+        ));
+        assert!(matches!(rx.try_recv(), Ok(RemoteAudioEvent::Clip(_))));
+
+        eng.handle_command(AudioCommand::SetMuted(true));
+        assert!(
+            matches!(rx.try_recv(), Ok(RemoteAudioEvent::Clear { hard: true })),
+            "SetMuted(true) must clear phone remote playback"
+        );
+
+        // Advance past the earcon lead-in deadline; muted state must block remote Speaking.
+        eng.on_tick(Instant::now() + Duration::from_millis(500));
+        assert!(
+            matches!(eng.playback, PlaybackState::Idle),
+            "muted engine must not transition phone-only EarconLeadIn to Speaking"
+        );
+        assert!(eng.now_playing.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn set_remote_routing_clears_old_sink_when_replaced_or_detached() {
+        let mut eng = test_engine(None, false);
+        let (tx1, rx1) = bounded(4);
+        let (tx2, rx2) = bounded(4);
+        let tx2_clone = tx2.clone();
+
+        eng.handle_command(AudioCommand::SetRemoteRouting {
+            remote_sink: Some(tx1),
+            local_suppressed: true,
+        });
+        assert!(rx1.try_recv().is_err());
+
+        // Replacing with a distinct channel clears the old channel only.
+        eng.handle_command(AudioCommand::SetRemoteRouting {
+            remote_sink: Some(tx2),
+            local_suppressed: true,
+        });
+        assert!(
+            matches!(rx1.try_recv(), Ok(RemoteAudioEvent::Clear { hard: true })),
+            "replacing remote_sink must clear the previous remote sink"
+        );
+        assert!(rx2.try_recv().is_err());
+
+        // Re-sending a clone of the same channel must not emit a spurious Clear.
+        eng.handle_command(AudioCommand::SetRemoteRouting {
+            remote_sink: Some(tx2_clone),
+            local_suppressed: true,
+        });
+        assert!(rx2.try_recv().is_err());
+
+        // Switching Phone -> PC (None) clears the old remote sink.
+        eng.handle_command(AudioCommand::SetRemoteRouting {
+            remote_sink: None,
+            local_suppressed: false,
+        });
+        assert!(
+            matches!(rx2.try_recv(), Ok(RemoteAudioEvent::Clear { hard: true })),
+            "detaching remote_sink must send Clear {{ hard: true }} on the old channel"
+        );
+    }
+
+    #[test]
+    fn detaching_remote_sink_during_p0_resets_priority_for_system_clip() {
+        let clips = HashMap::from([
+            (
+                ClipId::GpwsPullUp,
+                vec![CachedVariant::Pcm(pcm_clip(24_000, 1, vec![0.3; 2400]))],
+            ),
+            (
+                ClipId::MobileNavDisconnected,
+                vec![CachedVariant::Pcm(pcm_clip(24_000, 1, vec![0.1; 240]))],
+            ),
+        ]);
+        let mut eng = test_engine(Some(dummy_pack(VoicePackId::ProNav, clips)), false);
+        let (tx, rx) = bounded(8);
+        eng.handle_command(AudioCommand::SetRemoteRouting {
+            remote_sink: Some(tx),
+            local_suppressed: true,
+        });
+
+        // Phone-only P0 alert in EarconLeadIn.
+        eng.handle_voice_request(req(ClipId::GpwsPullUp, Priority::P0Critical));
+        assert!(matches!(
+            eng.playback,
+            PlaybackState::EarconLeadIn {
+                priority: Priority::P0Critical,
+                play_local: false,
+                play_mic: false,
+                play_remote: true,
+                ..
+            }
+        ));
+        assert!(matches!(rx.try_recv(), Ok(RemoteAudioEvent::Clip(_))));
+
+        // Detaching remote_sink clears the old phone sink and drops active P0 priority.
+        eng.handle_command(AudioCommand::SetRemoteRouting {
+            remote_sink: None,
+            local_suppressed: false,
+        });
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(RemoteAudioEvent::Clear { hard: true })
+        ));
+        assert!(
+            matches!(eng.playback, PlaybackState::Idle),
+            "detaching phone-only EarconLeadIn must reset playback to Idle"
+        );
+        assert!(eng.now_playing.is_none());
+        assert_eq!(eng.current_playing_priority(), None);
+
+        // Phone-only P0 alert in Speaking also resets cleanly on detach.
+        let (tx_sp, rx_sp) = bounded(8);
+        eng.earcon_enabled = false;
+        eng.handle_command(AudioCommand::SetRemoteRouting {
+            remote_sink: Some(tx_sp),
+            local_suppressed: true,
+        });
+        eng.handle_voice_request(req(ClipId::GpwsPullUp, Priority::P0Critical));
+        assert!(matches!(
+            eng.playback,
+            PlaybackState::Speaking {
+                priority: Priority::P0Critical,
+                ..
+            }
+        ));
+        assert!(matches!(rx_sp.try_recv(), Ok(RemoteAudioEvent::Clip(_))));
+        eng.handle_command(AudioCommand::SetRemoteRouting {
+            remote_sink: None,
+            local_suppressed: false,
+        });
+        assert!(matches!(
+            rx_sp.try_recv(),
+            Ok(RemoteAudioEvent::Clear { hard: true })
+        ));
+        assert!(
+            matches!(eng.playback, PlaybackState::Idle),
+            "detaching phone-only Speaking must reset playback to Idle"
+        );
+        assert!(eng.now_playing.is_none());
+        assert_eq!(eng.current_playing_priority(), None);
+
+        // Subsequent MobileNavDisconnected is no longer blocked by stale P0 priority.
+        // Verify force_local=true does not touch remote or stall on stale state, and
+        // confirm end-to-end dispatch via a fresh remote sink.
+        eng.handle_command(AudioCommand::PlaySystemClip {
+            clip: ClipId::MobileNavDisconnected,
+            force_local: true,
+        });
+        let (tx_sys, rx_sys) = bounded(4);
+        eng.handle_command(AudioCommand::SetRemoteRouting {
+            remote_sink: Some(tx_sys),
+            local_suppressed: true,
+        });
+        eng.handle_command(AudioCommand::PlaySystemClip {
+            clip: ClipId::MobileNavDisconnected,
+            force_local: false,
+        });
+        let RemoteAudioEvent::Clip(sys) = rx_sys
+            .try_recv()
+            .expect("MobileNavDisconnected must not be swallowed after detach")
+        else {
+            panic!("expected Clip");
+        };
+        assert_eq!(sys.clip_id, ClipId::MobileNavDisconnected);
+        assert!(sys.interrupt);
+    }
+
+    #[test]
+    fn play_system_clip_with_mic_enabled_preserves_active_p2_p3_broadcast() {
+        let clips = HashMap::from([
+            (
+                ClipId::NavRem50km,
+                vec![CachedVariant::Pcm(pcm_clip(24_000, 1, vec![0.2; 2400]))],
+            ),
+            (
+                ClipId::MobileNavConnected,
+                vec![CachedVariant::Pcm(pcm_clip(24_000, 1, vec![0.1; 240]))],
+            ),
+        ]);
+        let mut eng = test_engine(Some(dummy_pack(VoicePackId::ProNav, clips)), false);
+        eng.earcon_enabled = false;
+        eng.mic_enabled = true;
+        let (tx, rx) = bounded(8);
+        eng.handle_command(AudioCommand::SetRemoteRouting {
+            remote_sink: Some(tx),
+            local_suppressed: true,
+        });
+
+        // Start an active P2 broadcast.
+        eng.handle_voice_request(req(ClipId::NavRem50km, Priority::P2Normal));
+        let RemoteAudioEvent::Clip(first) = rx.try_recv().expect("broadcast clip sent") else {
+            panic!("expected Clip");
+        };
+        assert_eq!(first.clip_id, ClipId::NavRem50km);
+        let orig_np = eng.now_playing.clone().expect("now_playing set");
+
+        // Out-of-band system confirmation sends to remote with interrupt=true,
+        // without overwriting playback state or now_playing.
+        eng.handle_command(AudioCommand::PlaySystemClip {
+            clip: ClipId::MobileNavConnected,
+            force_local: false,
+        });
+        let RemoteAudioEvent::Clip(sys) = rx.try_recv().expect("system clip sent to remote") else {
+            panic!("expected Clip");
+        };
+        assert_eq!(sys.clip_id, ClipId::MobileNavConnected);
+        assert_eq!(sys.seq, orig_np.seq + 1);
+        assert!(sys.interrupt);
+        assert!(matches!(
+            eng.playback,
+            PlaybackState::Speaking {
+                priority: Priority::P2Normal,
+                clip_id: ClipId::NavRem50km,
+                ..
+            }
+        ));
+        let after_np = eng.now_playing.as_ref().expect("now_playing preserved");
+        assert_eq!(after_np.seq, orig_np.seq);
+        assert_eq!(after_np.clip_id, orig_np.clip_id);
+        assert_eq!(after_np.priority, orig_np.priority);
+
+        // Also verify EarconLeadIn (P3Low) is preserved without clobbering now_playing.
+        eng.playback = PlaybackState::Idle;
+        eng.now_playing = None;
+        eng.earcon_enabled = true;
+        eng.handle_voice_request(req(ClipId::NavRem50km, Priority::P3Low));
+        assert!(matches!(rx.try_recv(), Ok(RemoteAudioEvent::Clip(_))));
+        assert!(matches!(
+            eng.playback,
+            PlaybackState::EarconLeadIn {
+                priority: Priority::P3Low,
+                clip_id: ClipId::NavRem50km,
+                ..
+            }
+        ));
+        eng.handle_command(AudioCommand::PlaySystemClip {
+            clip: ClipId::MobileNavConnected,
+            force_local: false,
+        });
+        let RemoteAudioEvent::Clip(sys2) = rx.try_recv().expect("system clip sent during lead-in")
+        else {
+            panic!("expected Clip");
+        };
+        assert_eq!(sys2.clip_id, ClipId::MobileNavConnected);
+        assert!(sys2.interrupt);
+        assert!(matches!(
+            eng.playback,
+            PlaybackState::EarconLeadIn {
+                priority: Priority::P3Low,
+                clip_id: ClipId::NavRem50km,
+                ..
+            }
+        ));
+        assert!(eng.now_playing.is_none());
     }
 }

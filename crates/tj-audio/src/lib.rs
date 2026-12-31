@@ -32,6 +32,6 @@ pub use queue::{
 };
 pub use types::{
     perceptual_gain, AudioCommand, AudioConfig, AudioDeviceState, AudioStatus, NowPlaying,
-    OutputDeviceInfo, VoiceOutput,
+    OutputDeviceInfo, RemoteAudioClip, RemoteAudioEvent, VoiceOutput,
 };
 pub use wasapi_watch::{DeviceEvent, WasapiWatcher};

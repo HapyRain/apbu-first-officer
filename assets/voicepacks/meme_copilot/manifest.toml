@@ -1033,3 +1033,31 @@ variants = [
   "起飞滑跑啦！航线天气和地形自己瞅紧点，咱随时给你喊麦！",
   "准备离地起飞！本班天气地形我帮你盯着，稳住油门别漂移！",
 ]
+
+[[clips]]
+id = "mobile_nav_connected"
+priority = "p2"
+variants = [
+  "手机导航接上啦，副驾上岗，选航线吧机长！",
+]
+
+[[clips]]
+id = "mobile_nav_disconnected"
+priority = "p1"
+variants = [
+  "哎呀手机掉线了，我先切回电脑吼你！",
+]
+
+[[clips]]
+id = "audio_routed_phone"
+priority = "p2"
+variants = [
+  "收到，现在改由手机喇叭给你指路！",
+]
+
+[[clips]]
+id = "audio_routed_pc"
+priority = "p2"
+variants = [
+  "好嘞，声音切回电脑耳机啦！",
+]

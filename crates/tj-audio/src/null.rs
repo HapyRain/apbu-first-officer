@@ -110,6 +110,8 @@ impl VoiceOutput for RecordingVoiceOutput {
             | AudioCommand::ClearQueue { .. }
             | AudioCommand::ForceReconnectDevice
             | AudioCommand::ForceReconnectMic
+            | AudioCommand::SetRemoteRouting { .. }
+            | AudioCommand::PlaySystemClip { .. }
             | AudioCommand::Shutdown => {}
         }
         state.commands.push(cmd);

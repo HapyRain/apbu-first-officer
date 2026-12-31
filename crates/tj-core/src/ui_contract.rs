@@ -5,7 +5,7 @@ use crate::model::{
     GuidanceCategory, GuidanceTier, NavAlgoSource, Priority, RoleMode, SessionMode, TurnDirection,
     UiLanguage, UiTheme, VoicePackId,
 };
-use crate::snapshot::{FlightPhase, ThreatKind, WeatherKind};
+use crate::snapshot::{FlightPhase, ThreatKind, Waypoint, WeatherCell, WeatherKind};
 use crate::source::AttachStatus;
 
 pub use crate::model::OffRouteSeverity;
@@ -36,10 +36,31 @@ pub struct UiViewModel {
     pub active_alerts: Vec<ActiveAlertLamp>,
     /// Currently active voice/alert caption pill (auto-clears after `expires_at_ms`).
     pub caption_pill: Option<CaptionPill>,
+    /// 2D route/map projection for the mobile navigator (`None` in lobby without a flight).
+    #[serde(default)]
+    pub map: Option<MapViewModel>,
     /// True while any P0 emergency is active OR within `hud.standby_p0_hold_secs` of last P0.
     pub standby_p0_wakeup: bool,
     /// Diagnostic counters for Settings -> Connection & Status tab.
     pub diagnostics: EngineDiagnostics,
+}
+
+/// 2D route/map projection consumed by the mobile navigator canvas.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct MapViewModel {
+    pub aircraft_x: Option<f32>,
+    pub aircraft_y: Option<f32>,
+    pub dest_x: f32,
+    pub distance_km: f32,
+    #[serde(default)]
+    pub has_contract: bool,
+    pub biome: u8,
+    pub danger: u8,
+    pub is_night: bool,
+    pub ridge_x: Option<f32>,
+    pub ridge_alt: Option<f32>,
+    pub waypoints: Vec<Waypoint>,
+    pub weather_cells: Vec<WeatherCell>,
 }
 
 /// Icon classification used by HUD alert lamps and caption pills.
@@ -107,6 +128,18 @@ pub struct TelemetryStrip {
     pub endurance_sec: Option<u32>,
     pub pax_seated: Option<u8>,
     pub pax_unbuckled: Option<u8>,
+    #[serde(default)]
+    pub pitch_deg: f32,
+    #[serde(default)]
+    pub roll_deg: f32,
+    #[serde(default)]
+    pub ap_heading: Option<f32>,
+    #[serde(default)]
+    pub ap_altitude: Option<f32>,
+    #[serde(default)]
+    pub ice_l: f32,
+    #[serde(default)]
+    pub ice_r: f32,
 }
 
 /// Active hazard/alert lamp entry for the HUD strip.
@@ -191,6 +224,8 @@ pub struct UserConfig {
     pub categories: CategoryToggles,
     pub hud: HudConfig,
     pub hotkeys: HotkeyConfig,
+    #[serde(default)]
+    pub mobile: MobileConfig,
 }
 
 impl UserConfig {
@@ -252,7 +287,96 @@ impl UserConfig {
         self.audio.voice_pack =
             VoicePackId::effective_for_language(self.general.language, self.audio.voice_pack);
         self.hud.standby_p0_hold_secs = self.hud.standby_p0_hold_secs.min(60);
+        self.mobile = self.mobile.sanitized();
         self
+    }
+}
+
+/// `[mobile]` configuration section for the mobile navigator PWA.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MobileConfig {
+    pub theme_id: String,
+    pub custom_accent: Option<String>,
+    pub custom_route_color: Option<String>,
+    pub aircraft_icon: String,
+    pub lite_hud_enabled: bool,
+    pub preferred_lan_ip: Option<String>,
+}
+
+impl MobileConfig {
+    /// Validates theme/icon whitelists, `#RRGGBB` colors, and optional LAN IPv4.
+    pub fn sanitized(mut self) -> Self {
+        self.theme_id = sanitize_theme_id(&self.theme_id);
+        self.custom_accent = sanitize_hex_color(self.custom_accent);
+        self.custom_route_color = sanitize_hex_color(self.custom_route_color);
+        self.aircraft_icon = sanitize_aircraft_icon(&self.aircraft_icon);
+        self.preferred_lan_ip = sanitize_ipv4(self.preferred_lan_ip);
+        self
+    }
+}
+
+const DEFAULT_MOBILE_THEME_ID: &str = "aero_twin";
+const DEFAULT_AIRCRAFT_ICON: &str = "classic_jet";
+const AIRCRAFT_ICONS: [&str; 4] = ["classic_jet", "paper_plane", "chibi_prop", "arrow_beacon"];
+
+fn sanitize_theme_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        trimmed.to_string()
+    } else {
+        DEFAULT_MOBILE_THEME_ID.to_string()
+    }
+}
+
+fn sanitize_hex_color(raw: Option<String>) -> Option<String> {
+    let trimmed = raw?.trim().to_string();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit) {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+fn sanitize_aircraft_icon(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if AIRCRAFT_ICONS.contains(&trimmed) {
+        trimmed.to_string()
+    } else {
+        DEFAULT_AIRCRAFT_ICON.to_string()
+    }
+}
+
+fn sanitize_ipv4(raw: Option<String>) -> Option<String> {
+    let trimmed = raw?.trim().to_string();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed
+        .parse::<std::net::Ipv4Addr>()
+        .ok()
+        .map(|ip| ip.to_string())
+}
+
+impl Default for MobileConfig {
+    fn default() -> Self {
+        Self {
+            theme_id: DEFAULT_MOBILE_THEME_ID.to_string(),
+            custom_accent: None,
+            custom_route_color: None,
+            aircraft_icon: DEFAULT_AIRCRAFT_ICON.to_string(),
+            lite_hud_enabled: false,
+            preferred_lan_ip: None,
+        }
     }
 }
 
@@ -367,6 +491,7 @@ impl Default for UserConfig {
             categories: CategoryToggles::default(),
             hud: HudConfig::default(),
             hotkeys: HotkeyConfig::default(),
+            mobile: MobileConfig::default(),
         }
     }
 }

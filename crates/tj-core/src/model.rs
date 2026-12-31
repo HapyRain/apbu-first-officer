@@ -253,6 +253,23 @@ pub enum ApproachPlanKind {
     HighDangerApproach,
 }
 
+/// Desktop launch / navigation display mode selected in the mode chooser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavDisplayMode {
+    Choosing,
+    Hud,
+    Mobile,
+}
+
+/// Preferred audio output target for the mobile navigator experience.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MobileAudioTarget {
+    Phone,
+    Pc,
+}
+
 /// Request sent from `tj-core` to `tj-audio` and synchronized to the HUD caption pill.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceRequest {

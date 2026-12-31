@@ -6,16 +6,17 @@ use tj_core::{
     ActiveAlertLamp, AlertIconKind, AppCommand, AttachStatus, CaptionPill, ChecklistDotStatus,
     ChecklistDots, ClipId, ContractInfo, CrewInfo, EngineDiagnostics, FlightFlags,
     FlightPhase, FlightTelemetry, GameSnapshot, GuidanceCategory, GuidanceTier, HazardInfo,
-    HazardKind, HudAnchor, NavAlgoSource, NavViewModel, OffRouteSeverity, PassengerInfo, PaxNeed,
-    PaxState, Priority, ReplayCommand, ReplayFormatVersion, ReplayViewStatus, RoleMode, SeatRef,
-    SessionMode, StationKey, StationKind, StationMap, StationState, TelemetryStrip,
-    ThreatHudIndicator, ThreatInfo, ThreatKind, TurnDirection, UiViewModel, UserConfig,
-    VoicePackId, VoiceRequest, Waypoint, WeatherCell, WeatherKind,
+    HazardKind, HudAnchor, MapViewModel, MobileAudioTarget, MobileConfig, NavAlgoSource,
+    NavDisplayMode, NavViewModel, OffRouteSeverity, PassengerInfo, PaxNeed, PaxState, Priority,
+    ReplayCommand, ReplayFormatVersion, ReplayViewStatus, RoleMode, SeatRef, SessionMode,
+    StationKey, StationKind, StationMap, StationState, TelemetryStrip, ThreatHudIndicator,
+    ThreatInfo, ThreatKind, TurnDirection, UiViewModel, UserConfig, VoicePackId, VoiceRequest,
+    Waypoint, WeatherCell, WeatherKind,
 };
 
 #[test]
 fn clip_id_catalog_counts_and_round_trips() {
-    assert_eq!(ClipId::COUNT, 122);
+    assert_eq!(ClipId::COUNT, 126);
     assert_eq!(ClipId::ALL.len(), ClipId::COUNT);
 
     let mut seen_ids = HashSet::new();
@@ -57,10 +58,10 @@ fn clip_id_catalog_counts_and_round_trips() {
     }
 
     assert_eq!(p0, 17);
-    assert_eq!(p1, 21);
-    assert_eq!(p2, 46);
+    assert_eq!(p1, 22);
+    assert_eq!(p2, 49);
     assert_eq!(p3, 38);
-    assert_eq!(standby, 27);
+    assert_eq!(standby, 31);
     assert_eq!(crash_gated, vec![ClipId::Crashed, ClipId::DitchedWater]);
     assert!(ClipId::from_str("not_a_real_clip").is_err());
 }
@@ -118,6 +119,10 @@ fn user_config_toml_matches_contract_and_sanitizes() {
     assert_eq!(parsed_value["hotkeys"]["cycle_voice_pack"].as_str(), Some("Ctrl+Alt+V"));
     assert_eq!(parsed_value["hotkeys"]["cycle_guidance_tier"].as_str(), Some("Ctrl+Alt+G"));
 
+    assert_eq!(parsed_value["mobile"]["theme_id"].as_str(), Some("aero_twin"));
+    assert_eq!(parsed_value["mobile"]["aircraft_icon"].as_str(), Some("classic_jet"));
+    assert_eq!(parsed_value["mobile"]["lite_hud_enabled"].as_bool(), Some(false));
+
     let roundtrip: UserConfig = toml::from_str(&toml_text).unwrap();
     assert_eq!(roundtrip, cfg);
 
@@ -127,6 +132,7 @@ fn user_config_toml_matches_contract_and_sanitizes() {
     assert_eq!(partial.general.language, tj_core::UiLanguage::ZhCn);
     assert_eq!(partial.hud.anchor, HudAnchor::TopCenter);
     assert_eq!(partial.schema_version, 1);
+    assert_eq!(partial.mobile, MobileConfig::default());
 
     // Language enforces valid voice packs (English -> single ProNavEn pack only).
     let mut en_cfg = UserConfig::default();
@@ -360,6 +366,12 @@ fn ui_view_model_and_app_command_round_trip() {
             endurance_sec: Some(600),
             pax_seated: Some(7),
             pax_unbuckled: Some(1),
+            pitch_deg: -2.5,
+            roll_deg: 4.0,
+            ap_heading: Some(90.0),
+            ap_altitude: Some(300.0),
+            ice_l: 0.1,
+            ice_r: 0.25,
         }),
         checklist: ChecklistDots {
             doors: ChecklistDotStatus::Ok,
@@ -383,6 +395,7 @@ fn ui_view_model_and_app_command_round_trip() {
             shown_at_ms: 99_500,
             expires_at_ms: 103_500,
         }),
+        map: None,
         standby_p0_wakeup: true,
         diagnostics: EngineDiagnostics {
             snapshots_processed: 5171,
@@ -427,4 +440,251 @@ fn ui_view_model_and_app_command_round_trip() {
     let req_json = serde_json::to_string(&req).unwrap();
     let req_back: VoiceRequest = serde_json::from_str(&req_json).unwrap();
     assert_eq!(req_back, req);
+}
+
+#[test]
+fn mobile_nav_clip_policies_match_frozen_contract() {
+    let expected = [
+        (
+            ClipId::MobileNavConnected,
+            "mobile_nav_connected",
+            Priority::P2Normal,
+            "手机导航已连接",
+        ),
+        (
+            ClipId::MobileNavDisconnected,
+            "mobile_nav_disconnected",
+            Priority::P1High,
+            "手机断连 · 切回电脑播报",
+        ),
+        (
+            ClipId::AudioRoutedPhone,
+            "audio_routed_phone",
+            Priority::P2Normal,
+            "已切换至手机播报",
+        ),
+        (
+            ClipId::AudioRoutedPc,
+            "audio_routed_pc",
+            Priority::P2Normal,
+            "已切换至电脑播报",
+        ),
+    ];
+    assert_eq!(ClipId::COUNT - 4, 122);
+    for (offset, (clip, id, priority, caption)) in expected.iter().enumerate() {
+        let idx = ClipId::COUNT - 4 + offset;
+        assert_eq!(ClipId::ALL[idx], *clip);
+        assert_eq!(clip.as_str(), *id);
+        let policy = clip.policy();
+        assert_eq!(policy.id_str, *id);
+        assert_eq!(policy.priority, *priority);
+        assert_eq!(policy.min_tier, GuidanceTier::Minimal);
+        assert_eq!(policy.category, GuidanceCategory::Navigation);
+        assert!(policy.allow_in_standby);
+        assert!(!policy.standby_crash_gated);
+        assert!(!policy.latched);
+        assert_eq!(policy.default_caption, *caption);
+        assert_eq!(serde_json::to_string(clip).unwrap(), format!("\"{id}\""));
+        assert_eq!(ClipId::from_str(id).unwrap(), *clip);
+    }
+}
+
+#[test]
+fn mobile_config_defaults_and_sanitize() {
+    let defaults = MobileConfig::default();
+    assert_eq!(defaults.theme_id, "aero_twin");
+    assert_eq!(defaults.custom_accent, None);
+    assert_eq!(defaults.custom_route_color, None);
+    assert_eq!(defaults.aircraft_icon, "classic_jet");
+    assert!(!defaults.lite_hud_enabled);
+    assert_eq!(defaults.preferred_lan_ip, None);
+    assert_eq!(UserConfig::default().mobile, defaults);
+
+    let valid = MobileConfig {
+        theme_id: "  obsidian_cockpit  ".into(),
+        custom_accent: Some(" #FF6B35 ".into()),
+        custom_route_color: Some("#0ea5e9".into()),
+        aircraft_icon: "paper_plane".into(),
+        lite_hud_enabled: true,
+        preferred_lan_ip: Some(" 192.168.1.42 ".into()),
+    }
+    .sanitized();
+    assert_eq!(valid.theme_id, "obsidian_cockpit");
+    assert_eq!(valid.custom_accent.as_deref(), Some("#FF6B35"));
+    assert_eq!(valid.custom_route_color.as_deref(), Some("#0ea5e9"));
+    assert_eq!(valid.aircraft_icon, "paper_plane");
+    assert!(valid.lite_hud_enabled);
+    assert_eq!(valid.preferred_lan_ip.as_deref(), Some("192.168.1.42"));
+
+    let invalid = MobileConfig {
+        theme_id: "../bad theme!<script>".into(),
+        custom_accent: Some("red".into()),
+        custom_route_color: Some("#GGGGGG".into()),
+        aircraft_icon: "ufo".into(),
+        lite_hud_enabled: true,
+        preferred_lan_ip: Some("999.1.1.1".into()),
+    }
+    .sanitized();
+    assert_eq!(
+        invalid,
+        MobileConfig {
+            theme_id: "aero_twin".into(),
+            custom_accent: None,
+            custom_route_color: None,
+            aircraft_icon: "classic_jet".into(),
+            lite_hud_enabled: true,
+            preferred_lan_ip: None,
+        }
+    );
+
+    for icon in ["classic_jet", "paper_plane", "chibi_prop", "arrow_beacon"] {
+        let cfg = MobileConfig {
+            aircraft_icon: icon.into(),
+            ..MobileConfig::default()
+        }
+        .sanitized();
+        assert_eq!(cfg.aircraft_icon, icon);
+    }
+    let edge = MobileConfig {
+        theme_id: "x".repeat(65),
+        custom_accent: Some("".into()),
+        custom_route_color: Some("   ".into()),
+        aircraft_icon: "".into(),
+        lite_hud_enabled: false,
+        preferred_lan_ip: Some("".into()),
+    }
+    .sanitized();
+    assert_eq!(edge.theme_id, "aero_twin");
+    assert_eq!(edge.custom_accent, None);
+    assert_eq!(edge.custom_route_color, None);
+    assert_eq!(edge.aircraft_icon, "classic_jet");
+    assert_eq!(edge.preferred_lan_ip, None);
+
+    let mut cfg = UserConfig::default();
+    cfg.mobile.custom_accent = Some("not-a-color".into());
+    cfg.mobile.aircraft_icon = "nope".into();
+    let clean = cfg.sanitized();
+    assert_eq!(clean.mobile.custom_accent, None);
+    assert_eq!(clean.mobile.aircraft_icon, "classic_jet");
+}
+
+#[test]
+fn map_view_model_round_trip_and_optional_map_field() {
+    let map = MapViewModel {
+        aircraft_x: Some(15_000.0),
+        aircraft_y: Some(120.0),
+        dest_x: 67_200.0,
+        distance_km: 67.2,
+        has_contract: true,
+        biome: 1,
+        danger: 2,
+        is_night: true,
+        ridge_x: Some(30_000.0),
+        ridge_alt: Some(900.0),
+        waypoints: vec![Waypoint {
+            x: 10_000.0,
+            y: 250.0,
+            alt: Some(900.0),
+        }],
+        weather_cells: vec![WeatherCell {
+            x: 20_000.0,
+            y: -500.0,
+            radius: 4_000.0,
+            kind: WeatherKind::Storm,
+            power: 0.8,
+        }],
+    };
+    let map_json = serde_json::to_string(&map).unwrap();
+    let map_back: MapViewModel = serde_json::from_str(&map_json).unwrap();
+    assert_eq!(map_back, map);
+
+    let vm = UiViewModel {
+        updated_at_ms: 1,
+        attach_status: AttachStatus::Searching,
+        replay: None,
+        role: RoleMode::Standby,
+        session: SessionMode::Solo,
+        crew_count: 1,
+        phase: FlightPhase::Boarding,
+        guidance_tier: GuidanceTier::Standard,
+        active_voice_pack: VoicePackId::ProNav,
+        muted: false,
+        nav: NavViewModel::default(),
+        telemetry: None,
+        checklist: ChecklistDots::default(),
+        active_alerts: Vec::new(),
+        caption_pill: None,
+        map: Some(map),
+        standby_p0_wakeup: false,
+        diagnostics: EngineDiagnostics::default(),
+    };
+    let vm_json = serde_json::to_string(&vm).unwrap();
+    let vm_back: UiViewModel = serde_json::from_str(&vm_json).unwrap();
+    assert_eq!(vm_back, vm);
+
+    let mut legacy = serde_json::to_value(&vm).unwrap();
+    legacy.as_object_mut().unwrap().remove("map");
+    let legacy_back: UiViewModel = serde_json::from_value(legacy).unwrap();
+    assert_eq!(legacy_back.map, None);
+
+    let mut legacy_map = serde_json::to_value(vm.map.as_ref().unwrap()).unwrap();
+    legacy_map.as_object_mut().unwrap().remove("has_contract");
+    let legacy_map_back: MapViewModel = serde_json::from_value(legacy_map).unwrap();
+    assert!(!legacy_map_back.has_contract);
+
+    assert_eq!(
+        serde_json::to_string(&NavDisplayMode::Choosing).unwrap(),
+        "\"choosing\""
+    );
+    assert_eq!(
+        serde_json::to_string(&NavDisplayMode::Hud).unwrap(),
+        "\"hud\""
+    );
+    assert_eq!(
+        serde_json::to_string(&NavDisplayMode::Mobile).unwrap(),
+        "\"mobile\""
+    );
+    assert_eq!(
+        serde_json::to_string(&MobileAudioTarget::Phone).unwrap(),
+        "\"phone\""
+    );
+    assert_eq!(
+        serde_json::to_string(&MobileAudioTarget::Pc).unwrap(),
+        "\"pc\""
+    );
+}
+
+#[test]
+fn telemetry_strip_deserializes_legacy_json_with_defaults() {
+    let legacy = r#"{
+        "alt_m": 500.0,
+        "speed_mps": 90.0,
+        "vs_mps": 0.0,
+        "fuel_pct": 80,
+        "hull_pct": 100,
+        "hull_dropping": false,
+        "throttle_pct": 65,
+        "ap_on": true,
+        "gear_down": false,
+        "flaps_down": false,
+        "belt_on": true,
+        "endurance_sec": 600,
+        "pax_seated": 5,
+        "pax_unbuckled": 0
+    }"#;
+    let strip: TelemetryStrip = serde_json::from_str(legacy).unwrap();
+    assert_eq!(strip.pitch_deg, 0.0);
+    assert_eq!(strip.roll_deg, 0.0);
+    assert_eq!(strip.ap_heading, None);
+    assert_eq!(strip.ap_altitude, None);
+    assert_eq!(strip.ice_l, 0.0);
+    assert_eq!(strip.ice_r, 0.0);
+
+    // Legacy user config without theme_id defaults to aero_twin.
+    let legacy_cfg: UserConfig = toml::from_str("").unwrap();
+    assert_eq!(legacy_cfg.mobile.theme_id, "aero_twin");
+    // Explicit legacy theme_id buckle_up_aero remains allowed.
+    let explicit_cfg: UserConfig =
+        toml::from_str("[mobile]\ntheme_id = \"buckle_up_aero\"\n").unwrap();
+    assert_eq!(explicit_cfg.sanitized().mobile.theme_id, "buckle_up_aero");
 }

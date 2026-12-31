@@ -11,6 +11,8 @@
 use std::f32::consts::PI;
 use tj_core::EarconKind;
 
+use crate::pack_loader::PcmClip;
+
 /// Canonical sample rate for synthesized earcons (48 kHz mono, matching WASAPI mix rate).
 pub const EARCON_SAMPLE_RATE: u32 = 48_000;
 
@@ -144,6 +146,140 @@ pub fn encode_wav_i16(samples: &[f32], sample_rate: u32, channels: u16) -> Vec<u
         out.extend_from_slice(&s.to_le_bytes());
     }
     out
+}
+
+/// Build a self-contained 16-bit PCM WAV for remote (mobile navigator) playback.
+///
+/// The optional `earcon` is linearly resampled to `voice`'s sample rate and channel layout,
+/// scaled by `earcon_gain_ratio`, and mixed at the head of the clip with `lead_in_ms` silence
+/// before the voice starts (mirroring local [`earcon_lead_in_ms`] pacing). When `earcon` is
+/// absent, empty, or `earcon_gain_ratio <= 0`, no lead-in padding is added. The output always
+/// uses `voice.sample_rate` and `voice.channels` so it decodes natively on iOS Safari / Android
+/// Chrome.
+pub fn build_remote_wav(
+    earcon: Option<&PcmClip>,
+    earcon_gain_ratio: f32,
+    lead_in_ms: u64,
+    voice: &PcmClip,
+) -> Vec<u8> {
+    let out_channels = voice.channels.max(1);
+    let out_rate = if voice.sample_rate == 0 {
+        EARCON_SAMPLE_RATE
+    } else {
+        voice.sample_rate
+    };
+    let ch = out_channels as usize;
+    let voice_frames = voice.samples.len() / ch;
+    let gain = if earcon_gain_ratio.is_finite() {
+        earcon_gain_ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let active_earcon = earcon.filter(|ec| {
+        let ec_ch = ec.channels.max(1) as usize;
+        ec.samples.len() / ec_ch > 0 && gain > 0.0
+    });
+    let lead_frames = if active_earcon.is_some() {
+        ((u64::from(out_rate) * lead_in_ms) / 1000) as usize
+    } else {
+        0
+    };
+    let mut out = vec![0.0f32; (lead_frames + voice_frames) * ch];
+
+    if let Some(earcon_pcm) = active_earcon {
+        let ec_channels = earcon_pcm.channels.max(1);
+        let ec_rate = if earcon_pcm.sample_rate == 0 {
+            EARCON_SAMPLE_RATE
+        } else {
+            earcon_pcm.sample_rate
+        };
+        let resampled = resample_interleaved(
+            &earcon_pcm.samples,
+            ec_rate,
+            ec_channels,
+            out_rate,
+            out_channels,
+        );
+        let ec_out_frames = resampled.len() / ch;
+        if ec_out_frames * ch > out.len() {
+            out.resize(ec_out_frames * ch, 0.0);
+        }
+        for (dst, &src) in out.iter_mut().zip(resampled.iter()) {
+            *dst += src * gain;
+        }
+    }
+
+    let voice_offset = lead_frames * ch;
+    for (dst, &src) in out[voice_offset..].iter_mut().zip(voice.samples.iter()) {
+        *dst += src;
+    }
+    // Gentle peak protection so mixed earcon + voice never hard-clips when quantized to i16.
+    let peak = out
+        .iter()
+        .fold(0.0f32, |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc });
+    if peak > 0.98 {
+        let scale = 0.98 / peak;
+        for sample in &mut out {
+            *sample *= scale;
+        }
+    }
+    encode_wav_i16(&out, out_rate, out_channels)
+}
+
+fn resample_interleaved(
+    samples: &[f32],
+    src_rate: u32,
+    src_channels: u16,
+    dst_rate: u32,
+    dst_channels: u16,
+) -> Vec<f32> {
+    let src_ch = src_channels.max(1) as usize;
+    let dst_ch = dst_channels.max(1) as usize;
+    let src_frames = samples.len() / src_ch;
+    if src_frames == 0 {
+        return Vec::new();
+    }
+    let src_rate = src_rate.max(1);
+    let dst_rate = dst_rate.max(1);
+    let dst_frames =
+        ((src_frames as u64 * u64::from(dst_rate)) / u64::from(src_rate)).max(1) as usize;
+    let step = f64::from(src_rate) / f64::from(dst_rate);
+    let mut out = Vec::with_capacity(dst_frames * dst_ch);
+    for frame in 0..dst_frames {
+        let pos = frame as f64 * step;
+        let i0 = (pos.floor() as usize).min(src_frames - 1);
+        let i1 = (i0 + 1).min(src_frames - 1);
+        let frac = (pos - i0 as f64) as f32;
+        for out_ch in 0..dst_ch {
+            let s0 = channel_sample(samples, src_ch, dst_ch, i0, out_ch);
+            let s1 = channel_sample(samples, src_ch, dst_ch, i1, out_ch);
+            out.push(s0 + (s1 - s0) * frac);
+        }
+    }
+    out
+}
+
+fn channel_sample(
+    samples: &[f32],
+    src_ch: usize,
+    dst_ch: usize,
+    frame: usize,
+    out_ch: usize,
+) -> f32 {
+    let base = frame * src_ch;
+    if src_ch == dst_ch {
+        samples[base + out_ch]
+    } else if src_ch == 1 {
+        samples[base]
+    } else if dst_ch == 1 {
+        let mut sum = 0.0f32;
+        for c in 0..src_ch {
+            sum += samples[base + c];
+        }
+        sum / src_ch as f32
+    } else {
+        samples[base + out_ch.min(src_ch - 1)]
+    }
 }
 
 fn arinc_chime(sr: f32, freq_hz: f32, dur_s: f32, tau_s: f32, seed: u64) -> Vec<f32> {
@@ -426,5 +562,176 @@ mod tests {
         assert_eq!(EarconKind::for_priority(Priority::P1High), EarconKind::Alert);
         assert_eq!(EarconKind::for_priority(Priority::P2Normal), EarconKind::Chime);
         assert_eq!(EarconKind::for_priority(Priority::P3Low), EarconKind::Chime);
+    }
+
+    fn wav_u16(wav: &[u8], offset: usize) -> u16 {
+        u16::from_le_bytes([wav[offset], wav[offset + 1]])
+    }
+
+    fn wav_u32(wav: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes([
+            wav[offset],
+            wav[offset + 1],
+            wav[offset + 2],
+            wav[offset + 3],
+        ])
+    }
+
+    #[test]
+    fn build_remote_wav_without_earcon_has_valid_pcm_header_and_exact_samples() {
+        let voice = PcmClip {
+            channels: 2,
+            sample_rate: 24_000,
+            samples: std::sync::Arc::from(vec![0.25f32; 200]),
+        };
+        let wav = build_remote_wav(None, 0.42, earcon_lead_in_ms(EarconKind::Chime), &voice);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(wav_u32(&wav, 4) as usize, wav.len() - 8);
+        assert_eq!(wav_u16(&wav, 20), 1, "PCM format tag");
+        assert_eq!(wav_u16(&wav, 22), 2, "channels");
+        assert_eq!(wav_u32(&wav, 24), 24_000, "sample rate");
+        assert_eq!(wav_u32(&wav, 28), 24_000 * 2 * 2, "byte rate");
+        assert_eq!(wav_u16(&wav, 32), 4, "block align");
+        assert_eq!(wav_u16(&wav, 34), 16, "bits per sample");
+        assert_eq!(&wav[36..40], b"data");
+        // 200 interleaved samples -> 100 stereo frames -> 400 bytes of PCM.
+        assert_eq!(wav_u32(&wav, 40) as usize, 400);
+        assert_eq!(wav.len(), 44 + 400);
+    }
+
+    #[test]
+    fn build_remote_wav_resamples_mixes_earcon_with_lead_in() {
+        // 48 kHz mono earcon of 50 ms (2400 frames) -> resampled to 24 kHz (1200 frames).
+        let earcon = PcmClip {
+            channels: 1,
+            sample_rate: EARCON_SAMPLE_RATE,
+            samples: std::sync::Arc::from(vec![1.0f32; 2400]),
+        };
+        // 24 kHz stereo voice of 100 ms (2400 frames -> 4800 interleaved samples).
+        let voice = PcmClip {
+            channels: 2,
+            sample_rate: 24_000,
+            samples: std::sync::Arc::from(vec![0.0f32; 4800]),
+        };
+        let wav = build_remote_wav(Some(&earcon), 0.5, earcon_lead_in_ms(EarconKind::Chime), &voice);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(wav_u16(&wav, 22), 2);
+        assert_eq!(wav_u32(&wav, 24), 24_000);
+        assert_eq!(wav_u16(&wav, 34), 16);
+
+        // 120 ms lead-in at 24 kHz = 2880 frames; + 2400 voice frames = 5280 frames.
+        // Earcon is only 1200 frames, so it fits entirely inside the lead-in.
+        let expected_frames = 2880 + 2400;
+        let data_bytes = wav_u32(&wav, 40) as usize;
+        assert_eq!(data_bytes, expected_frames * 2 * 2);
+        assert_eq!(wav.len(), 44 + data_bytes);
+
+        let (chunks, _) = wav[44..].as_chunks::<2>();
+        let samples: Vec<i16> = chunks.iter().map(|b| i16::from_le_bytes(*b)).collect();
+        // First frame is earcon * 0.5 = 0.5 -> ~16384 on both channels.
+        assert!((i32::from(samples[0]) - 16_384).abs() <= 2);
+        assert!((i32::from(samples[1]) - 16_384).abs() <= 2);
+        // Gap between earcon end (frame 1200) and voice start (frame 2880) is silent.
+        let gap_idx = 2000 * 2;
+        assert_eq!(samples[gap_idx], 0);
+        assert_eq!(samples[gap_idx + 1], 0);
+        // Voice starts at frame 2880 and is silent in this fixture.
+        assert_eq!(samples[2880 * 2], 0);
+    }
+
+    #[test]
+    fn build_remote_wav_mixes_non_zero_voice_under_long_earcon() {
+        // 8 kHz mono earcon (longer than leadin+voice) vs 16 kHz stereo voice.
+        let earcon = PcmClip {
+            channels: 1,
+            sample_rate: 8_000,
+            samples: std::sync::Arc::from(vec![0.5f32; 1300]), // 162.5 ms
+        };
+        let voice = PcmClip {
+            channels: 2,
+            sample_rate: 16_000,
+            samples: std::sync::Arc::from(vec![0.25f32; 20]), // 10 frames -> 5 ms stereo
+        };
+        let wav = build_remote_wav(Some(&earcon), 0.5, earcon_lead_in_ms(EarconKind::Chime), &voice);
+        let data_bytes = wav_u32(&wav, 40) as usize;
+        // Earcon resampled to 16 kHz = 2600 frames > leadin (1920) + 10 voice frames.
+        let expected_frames = 2600;
+        assert_eq!(data_bytes, expected_frames * 2 * 2);
+        let (chunks, _) = wav[44..].as_chunks::<2>();
+        let samples: Vec<i16> = chunks.iter().map(|b| i16::from_le_bytes(*b)).collect();
+        // During lead-in: earcon 0.5 * gain 0.5 = 0.25.
+        assert!((i32::from(samples[0]) - 8192).abs() <= 2);
+        // At voice start: earcon(0.25) + voice(0.25) = 0.5 -> ~16384.
+        let voice_idx = 1920 * 2;
+        assert!((i32::from(samples[voice_idx]) - 16_384).abs() <= 2);
+    }
+
+    #[test]
+    fn build_remote_wav_uses_priority_lead_in_and_skips_for_empty_or_zero_gain() {
+        assert_eq!(earcon_lead_in_ms(EarconKind::Alarm), 240);
+        assert_eq!(earcon_lead_in_ms(EarconKind::Alert), 190);
+        assert_eq!(earcon_lead_in_ms(EarconKind::Chime), 120);
+
+        let earcon = PcmClip {
+            channels: 1,
+            sample_rate: 10_000,
+            samples: std::sync::Arc::from(vec![0.5f32; 100]), // 10 ms
+        };
+        let voice = PcmClip {
+            channels: 1,
+            sample_rate: 10_000,
+            samples: std::sync::Arc::from(vec![0.25f32; 500]), // 50 ms
+        };
+
+        for (kind, ms) in [
+            (EarconKind::Alarm, 240u64),
+            (EarconKind::Alert, 190u64),
+            (EarconKind::Chime, 120u64),
+        ] {
+            let wav = build_remote_wav(Some(&earcon), 0.5, earcon_lead_in_ms(kind), &voice);
+            let frames = wav_u32(&wav, 40) as usize / 2;
+            let expected = (10_000 * ms / 1000) as usize + 500;
+            assert_eq!(frames, expected, "unexpected lead-in frames for {kind:?}");
+        }
+
+        let zero_gain = build_remote_wav(Some(&earcon), 0.0, 240, &voice);
+        assert_eq!(wav_u32(&zero_gain, 40) as usize / 2, 500);
+
+        let empty_earcon = PcmClip {
+            channels: 1,
+            sample_rate: 10_000,
+            samples: std::sync::Arc::from(Vec::new()),
+        };
+        let empty = build_remote_wav(Some(&empty_earcon), 0.5, 240, &voice);
+        assert_eq!(wav_u32(&empty, 40) as usize / 2, 500);
+    }
+
+    #[test]
+    fn build_remote_wav_limits_peak_above_098() {
+        let loud_earcon = PcmClip {
+            channels: 1,
+            sample_rate: 10_000,
+            samples: std::sync::Arc::from(vec![1.0f32; 200]),
+        };
+        let loud_voice = PcmClip {
+            channels: 1,
+            sample_rate: 10_000,
+            samples: std::sync::Arc::from(vec![1.0f32; 200]),
+        };
+        let wav = build_remote_wav(Some(&loud_earcon), 1.0, 0, &loud_voice);
+        let data_len = wav_u32(&wav, 40) as usize;
+        let max_abs = wav[44..44 + data_len]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        // Scaled down to ~0.98 * 32767 = 32112 (strictly below full-scale clipping).
+        assert!(max_abs <= 32_150, "expected limited peak <= 32150, got {max_abs}");
+        assert!(max_abs >= 31_800, "expected limited peak near 0.98, got {max_abs}");
     }
 }

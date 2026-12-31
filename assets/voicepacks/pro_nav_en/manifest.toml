@@ -900,6 +900,34 @@ variants = [
   "Takeoff active. Monitor route weather and terrain.",
 ]
 
+[[clips]]
+id = "mobile_nav_connected"
+priority = "p2"
+variants = [
+  "Mobile navigator connected. Standing by for route.",
+]
+
+[[clips]]
+id = "mobile_nav_disconnected"
+priority = "p1"
+variants = [
+  "Mobile link lost. Switching audio back to PC.",
+]
+
+[[clips]]
+id = "audio_routed_phone"
+priority = "p2"
+variants = [
+  "Audio routed to mobile device.",
+]
+
+[[clips]]
+id = "audio_routed_pc"
+priority = "p2"
+variants = [
+  "Audio routed to PC.",
+]
+
 # 173 natural English sentences / 2-clause phrases (matching pro_nav IDs 1:1)
 
 [[tokens]]

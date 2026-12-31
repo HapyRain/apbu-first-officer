@@ -960,6 +960,34 @@ variants = [
   "本班已进入起飞阶段，请留意航线天气与地形变化。",
 ]
 
+[[clips]]
+id = "mobile_nav_connected"
+priority = "p2"
+variants = [
+  "手机导航已连接，副驾就绪，等待航线。",
+]
+
+[[clips]]
+id = "mobile_nav_disconnected"
+priority = "p1"
+variants = [
+  "手机导航连接断开，已切回电脑播报。",
+]
+
+[[clips]]
+id = "audio_routed_phone"
+priority = "p2"
+variants = [
+  "已切换至手机端播报。",
+]
+
+[[clips]]
+id = "audio_routed_pc"
+priority = "p2"
+variants = [
+  "已切换至电脑端播报。",
+]
+
 # ---------------------------------------------------------------------------
 # 自然整句 / 双分句语音库（173 条，零单字数字拼接，统一 km/h）
 # ---------------------------------------------------------------------------
