@@ -13,6 +13,7 @@ pub struct AppPaths {
     pub local_data_dir: PathBuf,
     pub log_dir: PathBuf,
     pub cache_dir: PathBuf,
+    pub themes_dir: PathBuf,
     pub assets_root: PathBuf,
 }
 
@@ -40,6 +41,7 @@ impl AppPaths {
         let config_file = config_dir.join("config.toml");
         let log_dir = local_data_dir.join("logs");
         let cache_dir = local_data_dir.join("cache");
+        let themes_dir = local_data_dir.join("themes");
         let assets_root = resolve_assets_root(&exe_dir);
 
         Self {
@@ -50,15 +52,17 @@ impl AppPaths {
             local_data_dir,
             log_dir,
             cache_dir,
+            themes_dir,
             assets_root,
         }
     }
 
-    /// Best-effort creation of config, log, and cache directories.
+    /// Best-effort creation of config, log, cache, and themes directories.
     pub fn ensure_dirs(&self) {
         let _ = fs::create_dir_all(&self.config_dir);
         let _ = fs::create_dir_all(&self.log_dir);
         let _ = fs::create_dir_all(&self.cache_dir);
+        let _ = fs::create_dir_all(&self.themes_dir);
     }
 
     pub fn scan_cache_file(&self) -> PathBuf {

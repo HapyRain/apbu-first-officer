@@ -1,0 +1,539 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="aero_twin">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#07111F" id="metaThemeColor">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="APBU Nav">
+  <meta name="format-detection" content="telephone=no">
+  <meta name="color-scheme" content="dark light">
+  <title>APBU First Officer · Mobile Navigator</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <!-- Hidden-but-active silent looping video for LAN HTTP keep-awake (MUST NOT use display: none) -->
+  <video id="keepAwakeVideo" class="keep-awake-video" playsinline webkit-playsinline muted loop preload="auto" disablePictureInPicture disableRemotePlayback aria-hidden="true" src="/keepalive.mp4"></video>
+
+  <!-- ===================== Pairing / gate layer ===================== -->
+  <div id="gate" class="gate" role="alertdialog" aria-live="polite" aria-labelledby="gateTitle">
+    <div class="gate-card panel">
+      <div class="gate-logo" aria-hidden="true">
+        <svg viewBox="0 0 64 64">
+          <circle cx="32" cy="32" r="29" fill="var(--bg_map)" stroke="var(--accent)" stroke-width="2"/>
+          <circle cx="32" cy="32" r="21" fill="none" stroke="var(--route_line)" stroke-opacity="0.4" stroke-width="1.5" stroke-dasharray="4 4"/>
+          <path d="M14 18 L52 32 L14 46 L22 32 Z" fill="var(--accent)" stroke="var(--text_primary)" stroke-width="2" stroke-linejoin="round"/>
+          <path d="M22 32 L40 32" stroke="var(--bg_app)" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <h1 id="gateTitle">正在连接副驾…</h1>
+      <p id="gateBody" class="gate-body">请保持手机与电脑在同一 Wi-Fi。</p>
+      <div class="gate-dots" id="gateDots" aria-hidden="true"><i></i><i></i><i></i></div>
+      <button id="gateRetry" class="btn btn-primary hidden" type="button">重新连接</button>
+      <div class="gate-foot"><span class="sticker-chip">APBU DIGITAL TWIN</span></div>
+    </div>
+  </div>
+
+  <!-- ===================== Main shell ===================== -->
+  <div id="shell" class="shell hidden">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 64 64">
+            <circle cx="32" cy="32" r="28" fill="var(--bg_map)" stroke="var(--accent)" stroke-width="2.5"/>
+            <path d="M13 18 L52 32 L13 46 L21 32 Z" fill="var(--accent)" stroke="var(--text_primary)" stroke-width="1.8" stroke-linejoin="round"/>
+          </svg>
+        </span>
+        <span class="brand-copy">
+          <strong data-i18n="app.brand">APBU 副驾</strong>
+          <small data-i18n="app.sub">数字孪生航空导航仪</small>
+        </span>
+      </div>
+      <div class="topbar-right">
+        <span class="conn-chip conn-waiting" id="connChip" role="status">
+          <i aria-hidden="true"></i><span id="connChipText">等待连接</span>
+        </span>
+        <button id="keepAwakeBtn" class="keepawake-btn" type="button" aria-pressed="false" aria-label="屏幕常亮" data-i18n-aria="topbar.keepAwake">
+          <span class="ka-ico" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="4"/>
+              <line x1="12" y1="2.8" x2="12" y2="5.4"/>
+              <line x1="12" y1="18.6" x2="12" y2="21.2"/>
+              <line x1="2.8" y1="12" x2="5.4" y2="12"/>
+              <line x1="18.6" y1="12" x2="21.2" y2="12"/>
+              <line x1="5.6" y1="5.6" x2="7.4" y2="7.4"/>
+              <line x1="16.6" y1="16.6" x2="18.4" y2="18.4"/>
+              <line x1="18.4" y1="5.6" x2="16.6" y2="7.4"/>
+              <line x1="7.4" y1="16.6" x2="5.6" y2="18.4"/>
+            </svg>
+          </span>
+          <span id="keepAwakeText">常亮</span>
+        </button>
+        <button id="topTargetBtn" class="target-capsule" type="button" aria-label="切换播报端" data-i18n-aria="topbar.toggleTarget">
+          <span class="tc-ico" id="topTargetIcon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="7" y="2.5" width="10" height="19" rx="2.5"/>
+              <line x1="11" y1="18" x2="13" y2="18"/>
+            </svg>
+          </span>
+          <span id="topTargetText">手机</span>
+        </button>
+        <button id="topMuteBtn" class="icon-btn mute-btn" type="button" aria-pressed="false" aria-label="静音" data-i18n-aria="settings.mute">
+          <span id="topMuteIcon" class="btn-svg" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 9.5 H7.8 L12.5 5.5 V18.5 L7.8 14.5 H4 Z"/>
+              <path d="M16.2 9 Q18.8 12 16.2 15"/>
+              <path d="M18.8 6.5 Q22.8 12 18.8 17.5"/>
+            </svg>
+          </span>
+        </button>
+        <button id="openSettings" class="icon-btn" type="button" aria-label="导航仪设置" data-i18n-aria="settings.open">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3.2"/>
+            <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.56V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1-1.56 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.56-1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.09a1.7 1.7 0 0 0 1-1.56V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.09a1.7 1.7 0 0 0 1.56 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="statusBanner" class="status-banner hidden" role="status" aria-live="polite">
+      <span class="banner-spinner" aria-hidden="true"></span>
+      <span id="statusBannerText">连接中断，正在重连…</span>
+    </div>
+
+    <button id="audioResumeBanner" class="audio-resume-banner hidden" type="button" role="alert">
+      <span class="btn-svg" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 9.5 H7.8 L12.5 5.5 V18.5 L7.8 14.5 H4 Z"/>
+          <path d="M16.2 9 Q18.8 12 16.2 15"/>
+        </svg>
+      </span>
+      <span id="audioResumeText" data-i18n="audio.tapToResume">语音已暂停，轻点恢复播报</span>
+    </button>
+
+    <main class="main">
+      <!-- ===================== Standby / preflight view ===================== -->
+      <section id="standbyView" class="view standby-view" aria-label="Standby">
+        <div class="radar-card panel">
+          <div class="radar-scene" aria-hidden="true">
+            <div class="radar">
+              <span class="radar-sweep"></span>
+              <span class="radar-ring r1"></span>
+              <span class="radar-ring r2"></span>
+              <span class="radar-ring r3"></span>
+              <span class="radar-axis axis-h"></span>
+              <span class="radar-axis axis-v"></span>
+              <span class="radar-crosshair"></span>
+              <span class="radar-blip b1"></span>
+              <span class="radar-blip b2"></span>
+              <span class="radar-blip b3"></span>
+              <span class="radar-blip b4"></span>
+              <div class="tower-sticker">
+                <svg viewBox="0 0 64 64" fill="none">
+                  <circle cx="32" cy="32" r="28" fill="var(--bg_panel)" fill-opacity="0.88" stroke="var(--accent)" stroke-width="2"/>
+                  <circle cx="32" cy="32" r="21" stroke="var(--route_line)" stroke-opacity="0.4" stroke-width="1.2" stroke-dasharray="4 3"/>
+                  <path d="M32 22 L32 12" stroke="var(--text_secondary)" stroke-width="2" stroke-linecap="round"/>
+                  <circle cx="32" cy="10" r="3" fill="var(--signal_crit)"/>
+                  <path d="M21 31 L43 31 L39 19 L25 19 Z" fill="var(--accent)" fill-opacity="0.22" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round"/>
+                  <rect x="27" y="22.5" width="4" height="4.5" rx="0.8" fill="var(--route_line)"/>
+                  <rect x="33" y="22.5" width="4" height="4.5" rx="0.8" fill="var(--route_line)"/>
+                  <path d="M26 31 L38 31 L35.5 51 L28.5 51 Z" fill="var(--bg_map)" stroke="var(--text_primary)" stroke-width="2" stroke-linejoin="round"/>
+                  <rect x="29.5" y="36" width="5" height="6" rx="1" fill="var(--accent)" fill-opacity="0.5"/>
+                </svg>
+              </div>
+            </div>
+          </div>
+          <div class="status-capsule" id="statusCapsule">
+            <span class="status-dot" aria-hidden="true"></span>
+            <div class="status-copy">
+              <strong id="statusTitle">等待游戏</strong>
+              <span id="statusSub">Waiting for game</span>
+            </div>
+            <span class="status-badge hidden" id="replayBadge" data-i18n="badge.replay">回放</span>
+          </div>
+          <div class="radio-strip" id="radioStrip" aria-label="Radio status">
+            <span class="radio-dot" aria-hidden="true"></span>
+            <span class="radio-seg">TWR <strong>121.5</strong> <small>MHz</small></span>
+            <span class="radio-sep" aria-hidden="true">·</span>
+            <span class="radio-seg">SQUAWK <strong>7000</strong></span>
+            <span class="radio-sep" aria-hidden="true">·</span>
+            <span class="radio-state" id="radioState">STBY</span>
+          </div>
+        </div>
+
+        <!-- Pre-Flight Rig: visible in Lobby / Waiting when no briefing is active -->
+        <div class="preflight-rig panel" id="preflightRig">
+          <div class="rig-head">
+            <div class="rig-title">
+              <span class="rig-ico" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="4" y1="6" x2="20" y2="6"/>
+                  <circle cx="9" cy="6" r="2.2" fill="var(--accent)"/>
+                  <line x1="4" y1="12" x2="20" y2="12"/>
+                  <circle cx="15" cy="12" r="2.2" fill="var(--route_line)"/>
+                  <line x1="4" y1="18" x2="20" y2="18"/>
+                  <circle cx="11" cy="18" r="2.2" fill="var(--signal_warn)"/>
+                </svg>
+              </span>
+              <h2 data-i18n="rig.title">副驾起飞前速调台</h2>
+            </div>
+            <span class="rig-tag" data-i18n="rig.tag">机库速调</span>
+          </div>
+
+          <div class="rig-section">
+            <div class="row-between">
+              <span class="b-label" data-i18n="settings.voice">副驾音色</span>
+              <button id="rigAuditionBtn" class="chip-btn rig-audition" type="button">
+                <span class="btn-svg" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M4 9.5 H7.8 L12.5 5.5 V18.5 L7.8 14.5 H4 Z"/>
+                    <path d="M16.2 9 Q18.8 12 16.2 15"/>
+                  </svg>
+                </span>
+                <span id="rigAuditionLabel" data-i18n="settings.audition">试听</span>
+              </button>
+            </div>
+            <div class="rig-voice-grid" id="rigVoiceOptions" role="group"></div>
+          </div>
+
+          <div class="rig-section">
+            <span class="b-label" data-i18n="settings.target">播报端</span>
+            <div class="rig-target-grid" id="rigTargetOptions" role="group"></div>
+          </div>
+
+          <div class="rig-section">
+            <span class="b-label" data-i18n="rig.theme">快捷皮肤</span>
+            <div class="rig-theme-grid" id="rigThemeGrid"></div>
+          </div>
+        </div>
+
+        <div class="briefing panel hidden" id="briefingCard">
+          <div class="briefing-head">
+            <div class="briefing-title">
+              <span class="briefing-ico" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="5" y="4" width="14" height="17" rx="2.5" fill="var(--bg_app)"/>
+                  <rect x="8.5" y="2.2" width="7" height="3.6" rx="1.2" fill="var(--accent)"/>
+                  <line x1="8.5" y1="10" x2="15.5" y2="10"/>
+                  <line x1="8.5" y1="13.5" x2="15.5" y2="13.5"/>
+                  <line x1="8.5" y1="17" x2="12.5" y2="17"/>
+                </svg>
+              </span>
+              <h2 data-i18n="briefing.title">航前简报</h2>
+            </div>
+            <span class="phase-chip" id="briefPhase">登机</span>
+          </div>
+          <div class="briefing-grid">
+            <div class="b-stat">
+              <span class="b-label" data-i18n="briefing.distance">航程</span>
+              <strong id="briefDistance">—</strong>
+            </div>
+            <div class="b-stat">
+              <span class="b-label" data-i18n="briefing.danger">危险度</span>
+              <span id="briefDanger" class="stars">—</span>
+            </div>
+            <div class="b-stat">
+              <span class="b-label" data-i18n="briefing.time">时段</span>
+              <strong id="briefDayNight" class="stat-icon-val">—</strong>
+            </div>
+            <div class="b-stat">
+              <span class="b-label" data-i18n="briefing.ridge">山脊</span>
+              <strong id="briefRidge">—</strong>
+            </div>
+          </div>
+          <div class="briefing-row">
+            <span class="b-label" data-i18n="briefing.weather">天气</span>
+            <div class="weather-chips" id="briefWeather"></div>
+          </div>
+          <div class="briefing-row">
+            <span class="b-label" data-i18n="briefing.checklist">起飞检查单</span>
+            <div class="checklist checklist-lg" id="briefChecklist"></div>
+          </div>
+          <div class="briefing-foot" id="briefDest"></div>
+        </div>
+
+        <div class="caption-pill idle" role="status" aria-live="polite">
+          <span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+          <span class="cap-text" data-cap-text>语音待命</span>
+          <span class="cap-extra" data-cap-extra></span>
+        </div>
+      </section>
+
+      <!-- ===================== In-flight view ===================== -->
+      <section id="flightView" class="view flight-view hidden" aria-label="In-flight navigator">
+        <section class="guidance-card panel" id="guidanceCard">
+          <div class="turn-box" id="turnBox">
+            <span id="turnIcon" class="turn-icon" aria-hidden="true"></span>
+          </div>
+          <div class="guide-mid">
+            <div class="guide-top">
+              <span class="phase-chip" id="phaseChip">巡航</span>
+              <span class="weather-chip hidden" id="navWeatherChip"></span>
+            </div>
+            <strong class="turn-label" id="turnLabel">保持直飞</strong>
+            <span class="offroute-chip hidden" id="offRouteChip"></span>
+          </div>
+          <div class="guide-right">
+            <div class="rem-block">
+              <span class="metric-label" data-i18n="nav.rem">剩余航程</span>
+              <div class="rem-line"><strong id="remValue">—</strong><span class="unit">km</span></div>
+            </div>
+            <div class="eta-line">
+              <span class="metric-label" data-i18n="nav.eta">预计到达</span>
+              <strong id="etaValue">--:--</strong>
+            </div>
+          </div>
+        </section>
+
+        <div class="map-wrap" id="mapWrap">
+          <canvas id="mapCanvas" aria-label="Digital twin navigation display"></canvas>
+          <div class="night-badge hidden" id="nightBadge" aria-label="Night flight">
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M20.2 14.5 A8.5 8.5 0 1 1 9.5 3.8 A6.6 6.6 0 0 0 20.2 14.5 Z"/>
+            </svg>
+            <span>NIGHT</span>
+          </div>
+          <div class="map-controls" role="group" aria-label="Map view controls">
+            <div class="view-switcher" id="mapViewSwitcher" role="tablist" aria-label="导航视图">
+              <button id="viewBtnTrack" class="vs-btn is-active" type="button" role="tab" aria-selected="true" data-map-view="track" data-i18n="map.follow">跟随</button>
+              <button id="viewBtnSvs" class="vs-btn" type="button" role="tab" aria-selected="false" data-map-view="svs" data-i18n="map.svs">3D进近</button>
+              <button id="viewBtnOverview" class="vs-btn" type="button" role="tab" aria-selected="false" data-map-view="overview" data-i18n="map.overview">全局</button>
+            </div>
+            <div class="map-zoom-stack" id="mapZoomStack">
+              <button id="mapZoomInBtn" class="map-ctrl-btn map-zoom-btn" type="button" aria-label="放大航图" data-i18n-aria="map.zoomIn">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+                  <line x1="12" y1="6" x2="12" y2="18"/>
+                  <line x1="6" y1="12" x2="18" y2="12"/>
+                </svg>
+              </button>
+              <button id="mapZoomOutBtn" class="map-ctrl-btn map-zoom-btn" type="button" aria-label="缩小航图" data-i18n-aria="map.zoomOut">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+                  <line x1="6" y1="12" x2="18" y2="12"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="cluster">
+          <div class="telem-grid">
+            <div class="telem-tile" id="tileAlt">
+              <span class="t-label" data-i18n="telem.alt">高度 ALT</span>
+              <span class="t-main"><strong id="telemAlt">—</strong><em>m</em></span>
+              <span class="t-sub" id="telemAltSub">—</span>
+            </div>
+            <div class="telem-tile" id="tileSpd">
+              <span class="t-label" data-i18n="telem.spd">空速 SPD</span>
+              <span class="t-main"><strong id="telemSpd">—</strong><em>km/h</em></span>
+              <span class="t-sub" id="telemSpdSub">—</span>
+            </div>
+            <div class="telem-tile telem-bar-tile" id="tileFuel">
+              <span class="t-label" data-i18n="telem.fuel">油量 FUEL</span>
+              <span class="t-main"><strong id="telemFuel">—</strong><em>%</em></span>
+              <span class="bar"><i id="telemFuelBar"></i></span>
+              <span class="t-sub" id="telemFuelSub">—</span>
+            </div>
+            <div class="telem-tile telem-bar-tile" id="tileHull">
+              <span class="t-label" data-i18n="telem.hull">机壳 HULL</span>
+              <span class="t-main"><strong id="telemHull">—</strong><em>%</em></span>
+              <span class="bar"><i id="telemHullBar"></i></span>
+              <span class="t-sub" id="telemHullSub">—</span>
+            </div>
+          </div>
+          <div class="cluster-mid">
+            <div class="alerts-row" id="alertsRow" aria-live="polite"></div>
+            <div class="checklist checklist-sm" id="clusterChecklist"></div>
+          </div>
+          <div class="caption-pill idle" role="status" aria-live="polite">
+            <span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+            <span class="cap-text" data-cap-text>语音待命</span>
+            <span class="cap-extra" data-cap-extra></span>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- ===================== Settings drawer ===================== -->
+    <div id="sheetScrim" class="scrim hidden"></div>
+    <aside id="settingsSheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="settingsTitle" aria-hidden="true">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <header class="sheet-head">
+        <h2 id="settingsTitle" data-i18n="settings.title">导航仪设置</h2>
+        <button id="settingsClose" class="icon-btn" type="button" aria-label="关闭" data-i18n-aria="settings.close">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6 L18 18 M18 6 L6 18"/></svg>
+        </button>
+      </header>
+      <div class="sheet-body">
+        <section class="set-group">
+          <h3 data-i18n="settings.voice">副驾音色</h3>
+          <div class="seg" id="voiceOptions" role="group"></div>
+          <button id="auditionBtn" class="btn btn-ghost" type="button">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 9.5 H7.8 L12.5 5.5 V18.5 L7.8 14.5 H4 Z"/><path d="M16.2 9 Q18.8 12 16.2 15"/><path d="M18.8 6.5 Q22.8 12 18.8 17.5"/>
+            </svg>
+            <span id="auditionLabel" data-i18n="settings.audition">试听</span>
+          </button>
+        </section>
+
+        <section class="set-group">
+          <h3 data-i18n="settings.tier">播报档位</h3>
+          <div class="seg" id="tierOptions" role="group"></div>
+        </section>
+
+        <section class="set-group">
+          <div class="row-between">
+            <h3 data-i18n="settings.volume">音量</h3>
+            <button id="muteBtn" class="chip-btn" type="button" aria-pressed="false">
+              <span id="muteIcon" class="btn-svg" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M4 9.5 H7.8 L12.5 5.5 V18.5 L7.8 14.5 H4 Z"/>
+                  <path d="M16.2 9 Q18.8 12 16.2 15"/>
+                  <path d="M18.8 6.5 Q22.8 12 18.8 17.5"/>
+                </svg>
+              </span>
+              <span id="muteLabel" data-i18n="settings.mute">静音</span>
+            </button>
+          </div>
+          <input type="range" id="volumeSlider" min="0" max="100" step="1" value="85" aria-label="音量" data-i18n-aria="settings.volume">
+          <div class="range-foot"><span class="hint" id="volumeLabel">85%</span></div>
+        </section>
+
+        <section class="set-group">
+          <h3 data-i18n="settings.target">播报端</h3>
+          <div class="seg" id="targetOptions" role="group"></div>
+          <div class="hint" id="targetHint"></div>
+        </section>
+
+        <section class="set-group row-between">
+          <div class="toggle-copy">
+            <h3 data-i18n="settings.liteHud">电脑端灵动岛简易 HUD</h3>
+            <div class="hint" data-i18n="settings.liteHudDesc">手机播报时在电脑端显示迷你胶囊</div>
+          </div>
+          <button id="liteHudToggle" class="switch" type="button" role="switch" aria-checked="false" aria-label="电脑端灵动岛简易 HUD" data-i18n-aria="settings.liteHud"><span></span></button>
+        </section>
+
+        <section class="set-group">
+          <h3 data-i18n="settings.theme">主题皮肤</h3>
+          <div class="theme-grid" id="themeGrid"></div>
+        </section>
+
+        <section class="set-group">
+          <h3 data-i18n="settings.tune">外观微调</h3>
+          <div class="color-block">
+            <div class="color-row">
+              <label class="color-label" for="accentPicker">
+                <input type="color" id="accentPicker" value="#38BDF8">
+                <span><strong data-i18n="settings.accent">主强调色</strong><small id="accentValue">#38BDF8</small></span>
+              </label>
+              <button class="chip-btn" id="accentReset" type="button" data-i18n="settings.resetColor">默认</button>
+            </div>
+            <div class="swatch-row" id="accentSwatches" role="group" aria-label="主强调色色卡" data-i18n-aria="settings.accentSwatches"></div>
+          </div>
+          <div class="color-block">
+            <div class="color-row">
+              <label class="color-label" for="routePicker">
+                <input type="color" id="routePicker" value="#22D3EE">
+                <span><strong data-i18n="settings.routeColor">航线颜色</strong><small id="routeValue">#22D3EE</small></span>
+              </label>
+              <button class="chip-btn" id="routeReset" type="button" data-i18n="settings.resetColor">默认</button>
+            </div>
+            <div class="swatch-row" id="routeSwatches" role="group" aria-label="航线颜色色卡" data-i18n-aria="settings.routeSwatches"></div>
+          </div>
+          <span class="subhead" data-i18n="settings.aircraft">飞机涂装图标</span>
+          <div class="icon-grid" id="aircraftOptions"></div>
+        </section>
+
+        <button id="resetAppearance" class="btn btn-outline" type="button" data-i18n="settings.resetAll">恢复默认外观</button>
+        <p class="sheet-foot" data-i18n="settings.foot">设置会实时同步到电脑端</p>
+      </div>
+    </aside>
+  </div>
+
+  <!-- ===================== Audio unlock ritual overlay ===================== -->
+  <div id="unlockOverlay" class="unlock-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="unlockTitle">
+    <div class="boarding-pass">
+      <div class="bp-head">
+        <div class="bp-brand">
+          <svg viewBox="0 0 64 64" aria-hidden="true">
+            <circle cx="32" cy="32" r="28" fill="var(--bg_map)" stroke="var(--accent)" stroke-width="2.5"/>
+            <path d="M13 18 L52 32 L13 46 L21 32 Z" fill="var(--accent)" stroke="var(--text_primary)" stroke-width="1.8" stroke-linejoin="round"/>
+          </svg>
+          <span>APBU FIRST OFFICER</span>
+        </div>
+        <span class="bp-tag" data-i18n="unlock.tag">登机牌 · BOARDING PASS</span>
+      </div>
+      <div class="bp-route">
+        <div class="bp-point">
+          <span class="bp-code">HOME</span>
+          <small data-i18n="unlock.from">出发</small>
+        </div>
+        <div class="bp-path" aria-hidden="true">
+          <span class="bp-dash"></span>
+          <svg viewBox="0 0 64 64"><path d="M6 14 L58 32 L6 50 L17 32 Z" fill="var(--accent)" stroke="var(--text_primary)" stroke-width="2" stroke-linejoin="round"/></svg>
+        </div>
+        <div class="bp-point bp-point-right">
+          <span class="bp-code">COCKPIT</span>
+          <small data-i18n="unlock.to">导航席</small>
+        </div>
+      </div>
+      <div class="bp-stub">
+        <div class="bp-field">
+          <small data-i18n="unlock.flight">航班</small>
+          <strong>APBU-01</strong>
+        </div>
+        <div class="bp-field">
+          <small data-i18n="unlock.seat">座位</small>
+          <strong>1A · FO</strong>
+        </div>
+        <div class="bp-field">
+          <small data-i18n="unlock.gate">登机口</small>
+          <strong>MOBILE</strong>
+        </div>
+        <div class="bp-barcode" aria-hidden="true"></div>
+      </div>
+      <h2 id="unlockTitle" class="bp-title" data-i18n="unlock.title">手机航空导航仪</h2>
+      <p class="bp-subtitle" data-i18n="unlock.subtitle">轻点下方按钮，解锁手机语音播报</p>
+      <p class="bp-ios-note" data-i18n="unlock.iosNote">iOS 若无声请确认未开启侧边静音键并调高媒体音量</p>
+      <button id="unlockBtn" class="btn btn-primary btn-xl" type="button">
+        <span class="btn-ico btn-svg" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 9.5 H7.8 L12.5 5.5 V18.5 L7.8 14.5 H4 Z"/>
+            <path d="M16.2 9 Q18.8 12 16.2 15"/>
+            <path d="M18.8 6.5 Q22.8 12 18.8 17.5"/>
+          </svg>
+        </span>
+        <span id="unlockBtnLabel" data-i18n="unlock.button">登机就绪 · 开启导航语音</span>
+      </button>
+      <button id="usePcAudioBtn" class="btn-link bp-alt-btn" type="button" data-i18n="unlock.usePc">暂用电脑播报进入</button>
+      <p class="bp-hint" data-i18n="unlock.hint">将同时开启屏幕常亮 · 音量由副驾掌控</p>
+      <p class="bp-error hidden" id="unlockError" role="alert"></p>
+    </div>
+  </div>
+
+  <!-- ===================== Displaced overlay ===================== -->
+  <div id="displacedOverlay" class="displaced-overlay hidden" role="alertdialog" aria-modal="true" aria-labelledby="displacedTitle">
+    <div class="displaced-card panel">
+      <div class="displaced-ico" aria-hidden="true">
+        <svg viewBox="0 0 64 64" width="58" height="58" fill="none" stroke="var(--text_secondary)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="19" y="8" width="26" height="48" rx="6" fill="var(--bg_app)"/>
+          <circle cx="32" cy="48" r="2.2" fill="var(--text_secondary)"/>
+          <line x1="27" y1="15" x2="37" y2="15"/>
+          <line x1="11" y1="12" x2="53" y2="52" stroke="var(--signal_crit)" stroke-width="3.5"/>
+        </svg>
+      </div>
+      <h2 id="displacedTitle" data-i18n="displaced.title">已有新设备接管导航</h2>
+      <p data-i18n="displaced.body">请在电脑端重新打开二维码并扫码。</p>
+      <span class="sticker-chip">APBU FIRST OFFICER</span>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

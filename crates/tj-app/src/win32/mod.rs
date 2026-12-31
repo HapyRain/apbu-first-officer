@@ -1,4 +1,5 @@
 pub mod monitor;
+pub mod net_if;
 pub mod overlay;
 
 pub use monitor::{

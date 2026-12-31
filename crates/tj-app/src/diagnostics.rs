@@ -170,7 +170,7 @@ pub fn sanitize_text(input: &str) -> String {
     let out = scrub_keyed_ids(&out);
     let out = scrub_ipv4(&out);
     let out = scrub_ipv6(&out);
-    scrub_bare_hex(&out)
+    scrub_tokens_and_bare_hex(&out)
 }
 
 /// Structured identifier keys (`pid=41572`, `tid=23852`, `base=0x7ff6…`, `chosen_addr=0x…`,
@@ -583,11 +583,29 @@ fn scrub_ipv4(input: &str) -> String {
     }
     out
 }
-fn scrub_bare_hex(input: &str) -> String {
+fn scrub_tokens_and_bare_hex(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
     while i < bytes.len() {
+        // Query-string pairing/session secrets: ?t=<hex> / &t=<hex> / ?s=<hex> / &s=<hex>.
+        if matches!(bytes[i], b'?' | b'&')
+            && matches!(bytes.get(i + 1), Some(b't' | b's'))
+            && bytes.get(i + 2) == Some(&b'=')
+        {
+            let mut j = i + 3;
+            while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            if j > i + 3 {
+                out.push(bytes[i] as char);
+                out.push(bytes[i + 1] as char);
+                out.push_str("=<TOKEN>");
+                i = j;
+                continue;
+            }
+        }
+        // Prefixed hex addresses: 0x... (>= 6 hex digits).
         if bytes[i] == b'0' && matches!(bytes.get(i + 1), Some(b'x' | b'X')) {
             let prev_ok =
                 i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
@@ -602,6 +620,33 @@ fn scrub_bare_hex(input: &str) -> String {
                 out.push_str("<HEX>");
                 i = j;
                 continue;
+            }
+        }
+        // Bare 32- or 64-char hex tokens (pairing token / session key).
+        if bytes[i].is_ascii_hexdigit() {
+            let prev_ok =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if prev_ok {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                    j += 1;
+                }
+                let hex_len = j - i;
+                let next_ok =
+                    j == bytes.len() || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_');
+                if next_ok && matches!(hex_len, 32 | 64) {
+                    let is_exe_sha256 = hex_len == 64
+                        && input[..i]
+                            .strip_suffix("ExeSHA256: ")
+                            .is_some_and(|before| before.is_empty() || before.ends_with('\n'));
+                    if is_exe_sha256 {
+                        out.push_str(&input[i..j]);
+                    } else {
+                        out.push_str("<TOKEN>");
+                    }
+                    i = j;
+                    continue;
+                }
             }
         }
         let ch = input[i..].chars().next().unwrap();
@@ -1129,6 +1174,18 @@ mod tests {
         assert!(out.contains("0: <HEX> at <HEX>"), "{out}");
         assert!(out.contains("0x10"), "{out}");
 
+        let token32 = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let sess64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let urls = format!(
+            "url=http://192.168.1.5:48620/?t={token32}&s=deadbeef bare={token32} sess={sess64}"
+        );
+        let scrubbed = sanitize_text(&urls);
+        assert!(!scrubbed.contains(token32), "32-hex leaked: {scrubbed}");
+        assert!(!scrubbed.contains(sess64), "64-hex leaked: {scrubbed}");
+        assert!(!scrubbed.contains("deadbeef"), "query s leaked: {scrubbed}");
+        assert!(scrubbed.contains("?t=<TOKEN>"), "{scrubbed}");
+        assert!(scrubbed.contains("&s=<TOKEN>"), "{scrubbed}");
+
         let tmp = std::env::temp_dir().join(format!("apbu_diag_unique_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).expect("mkdir");
@@ -1162,5 +1219,59 @@ mod tests {
         let out = scrub_users_dir_segment(r#"path="Users\\Alice\\AppData\\Roaming""#);
         assert!(!out.contains("Alice"), "{out}");
         assert!(out.contains(r"Users\\<USER>"), "{out}");
+    }
+
+    #[test]
+    fn sanitize_text_preserves_exe_sha256_and_scrubs_other_hex_tokens() {
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let other64 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let tok32 = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let input = format!(
+            "Repo: https://example.com\nExeSHA256: {sha}\nfooExeSHA256: {other64}\nExeSHA256: {tok32}\nbare={other64} tok={tok32}\n"
+        );
+        let out = sanitize_text(&input);
+        assert!(out.contains(&format!("ExeSHA256: {sha}")), "ExeSHA256 scrubbed: {out}");
+        assert!(!out.contains(other64), "other 64-hex leaked: {out}");
+        assert!(!out.contains(tok32), "32-hex leaked: {out}");
+        assert!(out.contains("fooExeSHA256: <TOKEN>"), "{out}");
+        assert!(out.contains("ExeSHA256: <TOKEN>"), "{out}");
+        assert!(out.contains("bare=<TOKEN> tok=<TOKEN>"), "{out}");
+
+        // Standalone start-of-string ExeSHA256 is also preserved.
+        assert_eq!(
+            sanitize_text(&format!("ExeSHA256: {sha}")),
+            format!("ExeSHA256: {sha}")
+        );
+
+        let paths = AppPaths::resolve();
+        let vm = UiViewModel {
+            updated_at_ms: 0,
+            attach_status: AttachStatus::Searching,
+            replay: None,
+            role: tj_core::RoleMode::Standby,
+            session: tj_core::SessionMode::Solo,
+            crew_count: 1,
+            phase: tj_core::FlightPhase::Lobby,
+            guidance_tier: tj_core::GuidanceTier::Standard,
+            active_voice_pack: tj_core::VoicePackId::ProNav,
+            muted: false,
+            nav: tj_core::NavViewModel::default(),
+            telemetry: None,
+            checklist: tj_core::ChecklistDots::default(),
+            active_alerts: Vec::new(),
+            caption_pill: None,
+            map: None,
+            standby_p0_wakeup: false,
+            diagnostics: tj_core::EngineDiagnostics::default(),
+        };
+        let audio = AudioStatus::default();
+        let summary = build_env_summary(&paths, "OpenGL test", &[], &vm, &audio);
+        let exe_line = summary
+            .lines()
+            .find(|l| l.starts_with("ExeSHA256: "))
+            .expect("ExeSHA256 line present");
+        let expected_sha = app_exe_sha256();
+        assert_eq!(exe_line, format!("ExeSHA256: {expected_sha}"));
+        assert!(!exe_line.contains("<TOKEN>"), "{exe_line}");
     }
 }

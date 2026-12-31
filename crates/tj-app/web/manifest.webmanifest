@@ -1,0 +1,28 @@
+{
+  "name": "APBU First Officer · Mobile Navigator",
+  "short_name": "APBU Nav",
+  "description": "Second-screen digital twin air navigator companion for ALL PASSENGERS BUCKLE UP.",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#07111F",
+  "theme_color": "#07111F",
+  "lang": "zh-CN",
+  "categories": ["navigation", "games", "utilities"],
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}
