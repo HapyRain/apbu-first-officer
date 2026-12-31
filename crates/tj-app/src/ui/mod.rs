@@ -4,6 +4,8 @@ pub mod hotkey_capture;
 pub mod hud;
 pub mod i18n;
 pub mod icons;
+pub mod lite_hud;
+pub mod mode_chooser;
 pub mod onboarding;
 pub mod settings;
 pub mod theme;
@@ -17,14 +19,24 @@ use eframe::glow::HasContext;
 use egui::{Context, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tj_audio::{AudioStatus, VoiceOutput};
-use tj_core::{AppCommand, AttachStatus, CaptionPill, ClipId, RoleMode, UiViewModel};
+use tj_core::{
+    AppCommand, AttachStatus, CaptionPill, ClipId, NavDisplayMode, RoleMode, UiViewModel,
+};
 
 use crate::config_store::{AppConfigStore, UiNotify, UiWakeSink};
 use crate::diagnostics::{export_diagnostics_zip, reveal_in_explorer};
+use crate::mobile::{MobileConnectionState, MobileServerHandle, MobileUiSnapshot};
 use crate::paths::AppPaths;
 use crate::shell::{ShellAction, ShellCommand, ShellHandle};
 use crate::ui::hotkey_capture::HotkeyCaptureState;
 use crate::ui::hud::{make_toast, render_hud, HudAction, ToastBanner, HUD_CANVAS_H, HUD_CANVAS_W};
+use crate::ui::lite_hud::{
+    render_lite_hud, select_incoming_message, LiteHudAnimState, LiteHudConnection,
+};
+use crate::ui::mode_chooser::{
+    mode_chooser_viewport_id, render_mode_chooser, MobileRuntime, ModeChooserContext,
+    ModeChooserState,
+};
 use crate::ui::onboarding::{render_onboarding, OnboardingOutcome, OnboardingState};
 use crate::ui::settings::{render_settings, SettingsContext, SettingsState};
 use crate::win32::{
@@ -47,6 +59,7 @@ pub struct AppUiWake {
     notify_tx: Sender<UiNotify>,
     settings_open: Arc<AtomicBool>,
     onboarding_open: Arc<AtomicBool>,
+    mode_chooser_open: Arc<AtomicBool>,
     hud_visible_state: Arc<AtomicBool>,
     /// Tracks Win32 Root HWND visibility across async `ShowWindowAsync` wakes so `hide_hud` runs
     /// reliably and restores DWM Independent Flip.
@@ -62,6 +75,7 @@ impl AppUiWake {
         notify_tx: Sender<UiNotify>,
         settings_open: Arc<AtomicBool>,
         onboarding_open: Arc<AtomicBool>,
+        mode_chooser_open: Arc<AtomicBool>,
     ) -> Self {
         Self {
             ctx: Arc::new(RwLock::new(None)),
@@ -69,6 +83,7 @@ impl AppUiWake {
             notify_tx,
             settings_open,
             onboarding_open,
+            mode_chooser_open,
             hud_visible_state: Arc::new(AtomicBool::new(false)),
             hud_hwnd_shown: Arc::new(AtomicBool::new(false)),
             config_dirty: Arc::new(AtomicBool::new(false)),
@@ -94,6 +109,9 @@ impl AppUiWake {
             if self.onboarding_open.load(Ordering::Relaxed) {
                 ctx.request_repaint_of(ViewportId::from_hash_of("tj_onboarding_viewport"));
             }
+            if self.mode_chooser_open.load(Ordering::Relaxed) {
+                ctx.request_repaint_of(mode_chooser_viewport_id());
+            }
         }
     }
 
@@ -114,6 +132,7 @@ impl AppUiWake {
     pub fn should_wake_for_engine(&self) -> bool {
         self.settings_open.load(Ordering::Relaxed)
             || self.onboarding_open.load(Ordering::Relaxed)
+            || self.mode_chooser_open.load(Ordering::Relaxed)
             || self.hud_visible_state.load(Ordering::Relaxed)
     }
 }
@@ -126,15 +145,16 @@ impl UiWakeSink for AppUiWake {
         if is_config && self.config_dirty.swap(true, Ordering::AcqRel) {
             return;
         }
-        let needs_wake = matches!(
-            event,
+        let needs_wake = match event {
             UiNotify::OpenSettings
-                | UiNotify::ResetHudPosition
-                | UiNotify::ToggleDragLock
-                | UiNotify::HudVisibilityChanged { visible: true }
-                | UiNotify::Toast { .. }
-                | UiNotify::ConfigChanged
-        );
+            | UiNotify::OpenModeChooser
+            | UiNotify::ResetHudPosition
+            | UiNotify::ToggleDragLock
+            | UiNotify::HudVisibilityChanged { visible: true }
+            | UiNotify::Toast { .. } => true,
+            UiNotify::MobileStateChanged | UiNotify::ConfigChanged => self.should_wake_for_engine(),
+            _ => false,
+        };
         if self.notify_tx.try_send(event).is_err() && is_config {
             // The coalescing token was claimed but the message was dropped (channel full or UI
             // gone). Release the latch so the next ConfigChanged is not swallowed forever.
@@ -267,13 +287,23 @@ pub struct ApbuFirstOfficerApp {
     // Runtime window states
     settings_id: ViewportId,
     onboarding_id: ViewportId,
+    mode_chooser_id: ViewportId,
     settings_open: Arc<AtomicBool>,
     onboarding_open: Arc<AtomicBool>,
+    mode_chooser_open: Arc<AtomicBool>,
     pending_quit: Arc<AtomicBool>,
     settings_state: Arc<Mutex<SettingsState>>,
     onboarding_state: Arc<Mutex<OnboardingState>>,
+    mode_chooser_state: Arc<Mutex<ModeChooserState>>,
     quit_requested: bool,
     on_shutdown: Option<Box<dyn FnOnce()>>,
+
+    // Mobile navigator runtime state (T6 handle lives in a shutdown-shared slot)
+    server_slot: Arc<Mutex<Option<MobileServerHandle>>>,
+    nav_mode: NavDisplayMode,
+    mobile_connection: MobileConnectionState,
+    last_shell_mobile: Option<(NavDisplayMode, MobileConnectionState)>,
+    lite_hud_anim: LiteHudAnimState,
 
     // HUD animation & visibility state machine
     hud_alpha: f32,
@@ -294,6 +324,57 @@ pub struct ApbuFirstOfficerApp {
     caption_follow: CaptionFollow,
 }
 
+/// Pure HUD visibility decision shared by startup and frame updates.
+///
+/// In `Choosing` mode the full desktop HUD must never leak onto the screen before the user picks
+/// a mode. In `Mobile` mode only the optional dynamic-island lite HUD may show.
+#[allow(clippy::too_many_arguments)]
+fn compute_want_hud(
+    nav_mode: NavDisplayMode,
+    cfg: &tj_core::UserConfig,
+    locked: bool,
+    is_replay: bool,
+    unsupported_banner_active: bool,
+    in_cockpit: bool,
+    standby_p0_wakeup: bool,
+    has_active_toast: bool,
+    standby_grace_elapsed: bool,
+) -> bool {
+    match nav_mode {
+        NavDisplayMode::Choosing => false,
+        NavDisplayMode::Mobile => cfg.mobile.lite_hud_enabled || has_active_toast,
+        NavDisplayMode::Hud => {
+            if !cfg.hud.visible {
+                false
+            } else if !locked
+                || is_replay
+                || !cfg.hud.auto_show_cockpit_only
+                || unsupported_banner_active
+                || in_cockpit
+                || standby_p0_wakeup
+                || has_active_toast
+            {
+                true
+            } else {
+                !standby_grace_elapsed
+            }
+        }
+    }
+}
+
+/// Checks if the HUD window should be shown at startup before any telemetry frame arrives.
+fn compute_initial_want_hud(
+    initial_nav_mode: NavDisplayMode,
+    cfg: &tj_core::UserConfig,
+    is_replay: bool,
+) -> bool {
+    match initial_nav_mode {
+        NavDisplayMode::Choosing => false,
+        NavDisplayMode::Mobile => cfg.mobile.lite_hud_enabled,
+        NavDisplayMode::Hud => cfg.hud.visible && (!cfg.hud.auto_show_cockpit_only || is_replay),
+    }
+}
+
 impl ApbuFirstOfficerApp {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -310,6 +391,8 @@ impl ApbuFirstOfficerApp {
         wake: AppUiWake,
         settings_open: Arc<AtomicBool>,
         onboarding_open: Arc<AtomicBool>,
+        mode_chooser_open: Arc<AtomicBool>,
+        server_slot: Arc<Mutex<Option<MobileServerHandle>>>,
         is_replay: bool,
         on_shutdown: Box<dyn FnOnce()>,
     ) -> Self {
@@ -333,11 +416,38 @@ impl ApbuFirstOfficerApp {
         // Snapshot + revision must come from one lock: T5 (tray/hotkeys) may mutate concurrently
         // during UI init, and a mismatched pair would make `update()` skip refreshing cfg_cache.
         let (cfg, store_rev) = store.snapshot_with_revision();
-        let initial_want_hud = cfg.hud.visible && (!cfg.hud.auto_show_cockpit_only || is_replay);
-        let initial_child_open =
-            settings_open.load(Ordering::Acquire) || onboarding_open.load(Ordering::Acquire);
+        let initial_nav_mode = store.nav_display_mode();
+        let initial_want_hud = compute_initial_want_hud(initial_nav_mode, &cfg, is_replay);
+        let initial_child_open = settings_open.load(Ordering::Acquire)
+            || onboarding_open.load(Ordering::Acquire)
+            || mode_chooser_open.load(Ordering::Acquire);
         let initial_show_hwnd = initial_want_hud || initial_child_open;
         wake.set_hud_visible_state(initial_want_hud);
+
+        let mut initial_mobile_connection = MobileConnectionState::Waiting;
+        let mut initial_toast: Option<ToastBanner> = None;
+        if initial_nav_mode == NavDisplayMode::Mobile {
+            let runtime = MobileRuntime::new(
+                store.clone(),
+                Arc::clone(&audio),
+                Arc::clone(&view_model),
+                paths.themes_dir.clone(),
+                is_replay,
+                Arc::clone(&server_slot),
+            );
+            match runtime.ensure_started() {
+                Ok(snapshot) => initial_mobile_connection = snapshot.connection,
+                Err(err) => {
+                    tracing::error!(%err, "failed to start mobile server at startup");
+                    let message = if cfg.general.language.is_en() {
+                        format!("Failed to start mobile server: {err}")
+                    } else {
+                        format!("启动手机导航服务失败：{err}")
+                    };
+                    initial_toast = Some(make_toast(message));
+                }
+            }
+        }
 
         if let Ok(handle) = cc.window_handle() {
             if let RawWindowHandle::Win32(win32) = handle.as_raw() {
@@ -385,6 +495,9 @@ impl ApbuFirstOfficerApp {
             error_msg: None,
         };
 
+        let mut initial_mode_chooser_state = ModeChooserState::default();
+        initial_mode_chooser_state.reset_for_open(initial_nav_mode);
+
         Self {
             store,
             view_model,
@@ -399,13 +512,21 @@ impl ApbuFirstOfficerApp {
             gl_renderer,
             settings_id: ViewportId::from_hash_of("tj_settings_viewport"),
             onboarding_id: ViewportId::from_hash_of("tj_onboarding_viewport"),
+            mode_chooser_id: mode_chooser_viewport_id(),
             settings_open,
             onboarding_open,
+            mode_chooser_open,
             pending_quit: Arc::new(AtomicBool::new(false)),
             settings_state: Arc::new(Mutex::new(SettingsState::default())),
             onboarding_state: Arc::new(Mutex::new(initial_onboarding)),
+            mode_chooser_state: Arc::new(Mutex::new(initial_mode_chooser_state)),
             quit_requested: false,
             on_shutdown: Some(on_shutdown),
+            server_slot,
+            nav_mode: initial_nav_mode,
+            mobile_connection: initial_mobile_connection,
+            last_shell_mobile: None,
+            lite_hud_anim: LiteHudAnimState::new(),
             hud_alpha: if initial_want_hud { 1.0 } else { 0.0 },
             hud_hwnd_shown: initial_show_hwnd,
             last_frame_at: Instant::now(),
@@ -417,13 +538,93 @@ impl ApbuFirstOfficerApp {
             unsupported_seen_at: None,
             last_applied_scale: cfg.hud.scale,
             last_ppp: cc.egui_ctx.pixels_per_point(),
-            toast: None,
+            toast: initial_toast,
             drag: HudDragState::default(),
             is_replay,
             cfg_rev: store_rev,
             last_lang: cfg.general.language,
             cfg_cache: cfg,
             caption_follow: CaptionFollow::default(),
+        }
+    }
+
+    fn mobile_runtime(&self) -> MobileRuntime {
+        MobileRuntime::new(
+            self.store.clone(),
+            Arc::clone(&self.audio),
+            Arc::clone(&self.view_model),
+            self.paths.themes_dir.clone(),
+            self.is_replay,
+            Arc::clone(&self.server_slot),
+        )
+    }
+
+    fn mobile_snapshot(&self) -> Option<MobileUiSnapshot> {
+        self.server_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|handle| handle.snapshot())
+    }
+
+    /// Reconciles the runtime navigation mode with the mobile server lifecycle and keeps the
+    /// tray status tag (`HUD` / mobile connected / mobile fallback) in sync.
+    fn sync_mobile_state(&mut self, ctx: &Context) {
+        let desired = self.store.nav_display_mode();
+        if desired != self.nav_mode {
+            let entering_mobile = desired == NavDisplayMode::Mobile;
+            let leaving_mobile = self.nav_mode == NavDisplayMode::Mobile && !entering_mobile;
+            if entering_mobile {
+                let runtime = self.mobile_runtime();
+                match runtime.ensure_started() {
+                    Ok(snapshot) => self.mobile_connection = snapshot.connection,
+                    Err(err) => {
+                        tracing::error!(%err, "failed to start mobile server on mode switch");
+                        self.mobile_connection = MobileConnectionState::Waiting;
+                        let is_en = self.cfg_cache.general.language.is_en();
+                        let message = if is_en {
+                            format!("Failed to start mobile server: {err}")
+                        } else {
+                            format!("启动手机导航服务失败：{err}")
+                        };
+                        self.toast = Some(make_toast(message));
+                    }
+                }
+            }
+            if leaving_mobile {
+                self.mobile_runtime().stop();
+                self.mobile_connection = MobileConnectionState::Waiting;
+                self.lite_hud_anim = LiteHudAnimState::new();
+                if let Ok(mut ms) = self.mode_chooser_state.lock() {
+                    ms.reset_for_open(desired);
+                }
+                self.mode_chooser_open.store(false, Ordering::Release);
+            }
+            self.nav_mode = desired;
+            tracing::info!(mode = ?desired, "navigation display mode changed");
+            ctx.request_repaint_of(self.mode_chooser_id);
+        }
+
+        if self.nav_mode == NavDisplayMode::Mobile {
+            let connection = self
+                .mobile_snapshot()
+                .map(|snapshot| snapshot.connection)
+                .unwrap_or(MobileConnectionState::Waiting);
+            if connection != self.mobile_connection {
+                self.mobile_connection = connection;
+                ctx.request_repaint_of(self.mode_chooser_id);
+            }
+        } else if self.mobile_connection != MobileConnectionState::Waiting {
+            self.mobile_connection = MobileConnectionState::Waiting;
+        }
+
+        let tag = (self.nav_mode, self.mobile_connection);
+        if self.last_shell_mobile != Some(tag) {
+            self.last_shell_mobile = Some(tag);
+            self.shell.send_command(ShellCommand::SyncMobileState {
+                mode: self.nav_mode,
+                connection: self.mobile_connection,
+            });
         }
     }
 
@@ -438,12 +639,47 @@ impl ApbuFirstOfficerApp {
                     self.toast = Some(make_toast(message));
                 }
                 UiNotify::OpenSettings => {
-                    self.settings_open.store(true, Ordering::Release);
+                    let already_open = self.settings_open.swap(true, Ordering::AcqRel);
                     if let Some(h) = self.hwnd.get() {
                         show_no_activate(h);
                         self.hud_hwnd_shown = true;
                     }
+                    if already_open {
+                        ctx.send_viewport_cmd_to(self.settings_id, ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd_to(self.settings_id, ViewportCommand::Focus);
+                    }
                     ctx.request_repaint_of(self.settings_id);
+                }
+                UiNotify::OpenModeChooser => {
+                    let already_open = self.mode_chooser_open.load(Ordering::Acquire);
+                    if !already_open {
+                        let mode = self.store.nav_display_mode();
+                        self.mode_chooser_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .reset_for_open(mode);
+                    }
+                    self.mode_chooser_open.store(true, Ordering::Release);
+                    if let Some(h) = self.hwnd.get() {
+                        show_no_activate(h);
+                        self.hud_hwnd_shown = true;
+                    }
+                    if already_open {
+                        ctx.send_viewport_cmd_to(
+                            self.mode_chooser_id,
+                            ViewportCommand::Minimized(false),
+                        );
+                        ctx.send_viewport_cmd_to(self.mode_chooser_id, ViewportCommand::Focus);
+                    }
+                    ctx.request_repaint_of(self.mode_chooser_id);
+                    ctx.request_repaint_of(ViewportId::ROOT);
+                }
+                UiNotify::ModeChanged => {
+                    ctx.request_repaint_of(self.mode_chooser_id);
+                    ctx.request_repaint_of(ViewportId::ROOT);
+                }
+                UiNotify::MobileStateChanged => {
+                    ctx.request_repaint_of(self.mode_chooser_id);
                 }
                 UiNotify::ResetHudPosition => {
                     self.apply_top_center_position();
@@ -555,6 +791,9 @@ impl ApbuFirstOfficerApp {
             return;
         }
         self.quit_requested = true;
+        self.settings_open.store(false, Ordering::Release);
+        self.onboarding_open.store(false, Ordering::Release);
+        self.mode_chooser_open.store(false, Ordering::Release);
         if let Some(shutdown) = self.on_shutdown.take() {
             shutdown();
         }
@@ -620,6 +859,9 @@ impl eframe::App for ApbuFirstOfficerApp {
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if self.quit_requested {
+            return;
+        }
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame_at).as_secs_f32().min(0.1);
         self.last_frame_at = now;
@@ -627,7 +869,13 @@ impl eframe::App for ApbuFirstOfficerApp {
         // Intercept Root close button unless explicit quit requested.
         if ctx.input(|i| i.viewport().close_requested()) && !self.quit_requested {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.store.mutate_config(false, false, |c| c.hud.visible = false);
+            if self.nav_mode == NavDisplayMode::Mobile {
+                self.store
+                    .mutate_config(false, false, |c| c.mobile.lite_hud_enabled = false);
+            } else {
+                self.store
+                    .mutate_config(false, false, |c| c.hud.visible = false);
+            }
         }
 
         self.drain_notifications(ctx);
@@ -646,6 +894,7 @@ impl eframe::App for ApbuFirstOfficerApp {
             self.caption_follow.played_estimate = None;
         }
         self.sync_physical_size_if_needed(ctx, &cfg);
+        self.sync_mobile_state(ctx);
 
         let mut vm = self.view_model.read().unwrap_or_else(|e| e.into_inner()).clone();
         // Keep alert-lamp text aligned with the active UI language during transient T2 lag.
@@ -722,19 +971,28 @@ impl eframe::App for ApbuFirstOfficerApp {
             .is_some_and(|t| now.duration_since(t) >= STANDBY_HIDE_DEBOUNCE);
         let has_active_toast = self.toast.as_ref().is_some_and(|t| now < t.expires_at);
 
-        let want_hud = if !cfg.hud.visible {
-            false
-        } else if !locked
-            || self.is_replay
-            || !cfg.hud.auto_show_cockpit_only
-            || unsupported_banner_active
-            || in_cockpit
-            || vm.standby_p0_wakeup
-            || has_active_toast
-        {
-            true
+        let mobile_mode = self.nav_mode == NavDisplayMode::Mobile;
+        let mobile_lite_enabled = mobile_mode && cfg.mobile.lite_hud_enabled;
+        let want_hud = compute_want_hud(
+            self.nav_mode,
+            &cfg,
+            locked,
+            self.is_replay,
+            unsupported_banner_active,
+            in_cockpit,
+            vm.standby_p0_wakeup,
+            has_active_toast,
+            standby_grace_elapsed,
+        );
+
+        let lite_active = if mobile_lite_enabled {
+            let incoming = select_incoming_message(&vm, cfg.general.language);
+            self.lite_hud_anim.update_with_message(incoming, now)
         } else {
-            !standby_grace_elapsed
+            if mobile_mode {
+                self.lite_hud_anim = LiteHudAnimState::new();
+            }
+            false
         };
 
         if !want_hud && self.drag.is_dragging() {
@@ -759,7 +1017,8 @@ impl eframe::App for ApbuFirstOfficerApp {
         self.sync_click_through(want_hud);
 
         let child_open = self.settings_open.load(Ordering::Acquire)
-            || self.onboarding_open.load(Ordering::Acquire);
+            || self.onboarding_open.load(Ordering::Acquire)
+            || self.mode_chooser_open.load(Ordering::Acquire);
 
         // Render Root HUD (draws transparent empty frame when suppressed while child window is open).
         if self.hud_alpha > 0.005 {
@@ -773,21 +1032,46 @@ impl eframe::App for ApbuFirstOfficerApp {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
-                    let act = render_hud(
-                        ui,
-                        &vm,
-                        &cfg,
-                        self.hud_alpha,
-                        locked,
-                        self.store.is_mic_broadcast_enabled(),
-                        matches!(
-                            audio_status.mic_device_state,
-                            tj_audio::AudioDeviceState::Ready { .. }
-                        ),
-                        self.toast.as_ref(),
-                        ctx.input(|i| i.time),
-                        unsupported_banner_active,
-                    );
+                    let lite_connection = match self.mobile_connection {
+                        MobileConnectionState::Connected => LiteHudConnection::Connected,
+                        MobileConnectionState::Fallback => LiteHudConnection::Fallback,
+                        MobileConnectionState::Waiting => LiteHudConnection::Standby,
+                    };
+                    let now_secs = ctx.input(|i| i.time);
+                    let act = if mobile_mode {
+                        if mobile_lite_enabled || has_active_toast {
+                            render_lite_hud(
+                                ui,
+                                &vm,
+                                &cfg,
+                                &mut self.lite_hud_anim,
+                                lite_connection,
+                                self.hud_alpha,
+                                locked || !mobile_lite_enabled,
+                                self.toast.as_ref(),
+                                now_secs,
+                                now,
+                            )
+                        } else {
+                            HudAction::None
+                        }
+                    } else {
+                        render_hud(
+                            ui,
+                            &vm,
+                            &cfg,
+                            self.hud_alpha,
+                            locked,
+                            self.store.is_mic_broadcast_enabled(),
+                            matches!(
+                                audio_status.mic_device_state,
+                                tj_audio::AudioDeviceState::Ready { .. }
+                            ),
+                            self.toast.as_ref(),
+                            now_secs,
+                            unsupported_banner_active,
+                        )
+                    };
                     match act {
                         HudAction::None => {}
                         HudAction::DragStarted => {
@@ -856,6 +1140,12 @@ impl eframe::App for ApbuFirstOfficerApp {
             let onboarding_flag = Arc::clone(&self.onboarding_open);
             let state_arc = Arc::clone(&self.settings_state);
             let onb_state_arc = Arc::clone(&self.onboarding_state);
+            let mode_chooser_flag = Arc::clone(&self.mode_chooser_open);
+            let mode_chooser_state_arc = Arc::clone(&self.mode_chooser_state);
+            let mode_chooser_id = self.mode_chooser_id;
+            let nav_mode = self.nav_mode;
+            let mobile_connection = self.mobile_connection;
+            let mobile_runtime = self.mobile_runtime();
 
             let settings_title = if cfg.general.language.is_en() {
                 format!("APBU First Officer Settings · v{}", env!("CARGO_PKG_VERSION"))
@@ -888,22 +1178,29 @@ impl eframe::App for ApbuFirstOfficerApp {
                     return;
                 }
                 let mut reopen_onboarding = false;
+                let mut open_mode_chooser = false;
                 let mut st = state_arc.lock().unwrap_or_else(|e| e.into_inner());
-                let mut sc = SettingsContext {
-                    vm: &vm_clone,
-                    audio_status: &audio_status,
-                    audio: audio.as_ref(),
-                    store: &store,
-                    shell: &shell,
-                    engine_tx: &engine_tx,
-                    paths: &paths,
-                    gl_renderer: &gl_renderer,
-                    hotkey_statuses: &hotkey_statuses,
-                    on_reopen_onboarding: &mut reopen_onboarding,
-                    settings_state: &state_arc,
-                    is_replay,
-                };
-                render_settings(child_ctx, &mut st, &mut sc);
+                {
+                    let mut sc = SettingsContext {
+                        vm: &vm_clone,
+                        audio_status: &audio_status,
+                        audio: audio.as_ref(),
+                        store: &store,
+                        shell: &shell,
+                        engine_tx: &engine_tx,
+                        paths: &paths,
+                        gl_renderer: &gl_renderer,
+                        hotkey_statuses: &hotkey_statuses,
+                        on_reopen_onboarding: &mut reopen_onboarding,
+                        settings_state: &state_arc,
+                        is_replay,
+                        nav_mode,
+                        mobile_connection,
+                        on_open_mode_chooser: &mut open_mode_chooser,
+                        mobile_runtime: &mobile_runtime,
+                    };
+                    render_settings(child_ctx, &mut st, &mut sc);
+                }
                 if reopen_onboarding {
                     let mut onb = onb_state_arc.lock().unwrap_or_else(|e| e.into_inner());
                     onb.step = 0;
@@ -915,6 +1212,14 @@ impl eframe::App for ApbuFirstOfficerApp {
                     onboarding_flag.store(true, Ordering::Release);
                     child_ctx.request_repaint_of(ViewportId::ROOT);
                 }
+                if open_mode_chooser {
+                    if let Ok(mut ms) = mode_chooser_state_arc.lock() {
+                        ms.reset_for_open(store.nav_display_mode());
+                    }
+                    mode_chooser_flag.store(true, Ordering::Release);
+                    child_ctx.request_repaint_of(mode_chooser_id);
+                    child_ctx.request_repaint_of(ViewportId::ROOT);
+                }
             });
         }
 
@@ -924,6 +1229,8 @@ impl eframe::App for ApbuFirstOfficerApp {
             let store = self.store.clone();
             let quit_signal = Arc::clone(&self.pending_quit);
             let state_arc = Arc::clone(&self.onboarding_state);
+            let mode_chooser_flag = Arc::clone(&self.mode_chooser_open);
+            let mode_chooser_state_arc = Arc::clone(&self.mode_chooser_state);
 
             let onboarding_title = i18n::tr(
                 cfg.general.language,
@@ -957,6 +1264,13 @@ impl eframe::App for ApbuFirstOfficerApp {
                         OnboardingOutcome::StayOpen => {}
                         OnboardingOutcome::Completed => {
                             open_flag.store(false, Ordering::Release);
+                            let mode = store.nav_display_mode();
+                            if mode == NavDisplayMode::Choosing || mode == NavDisplayMode::Mobile {
+                                if let Ok(mut ms) = mode_chooser_state_arc.lock() {
+                                    ms.reset_for_open(mode);
+                                }
+                                mode_chooser_flag.store(true, Ordering::Release);
+                            }
                             child_ctx.request_repaint_of(ViewportId::ROOT);
                         }
                         OnboardingOutcome::QuitApp => {
@@ -965,6 +1279,43 @@ impl eframe::App for ApbuFirstOfficerApp {
                             child_ctx.request_repaint_of(ViewportId::ROOT);
                         }
                     }
+                },
+            );
+        }
+
+        // Deferred opaque Mode Chooser / QR handshake viewport.
+        if self.mode_chooser_open.load(Ordering::Acquire) {
+            let open_flag = Arc::clone(&self.mode_chooser_open);
+            let state_arc = Arc::clone(&self.mode_chooser_state);
+            let runtime = self.mobile_runtime();
+            let is_replay = self.is_replay;
+            let chooser_title = i18n::tr(
+                cfg.general.language,
+                "APBU First Officer · 选择导航模式",
+                "APBU First Officer · Choose Navigation Mode",
+            );
+            let chooser_builder = ViewportBuilder::default()
+                .with_title(chooser_title)
+                .with_inner_size([860.0, 660.0])
+                .with_min_inner_size([760.0, 560.0])
+                .with_transparent(false)
+                .with_decorations(true)
+                .with_taskbar(true)
+                .with_active(true);
+            ctx.show_viewport_deferred(
+                self.mode_chooser_id,
+                chooser_builder,
+                move |child_ctx, class| {
+                    if matches!(class, ViewportClass::Embedded) {
+                        return;
+                    }
+                    let mc = ModeChooserContext {
+                        runtime: runtime.clone(),
+                        state: Arc::clone(&state_arc),
+                        open: Arc::clone(&open_flag),
+                        is_replay,
+                    };
+                    render_mode_chooser(child_ctx, &mc);
                 },
             );
         }
@@ -986,7 +1337,8 @@ impl eframe::App for ApbuFirstOfficerApp {
                     || vm.telemetry.is_some_and(|t| t.hull_dropping)
                     || self.toast.is_some()
                     || unsupported_banner_active))
-            || (want_hud && !standby_grace_elapsed && !in_cockpit);
+            || (want_hud && !standby_grace_elapsed && !in_cockpit)
+            || lite_active;
 
         if needs_anim {
             ctx.request_repaint_after(Duration::from_millis(33));
@@ -1022,6 +1374,7 @@ mod tests {
             checklist: Default::default(),
             active_alerts: Vec::new(),
             caption_pill: caption,
+            map: None,
             standby_p0_wakeup: false,
             diagnostics: EngineDiagnostics::default(),
         }
@@ -1320,6 +1673,7 @@ mod tests {
             tx,
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
         );
         wake.notify(UiNotify::ConfigChanged);
         wake.notify(UiNotify::ConfigChanged);
@@ -1349,6 +1703,7 @@ mod tests {
             tx,
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
         );
         // Fill the single slot with an unrelated event so the next try_send fails.
         wake.notify(UiNotify::Toast {
@@ -1365,5 +1720,72 @@ mod tests {
         // future ConfigChanged would be swallowed forever.
         wake.notify(UiNotify::ConfigChanged);
         assert!(matches!(rx.try_recv(), Ok(UiNotify::ConfigChanged)));
+    }
+
+    #[test]
+    fn choosing_mode_never_shows_hud_before_selection() {
+        let mut cfg = tj_core::UserConfig::default();
+        cfg.hud.visible = true;
+        cfg.hud.auto_show_cockpit_only = false;
+        cfg.mobile.lite_hud_enabled = true;
+
+        assert!(!compute_initial_want_hud(NavDisplayMode::Choosing, &cfg, false));
+        assert!(!compute_initial_want_hud(NavDisplayMode::Choosing, &cfg, true));
+        assert!(!compute_want_hud(
+            NavDisplayMode::Choosing,
+            &cfg,
+            false,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+        ));
+        assert!(compute_want_hud(
+            NavDisplayMode::Hud,
+            &cfg,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+        ));
+        assert!(compute_want_hud(
+            NavDisplayMode::Mobile,
+            &cfg,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+        ));
+        cfg.mobile.lite_hud_enabled = false;
+        assert!(!compute_want_hud(
+            NavDisplayMode::Mobile,
+            &cfg,
+            true,
+            false,
+            false,
+            true,
+            true,
+            false,
+            false,
+        ));
+        assert!(compute_want_hud(
+            NavDisplayMode::Mobile,
+            &cfg,
+            true,
+            false,
+            false,
+            true,
+            true,
+            true,
+            false,
+        ));
     }
 }

@@ -1,18 +1,20 @@
 use std::cell::{Cell, RefCell};
 
 use tj_core::{
-    AttachStatus, FlightPhase, GuidanceTier, RoleMode, SessionMode, UiLanguage, UserConfig,
-    VoicePackId,
+    AttachStatus, FlightPhase, GuidanceTier, NavDisplayMode, RoleMode, SessionMode, UiLanguage,
+    UserConfig, VoicePackId,
 };
 use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-use crate::ui::i18n::{phase_label, role_label, tr};
+use crate::mobile::MobileConnectionState;
+use crate::ui::i18n::{nav_status_tag, phase_label, role_label, tr};
 
 /// Actions emitted when the user clicks a tray menu item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     OpenSettings,
+    OpenModeChooser,
     ToggleHudVisible,
     ToggleDragLock,
     ResetHudPosition,
@@ -28,10 +30,14 @@ pub enum TrayAction {
 pub struct TrayController {
     tray: TrayIcon,
     lang: Cell<UiLanguage>,
+    nav_mode: Cell<NavDisplayMode>,
+    mobile_connection: Cell<MobileConnectionState>,
     last_status: RefCell<(AttachStatus, RoleMode, SessionMode, u8, FlightPhase, bool)>,
     status_item: MenuItem,
     open_settings_item: MenuItem,
     open_settings_id: MenuId,
+    open_mode_chooser_item: MenuItem,
+    open_mode_chooser_id: MenuId,
     show_hud_item: CheckMenuItem,
     unlock_drag_item: CheckMenuItem,
     reset_hud_item: MenuItem,
@@ -52,12 +58,26 @@ pub struct TrayController {
 }
 
 impl TrayController {
-    pub fn build(initial_cfg: &UserConfig, hud_locked: bool) -> Result<Self, String> {
+    pub fn build(
+        initial_cfg: &UserConfig,
+        hud_locked: bool,
+        nav_mode: NavDisplayMode,
+        mobile_connection: MobileConnectionState,
+    ) -> Result<Self, String> {
         let lang = initial_cfg.general.language;
         let menu = Menu::new();
 
         let status_item = MenuItem::new(tr(lang, "状态：等待游戏", "Status: Waiting for game"), false, None);
         let open_settings_item = MenuItem::new(tr(lang, "打开设置...", "Open Settings..."), true, None);
+        let open_mode_chooser_item = MenuItem::new(
+            tr(
+                lang,
+                "切换导航模式 / 查看手机二维码…",
+                "Switch Mode / View Phone QR…",
+            ),
+            true,
+            None,
+        );
         let show_hud_item = CheckMenuItem::new(tr(lang, "显示悬浮条", "Show HUD"), true, initial_cfg.hud.visible, None);
         let unlock_drag_item = CheckMenuItem::new(tr(lang, "解锁悬浮条拖动", "Unlock HUD Drag"), true, !hud_locked, None);
         let reset_hud_item = MenuItem::new(tr(lang, "重置悬浮条位置", "Reset HUD Position"), true, None);
@@ -120,6 +140,7 @@ impl TrayController {
             &status_item,
             &sep1,
             &open_settings_item,
+            &open_mode_chooser_item,
             &show_hud_item,
             &unlock_drag_item,
             &reset_hud_item,
@@ -145,9 +166,11 @@ impl TrayController {
             .build()
             .map_err(|e| format!("TrayIconBuilder failed: {e}"))?;
 
-        Ok(Self {
+        let controller = Self {
             tray,
             lang: Cell::new(lang),
+            nav_mode: Cell::new(nav_mode),
+            mobile_connection: Cell::new(mobile_connection),
             last_status: RefCell::new((
                 AttachStatus::Searching,
                 RoleMode::Standby,
@@ -159,6 +182,8 @@ impl TrayController {
             status_item,
             open_settings_id: open_settings_item.id().clone(),
             open_settings_item,
+            open_mode_chooser_id: open_mode_chooser_item.id().clone(),
+            open_mode_chooser_item,
             show_hud_item,
             unlock_drag_item,
             reset_hud_id: reset_hud_item.id().clone(),
@@ -176,13 +201,24 @@ impl TrayController {
             export_diag_item,
             quit_id: quit_item.id().clone(),
             quit_item,
-        })
+        };
+        controller.sync_status(
+            &AttachStatus::Searching,
+            RoleMode::Standby,
+            SessionMode::Solo,
+            1,
+            FlightPhase::Lobby,
+            initial_cfg.audio.muted,
+        );
+        Ok(controller)
     }
 
     pub fn map_menu_id(&self, id: &MenuId) -> Option<TrayAction> {
         let lang = self.lang.get();
         if *id == self.open_settings_id {
             Some(TrayAction::OpenSettings)
+        } else if *id == self.open_mode_chooser_id {
+            Some(TrayAction::OpenModeChooser)
         } else if id == self.show_hud_item.id() {
             Some(TrayAction::ToggleHudVisible)
         } else if id == self.unlock_drag_item.id() {
@@ -227,6 +263,11 @@ impl TrayController {
             self.lang.set(lang);
             self.open_settings_item
                 .set_text(tr(lang, "打开设置...", "Open Settings..."));
+            self.open_mode_chooser_item.set_text(tr(
+                lang,
+                "切换导航模式 / 查看手机二维码…",
+                "Switch Mode / View Phone QR…",
+            ));
             self.show_hud_item
                 .set_text(tr(lang, "显示悬浮条", "Show HUD"));
             self.unlock_drag_item
@@ -257,7 +298,17 @@ impl TrayController {
                 .set_text(tr(lang, "退出 APBU First Officer", "Quit APBU First Officer"));
         }
 
-        self.show_hud_item.set_checked(cfg.hud.visible);
+        let is_mobile = self.nav_mode.get() == NavDisplayMode::Mobile;
+        self.show_hud_item.set_text(if is_mobile {
+            tr(lang, "显示灵动岛简易 HUD", "Show Lite Island HUD")
+        } else {
+            tr(lang, "显示悬浮条", "Show HUD")
+        });
+        self.show_hud_item.set_checked(if is_mobile {
+            cfg.mobile.lite_hud_enabled
+        } else {
+            cfg.hud.visible
+        });
         self.unlock_drag_item.set_checked(!hud_locked);
         self.pack_pro_item.set_checked(if lang.is_en() {
             cfg.audio.voice_pack == VoicePackId::ProNavEn
@@ -280,6 +331,46 @@ impl TrayController {
                 self.last_status.borrow().clone();
             self.sync_status(&attach, role, session, crew_count, phase, muted);
         }
+    }
+
+    /// Updates the tray mode tag (`HUD` / mobile connected / mobile fallback) and refreshes the
+    /// status line/tooltip immediately when either value changes.
+    pub fn sync_mobile_state(
+        &self,
+        mode: NavDisplayMode,
+        connection: MobileConnectionState,
+        lite_hud_enabled: bool,
+        hud_visible: bool,
+    ) {
+        let lang = self.lang.get();
+        let is_mobile = mode == NavDisplayMode::Mobile;
+        self.show_hud_item.set_checked(if is_mobile {
+            lite_hud_enabled
+        } else {
+            hud_visible
+        });
+        if self.nav_mode.get() == mode && self.mobile_connection.get() == connection {
+            return;
+        }
+        self.nav_mode.set(mode);
+        self.mobile_connection.set(connection);
+        self.show_hud_item.set_text(if is_mobile {
+            tr(lang, "显示灵动岛简易 HUD", "Show Lite Island HUD")
+        } else {
+            tr(lang, "显示悬浮条", "Show HUD")
+        });
+        let snapshot = {
+            let status = self.last_status.borrow();
+            status.clone()
+        };
+        self.sync_status(
+            &snapshot.0,
+            snapshot.1,
+            snapshot.2,
+            snapshot.3,
+            snapshot.4,
+            snapshot.5,
+        );
     }
 
     pub fn sync_status(
@@ -375,6 +466,18 @@ impl TrayController {
             ),
         };
 
+        let mode_tag = nav_status_tag(self.nav_mode.get(), self.mobile_connection.get(), lang);
+        let menu_line = if let Some(rest) = menu_line.strip_prefix("状态：") {
+            format!("状态：{mode_tag} · {rest}")
+        } else if let Some(rest) = menu_line.strip_prefix("Status: ") {
+            format!("Status: {mode_tag} · {rest}")
+        } else {
+            format!("{mode_tag} · {menu_line}")
+        };
+        let tooltip = match tooltip.strip_prefix("APBU First Officer · ") {
+            Some(rest) => format!("APBU First Officer · {mode_tag} · {rest}"),
+            None => format!("{mode_tag} · {tooltip}"),
+        };
         let truncated_tip: String = tooltip.chars().take(62).collect();
         self.status_item.set_text(menu_line);
         let _ = self.tray.set_tooltip(Some(truncated_tip));

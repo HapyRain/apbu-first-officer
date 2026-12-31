@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tj_audio::{AudioCommand, VoiceOutput};
 use tj_core::{
-    AppCommand, ClipId, GuidanceTier, HudAnchor, UserConfig, VoicePackId,
+    AppCommand, ClipId, GuidanceTier, HudAnchor, NavDisplayMode, UserConfig, VoicePackId,
 };
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -24,6 +24,9 @@ pub enum UiNotify {
     ConfigChanged,
     Toast { message: String },
     OpenSettings,
+    OpenModeChooser,
+    ModeChanged,
+    MobileStateChanged,
     ResetHudPosition,
     ToggleDragLock,
     HudVisibilityChanged { visible: bool },
@@ -92,6 +95,7 @@ struct StoreInner {
     ui_sink: Mutex<Option<Arc<dyn UiWakeSink>>>,
     hud_locked: AtomicBool,
     mic_broadcast_enabled: AtomicBool,
+    nav_display_mode: Mutex<NavDisplayMode>,
     audition_cursor: Mutex<[usize; 3]>,
     persist_enabled: bool,
 }
@@ -144,6 +148,7 @@ impl AppConfigStore {
                 ui_sink: Mutex::new(None),
                 hud_locked: AtomicBool::new(true), // ALWAYS boot click-through locked.
                 mic_broadcast_enabled: AtomicBool::new(false), // ALWAYS boot OFF to prevent open-mic leaks.
+                nav_display_mode: Mutex::new(NavDisplayMode::Choosing),
                 audition_cursor: Mutex::new([0; 3]),
                 persist_enabled,
             }),
@@ -202,6 +207,49 @@ impl AppConfigStore {
 
     pub fn is_hud_locked(&self) -> bool {
         self.inner.hud_locked.load(Ordering::Relaxed)
+    }
+
+    /// Runtime-only navigation display mode (not persisted in `config.toml`; defaults to
+    /// [`NavDisplayMode::Choosing`] each launch).
+    pub fn nav_display_mode(&self) -> NavDisplayMode {
+        *self
+            .inner
+            .nav_display_mode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Switches the runtime navigation display mode and wakes `T4`/`T5` consumers.
+    ///
+    /// Deliberately does not touch `config.toml`: `UserConfig` has no persisted mode field and
+    /// `--replay` must stay side-effect free.
+    pub fn set_nav_display_mode(&self, mode: NavDisplayMode) {
+        let changed = {
+            let mut guard = self
+                .inner
+                .nav_display_mode
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *guard == mode {
+                false
+            } else {
+                *guard = mode;
+                true
+            }
+        };
+        if changed {
+            self.notify_ui(UiNotify::ModeChanged);
+        }
+    }
+
+    /// Explicit user choice of the desktop HUD mode: guarantees the full HUD is visible again
+    /// (persisting `hud.visible = true` through the normal single-writer path) and switches the
+    /// runtime mode to [`NavDisplayMode::Hud`].
+    pub fn enter_hud_mode(&self) {
+        if !self.snapshot().hud.visible {
+            self.mutate_config(false, false, |c| c.hud.visible = true);
+        }
+        self.set_nav_display_mode(NavDisplayMode::Hud);
     }
 
     pub fn is_mic_broadcast_enabled(&self) -> bool {
@@ -466,6 +514,22 @@ impl AppConfigStore {
     }
 
     pub fn toggle_hud_visible(&self) {
+        if self.nav_display_mode() == NavDisplayMode::Mobile {
+            let next = self.mutate_config(false, false, |c| {
+                c.mobile.lite_hud_enabled = !c.mobile.lite_hud_enabled;
+            });
+            if next.mobile.lite_hud_enabled {
+                self.notify_ui(UiNotify::Toast {
+                    message: if next.general.language.is_en() {
+                        "Lite island HUD shown"
+                    } else {
+                        "灵动岛简易 HUD 已显示"
+                    }
+                    .to_string(),
+                });
+            }
+            return;
+        }
         let next = self.mutate_config(false, false, |c| {
             c.hud.visible = !c.hud.visible;
         });
@@ -1077,6 +1141,29 @@ mod tests {
         assert_eq!(rev, 400);
         assert!((cfg.audio.volume - 0.4).abs() < 1e-6);
         store.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nav_display_mode_is_runtime_only_and_defaults_to_choosing() {
+        let dir = temp_dir("nav_mode");
+        let path = dir.join("config.toml");
+        let (engine_tx, _engine_rx) = crossbeam_channel::bounded::<AppCommand>(8);
+        let store = AppConfigStore::new(
+            path.clone(),
+            UserConfig::default(),
+            engine_tx,
+            Arc::new(tj_audio::NullVoiceOutput),
+            true,
+        );
+        assert_eq!(store.nav_display_mode(), NavDisplayMode::Choosing);
+        store.set_nav_display_mode(NavDisplayMode::Mobile);
+        assert_eq!(store.nav_display_mode(), NavDisplayMode::Mobile);
+        store.set_nav_display_mode(NavDisplayMode::Hud);
+        assert_eq!(store.nav_display_mode(), NavDisplayMode::Hud);
+        // Runtime mode switches must not persist anything to config.toml.
+        store.shutdown();
+        assert!(!path.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

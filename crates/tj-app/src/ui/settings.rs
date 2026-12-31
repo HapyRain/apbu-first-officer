@@ -11,12 +11,13 @@ use tj_audio::{
 };
 use tj_core::{
     AlertIconKind, AppCommand, AttachStatus, CaptionPill, ChecklistDotStatus, ChecklistDots,
-    ClipId, EngineDiagnostics, FlightPhase, GuidanceTier, HudAnchor, NavViewModel, OffRouteSeverity,
-    Priority, ReplayCommand, RoleMode, SessionMode, TelemetryStrip, TurnDirection, UiLanguage,
-    UiTheme, UiViewModel, UserConfig, VoicePackId,
+    ClipId, EngineDiagnostics, FlightPhase, GuidanceTier, HudAnchor, NavDisplayMode, NavViewModel,
+    OffRouteSeverity, Priority, ReplayCommand, RoleMode, SessionMode, TelemetryStrip,
+    TurnDirection, UiLanguage, UiTheme, UiViewModel, UserConfig, VoicePackId,
 };
 
 use crate::config_store::{AppConfigStore, UiNotify};
+use crate::mobile::MobileConnectionState;
 use crate::diagnostics::{
     app_exe_sha256, build_env_summary, export_diagnostics_zip, open_folder, reveal_in_explorer,
     APP_AUTHOR, APP_AUTHOR_URL, APP_EXE_NAME, APP_ID, APP_LICENSE, APP_NAME, APP_REPO_URL,
@@ -34,7 +35,10 @@ use crate::ui::controls::{
 use crate::ui::fonts::bold_family;
 use crate::ui::hotkey_capture::{poll_capture_event_lang, CaptureOutcome, HotkeyCaptureState};
 use crate::ui::hud::{render_hud, HudAction, HUD_CANVAS_H, HUD_CANVAS_W};
-use crate::ui::i18n::{access_denied_guidance, pack_label, phase_label, tier_label, tr};
+use crate::ui::i18n::{
+    access_denied_guidance, mobile_connection_label, nav_mode_label, pack_label, phase_label,
+    tier_label, tr,
+};
 use crate::ui::icons::{draw_app_logo, draw_nav_icon, NavIconKind};
 use crate::ui::theme::{apply_settings_visuals, color_with_alpha, palette};
 use crate::win32::enumerate_monitors;
@@ -78,6 +82,10 @@ pub struct SettingsContext<'a> {
     /// tasks so they can replace inline feedback (`status_feedback`) when they finish.
     pub settings_state: &'a Arc<Mutex<SettingsState>>,
     pub is_replay: bool,
+    pub nav_mode: NavDisplayMode,
+    pub mobile_connection: MobileConnectionState,
+    pub on_open_mode_chooser: &'a mut bool,
+    pub mobile_runtime: &'a crate::ui::mode_chooser::MobileRuntime,
 }
 
 pub fn render_settings(ctx: &egui::Context, state: &mut SettingsState, sc: &mut SettingsContext<'_>) {
@@ -780,6 +788,11 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
         }
     });
 
+    ui.add_space(14.0);
+    hairline(ui);
+    ui.add_space(12.0);
+    render_mobile_status_section(ui, state, sc, lang);
+
     ui.add_space(8.0);
     // Quiet single-line helpful hint + subtle link to About troubleshooting
     ui.horizontal_wrapped(|ui| {
@@ -803,6 +816,148 @@ fn render_tab_connection(ui: &mut Ui, state: &mut SettingsState, sc: &mut Settin
     });
 
     feedback_inline(ui, state.status_feedback.as_deref());
+}
+
+fn render_mobile_status_section(
+    ui: &mut Ui,
+    state: &mut SettingsState,
+    sc: &mut SettingsContext<'_>,
+    lang: UiLanguage,
+) {
+    section_heading(
+        ui,
+        tr(lang, "手机航空导航仪", "Mobile Navigator"),
+        Some(nav_mode_label(sc.nav_mode, lang)),
+    );
+    Frame::new()
+        .fill(palette().surface)
+        .stroke(Stroke::new(1.0_f32, palette().hairline))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(12.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr(lang, "当前导航模式", "Current Mode"))
+                        .size(12.5)
+                        .color(palette().text_tertiary),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(nav_mode_label(sc.nav_mode, lang))
+                        .size(13.0)
+                        .color(palette().text_primary),
+                );
+            });
+            if sc.nav_mode == NavDisplayMode::Mobile {
+                ui.add_space(4.0);
+                let (color, detail) = match sc.mobile_connection {
+                    MobileConnectionState::Waiting => (
+                        palette().signal_warn,
+                        tr(lang, "等待手机扫码连接", "Waiting for phone to pair"),
+                    ),
+                    MobileConnectionState::Connected => (
+                        palette().signal_ok,
+                        tr(lang, "手机已连接并接管导航", "Phone connected and navigating"),
+                    ),
+                    MobileConnectionState::Fallback => (
+                        palette().signal_warn,
+                        tr(
+                            lang,
+                            "心跳超时，已临时切回电脑播报",
+                            "Heartbeat lost — audio temporarily on PC",
+                        ),
+                    ),
+                };
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 3.5, color);
+                    ui.label(
+                        RichText::new(mobile_connection_label(sc.mobile_connection, lang))
+                            .size(12.5)
+                            .color(palette().text_primary),
+                    );
+                    ui.label(
+                        RichText::new(detail)
+                            .size(11.5)
+                            .color(palette().text_tertiary),
+                    );
+                });
+            }
+            if sc.nav_mode == NavDisplayMode::Mobile {
+                ui.add_space(6.0);
+                let mut lite_hud = sc.store.snapshot().mobile.lite_hud_enabled;
+                if toggle_row(
+                    ui,
+                    "mobile_lite_hud_toggle",
+                    tr(lang, "灵动岛简易 HUD", "Lite Dynamic-Island HUD"),
+                    tr(
+                        lang,
+                        "手机模式下在桌面顶部保留极简状态胶囊，告警与转弯时自动展开",
+                        "Shows a compact capsule atop the desktop in Mobile mode that expands for alerts and turns",
+                    ),
+                    None,
+                    &mut lite_hud,
+                    true,
+                ) {
+                    sc.store.mutate_config(false, false, |c| {
+                        c.mobile.lite_hud_enabled = lite_hud;
+                    });
+                }
+            }
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                let chooser_btn = if sc.nav_mode == NavDisplayMode::Mobile {
+                    tr(lang, "查看二维码", "View QR Code")
+                } else {
+                    tr(lang, "切换导航模式…", "Switch Mode…")
+                };
+                if accent_button(ui, chooser_btn, vec2(128.0, 32.0)) {
+                    *sc.on_open_mode_chooser = true;
+                }
+                if ghost_button(ui, tr(lang, "切回 HUD", "Switch to HUD"), vec2(108.0, 32.0)) {
+                    if sc.nav_mode != NavDisplayMode::Hud {
+                        sc.store.enter_hud_mode();
+                        state.status_feedback = Some(
+                            tr(
+                                lang,
+                                "已切回桌面 HUD 模式，手机导航服务已停止",
+                                "Switched back to desktop HUD; mobile server stopped",
+                            )
+                            .to_string(),
+                        );
+                    } else {
+                        state.status_feedback = Some(
+                            tr(
+                                lang,
+                                "当前已是桌面 HUD 模式",
+                                "Already in desktop HUD mode",
+                            )
+                            .to_string(),
+                        );
+                    }
+                }
+                if ghost_button(
+                    ui,
+                    tr(lang, "打开 themes 文件夹", "Open Themes Folder"),
+                    vec2(156.0, 32.0),
+                ) {
+                    open_folder(&sc.paths.themes_dir);
+                }
+                if ghost_button(
+                    ui,
+                    tr(lang, "刷新主题", "Refresh Themes"),
+                    vec2(104.0, 32.0),
+                ) {
+                    let msg = if sc.mobile_runtime.refresh_themes() {
+                        tr(lang, "已刷新外置主题并推送到手机", "Themes reloaded & pushed to phone")
+                    } else {
+                        tr(lang, "手机服务未启动，将在下次启动时加载主题", "Mobile server stopped; themes load next start")
+                    };
+                    state.status_feedback = Some(msg.to_string());
+                }
+            });
+        });
 }
 
 fn render_diagnostics_drawer_body(
@@ -2332,8 +2487,8 @@ fn render_tab_hotkeys(ui: &mut Ui, state: &mut SettingsState, sc: &mut SettingsC
         tr(lang, "启动时自动打开设置窗口", "Open Settings on Launch"),
         tr(
             lang,
-            "关闭后每次启动直接静默驻留托盘",
-            "When off, starts quietly in the system tray",
+            "使用 --mode 参数跳过启动模式选择时生效；关闭后直接驻留托盘",
+            "Applies when skipping the startup mode chooser via --mode; when off, stays in the tray",
         ),
         None,
         &mut open_settings,
@@ -2658,6 +2813,12 @@ fn build_preview_vm(cfg: &UserConfig) -> UiViewModel {
             endurance_sec: Some(420),
             pax_seated: Some(12),
             pax_unbuckled: Some(0),
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+            ap_heading: None,
+            ap_altitude: None,
+            ice_l: 0.0,
+            ice_r: 0.0,
         }),
         checklist: ChecklistDots {
             doors: ChecklistDotStatus::Ok,
@@ -2676,6 +2837,7 @@ fn build_preview_vm(cfg: &UserConfig) -> UiViewModel {
             shown_at_ms: 0,
             expires_at_ms: u64::MAX,
         }),
+        map: None,
         standby_p0_wakeup: false,
         diagnostics: EngineDiagnostics::default(),
     }

@@ -3,6 +3,7 @@
 mod cli;
 mod config_store;
 mod diagnostics;
+mod mobile;
 mod paths;
 mod shell;
 mod startup;
@@ -10,7 +11,7 @@ mod ui;
 mod win32;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -19,16 +20,18 @@ use crossbeam_channel::{after, bounded, never, Receiver, Sender};
 use tj_audio::{AudioCommand, NullVoiceOutput, RodioVoiceOutput, VoiceOutput};
 use tj_core::{
     AppCommand, AttachStatus, ChecklistDots, CopilotEngine, EngineDiagnostics, FlightPhase,
-    NavViewModel, ReplayController, ReplaySpeed, RoleMode, SessionMode, SnapLogReplaySource,
-    SnapshotSource, SourceEvent, UiViewModel,
+    NavDisplayMode, NavViewModel, ReplayController, ReplaySpeed, RoleMode, SessionMode,
+    SnapLogReplaySource, SnapshotSource, SourceEvent, UiViewModel,
 };
 
 use crate::cli::{attach_parent_console_if_cli, CliArgs};
 use crate::config_store::{
     apply_engine_config, AppConfigStore, LatestEngineConfig,
 };
+use crate::mobile::MobileServerHandle;
 use crate::paths::AppPaths;
 use crate::shell::{ShellAction, ShellCommand, ShellHandle, SingleInstanceGuard};
+use crate::ui::mode_chooser::plan_startup;
 use crate::ui::{make_ui_notify_channel, AppUiWake, ApbuFirstOfficerApp};
 use crate::win32::{show_error_message_box, HudHwnd};
 
@@ -49,6 +52,7 @@ fn initial_view_model(cfg: &tj_core::UserConfig) -> UiViewModel {
         checklist: ChecklistDots::default(),
         active_alerts: Vec::new(),
         caption_pill: None,
+        map: None,
         standby_p0_wakeup: false,
         diagnostics: EngineDiagnostics::default(),
     }
@@ -139,19 +143,27 @@ fn main() {
     }
     let engine_cfg_slot = store.engine_config_slot();
 
+    // Startup window/mode plan: first-run onboarding, mode chooser, or direct --mode entry.
+    let startup_plan = plan_startup(
+        is_replay,
+        args.silent,
+        initial_cfg.onboarding_completed,
+        initial_cfg.general.open_settings_on_start,
+        args.mode.map(NavDisplayMode::from),
+    );
+    store.set_nav_display_mode(startup_plan.initial_mode);
+
     // 7. Shared UI wake state.
-    let settings_open = Arc::new(AtomicBool::new(
-        !is_replay && !args.silent && initial_cfg.onboarding_completed && initial_cfg.general.open_settings_on_start,
-    ));
-    let onboarding_open = Arc::new(AtomicBool::new(
-        !is_replay && !args.silent && !initial_cfg.onboarding_completed,
-    ));
+    let settings_open = Arc::new(AtomicBool::new(startup_plan.open_settings));
+    let onboarding_open = Arc::new(AtomicBool::new(startup_plan.open_onboarding));
+    let mode_chooser_open = Arc::new(AtomicBool::new(startup_plan.open_mode_chooser));
     let hwnd = Arc::new(HudHwnd::new());
     let wake = AppUiWake::new(
         Arc::clone(&hwnd),
         notify_tx,
         Arc::clone(&settings_open),
         Arc::clone(&onboarding_open),
+        Arc::clone(&mode_chooser_open),
     );
     store.attach_ui_sink(Arc::new(wake.clone()));
 
@@ -223,12 +235,17 @@ fn main() {
         })
         .expect("failed to spawn T2 engine thread");
 
+    // Shared mobile LAN server slot (T6): started/stopped by the T4 UI mode machine and
+    // shut down explicitly between T5 shell and the config store in `run_graceful_shutdown`.
+    let mobile_server_slot: Arc<Mutex<Option<MobileServerHandle>>> = Arc::new(Mutex::new(None));
+
     // Shared shutdown closure invoked strictly in order per cross_audit.md §4.5.
     let shutdown_handles = Arc::new(std::sync::Mutex::new(Some((
         t1_handle,
         t2_handle,
         store.clone(),
         shell.clone(),
+        Arc::clone(&mobile_server_slot),
         Arc::clone(&audio),
         engine_cmd_tx.clone(),
         Arc::clone(&stop_flag),
@@ -276,6 +293,8 @@ fn main() {
                 wake,
                 settings_open,
                 onboarding_open,
+                mode_chooser_open,
+                mobile_server_slot,
                 is_replay,
                 on_shutdown,
             )))
@@ -600,6 +619,7 @@ fn run_graceful_shutdown(
                 JoinHandle<()>,
                 AppConfigStore,
                 ShellHandle,
+                Arc<Mutex<Option<MobileServerHandle>>>,
                 Arc<dyn VoiceOutput>,
                 Sender<AppCommand>,
                 Arc<AtomicBool>,
@@ -608,21 +628,30 @@ fn run_graceful_shutdown(
     >,
 ) {
     let taken = holder.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let Some((t1, t2, store, shell, audio, engine_tx, stop_flag)) = taken else {
+    let Some((t1, t2, store, shell, mobile_server, audio, engine_tx, stop_flag)) = taken else {
         return;
     };
-    tracing::info!("beginning graceful 5-thread shutdown");
+    tracing::info!("beginning graceful 6-thread shutdown");
 
     // 1. Signal stop_flag (< 25ms unblock of T1).
     stop_flag.store(true, Ordering::SeqCst);
     // 2. Post WM_QUIT to T5 & join BEFORE stopping config saver so T5 cannot mutate after shutdown.
     shell.shutdown();
-    // 3. Flush pending config writes atomically & stop saver thread.
+    // 3. T6: Stop mobile LAN server (release port, clear remote audio sink & local suppression)
+    //    while T3 is still alive to receive the audio commands.
+    if let Some(handle) = mobile_server
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        handle.shutdown();
+    }
+    // 4. Flush pending config writes atomically & stop saver thread.
     store.shutdown();
-    // 4. Send Shutdown to T2 & T3 (WASAPI COM cleanup).
+    // 5. Send Shutdown to T2 & T3 (WASAPI COM cleanup).
     let _ = engine_tx.try_send(AppCommand::Shutdown);
     audio.shutdown();
-    // 5. Join T1 & T2 cleanly.
+    // 6. Join T1 & T2 cleanly.
     let _ = t1.join();
     let _ = t2.join();
     tracing::info!("graceful shutdown complete");

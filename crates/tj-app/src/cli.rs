@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
-use tj_core::ReplayRoleOverride;
+use tj_core::{NavDisplayMode, ReplayRoleOverride};
 
 /// Command-line arguments for APBU First Officer.
 #[derive(Parser, Debug, Clone)]
@@ -38,6 +38,26 @@ pub struct CliArgs {
     /// 重置悬浮条至主屏顶部居中并锁定穿透（异常恢复逃生口）
     #[arg(long)]
     pub reset_hud: bool,
+
+    /// 启动时直接进入的导航显示模式（hud=桌面 HUD，mobile=手机航空导航仪；省略时弹出模式选择窗）
+    #[arg(long, value_enum)]
+    pub mode: Option<LaunchModeArg>,
+}
+
+/// Launch-time navigation display mode shortcut (`--mode hud|mobile`).
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchModeArg {
+    Hud,
+    Mobile,
+}
+
+impl From<LaunchModeArg> for NavDisplayMode {
+    fn from(arg: LaunchModeArg) -> Self {
+        match arg {
+            LaunchModeArg::Hud => NavDisplayMode::Hud,
+            LaunchModeArg::Mobile => NavDisplayMode::Mobile,
+        }
+    }
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,5 +107,61 @@ pub fn attach_parent_console_if_cli() {
         let _ = windows::Win32::System::Console::AttachConsole(
             windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn parses_mode_hud_and_mobile() {
+        let hud = CliArgs::try_parse_from(["apbu-first-officer", "--mode", "hud"]).unwrap();
+        assert_eq!(hud.mode, Some(LaunchModeArg::Hud));
+        assert_eq!(NavDisplayMode::from(hud.mode.unwrap()), NavDisplayMode::Hud);
+
+        let mobile = CliArgs::try_parse_from(["apbu-first-officer", "--mode", "mobile"]).unwrap();
+        assert_eq!(mobile.mode, Some(LaunchModeArg::Mobile));
+        assert_eq!(
+            NavDisplayMode::from(mobile.mode.unwrap()),
+            NavDisplayMode::Mobile
+        );
+    }
+
+    #[test]
+    fn mode_is_optional_and_rejects_unknown_values() {
+        let args = CliArgs::try_parse_from(["apbu-first-officer"]).unwrap();
+        assert_eq!(args.mode, None);
+        assert!(CliArgs::try_parse_from(["apbu-first-officer", "--mode", "tablet"]).is_err());
+    }
+
+    #[test]
+    fn existing_cli_flags_still_parse_with_mode() {
+        let args = CliArgs::try_parse_from([
+            "apbu-first-officer",
+            "--replay",
+            "logs/run3_snap.log",
+            "--speed",
+            "2.0",
+            "--start-sec",
+            "12.5",
+            "--role",
+            "pilot",
+            "--no-audio",
+            "--silent",
+            "--reset-hud",
+            "--mode",
+            "mobile",
+        ])
+        .unwrap();
+        assert_eq!(args.replay, Some(PathBuf::from("logs/run3_snap.log")));
+        assert!((args.speed - 2.0).abs() < 1e-6);
+        assert!((args.start_sec - 12.5).abs() < 1e-6);
+        assert_eq!(args.role, ReplayRoleArg::Pilot);
+        assert!(args.no_audio);
+        assert!(args.silent);
+        assert!(args.reset_hud);
+        assert_eq!(args.mode, Some(LaunchModeArg::Mobile));
     }
 }

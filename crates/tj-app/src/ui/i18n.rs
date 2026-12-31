@@ -1,4 +1,6 @@
-use tj_core::{FlightPhase, GuidanceTier, RoleMode, UiLanguage, VoicePackId};
+use tj_core::{FlightPhase, GuidanceTier, NavDisplayMode, RoleMode, UiLanguage, VoicePackId};
+
+use crate::mobile::MobileConnectionState;
 
 #[inline]
 pub const fn tr<'a>(lang: UiLanguage, zh: &'a str, en: &'a str) -> &'a str {
@@ -70,6 +72,51 @@ pub const fn tier_short(tier: GuidanceTier, lang: UiLanguage) -> &'static str {
         (GuidanceTier::Minimal, UiLanguage::EnUs) => "MIN",
         (GuidanceTier::Standard, UiLanguage::EnUs) => "STD",
         (GuidanceTier::Detailed, UiLanguage::EnUs) => "DET",
+    }
+}
+
+pub const fn nav_mode_label(mode: NavDisplayMode, lang: UiLanguage) -> &'static str {
+    match (mode, lang) {
+        (NavDisplayMode::Choosing, UiLanguage::ZhCn) => "尚未选择导航模式",
+        (NavDisplayMode::Choosing, UiLanguage::EnUs) => "No mode selected",
+        (NavDisplayMode::Hud, UiLanguage::ZhCn) => "桌面 HUD 模式",
+        (NavDisplayMode::Hud, UiLanguage::EnUs) => "Desktop HUD",
+        (NavDisplayMode::Mobile, UiLanguage::ZhCn) => "手机航空导航仪",
+        (NavDisplayMode::Mobile, UiLanguage::EnUs) => "Mobile Navigator",
+    }
+}
+
+pub const fn mobile_connection_label(state: MobileConnectionState, lang: UiLanguage) -> &'static str {
+    match (state, lang) {
+        (MobileConnectionState::Waiting, UiLanguage::ZhCn) => "等待手机连接",
+        (MobileConnectionState::Waiting, UiLanguage::EnUs) => "Waiting for phone",
+        (MobileConnectionState::Connected, UiLanguage::ZhCn) => "已连接",
+        (MobileConnectionState::Connected, UiLanguage::EnUs) => "Connected",
+        (MobileConnectionState::Fallback, UiLanguage::ZhCn) => "断连回退",
+        (MobileConnectionState::Fallback, UiLanguage::EnUs) => "Fallback to PC",
+    }
+}
+
+/// Compact status tag shown in the tray menu/tooltip for the current navigation mode.
+pub const fn nav_status_tag(
+    mode: NavDisplayMode,
+    connection: MobileConnectionState,
+    lang: UiLanguage,
+) -> &'static str {
+    match (mode, lang) {
+        (NavDisplayMode::Choosing, UiLanguage::ZhCn) => "未选择模式",
+        (NavDisplayMode::Choosing, UiLanguage::EnUs) => "No Mode",
+        (NavDisplayMode::Hud, _) => "HUD",
+        (NavDisplayMode::Mobile, UiLanguage::ZhCn) => match connection {
+            MobileConnectionState::Waiting => "手机导航·待连接",
+            MobileConnectionState::Connected => "手机导航·已连接",
+            MobileConnectionState::Fallback => "手机导航·断连回退",
+        },
+        (NavDisplayMode::Mobile, UiLanguage::EnUs) => match connection {
+            MobileConnectionState::Waiting => "Mobile · Waiting",
+            MobileConnectionState::Connected => "Mobile · Connected",
+            MobileConnectionState::Fallback => "Mobile · Fallback",
+        },
     }
 }
 

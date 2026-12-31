@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::{bounded, Receiver, Sender};
 use global_hotkey::GlobalHotKeyEvent;
-use tj_core::{AttachStatus, FlightPhase, RoleMode, SessionMode, UserConfig};
+use tj_core::{AttachStatus, FlightPhase, NavDisplayMode, RoleMode, SessionMode, UserConfig};
 use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -18,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config_store::{AppConfigStore, ShellSyncSink, UiNotify};
+use crate::mobile::MobileConnectionState;
 
 pub use hotkeys::{HotkeyAction, HotkeyConflict, HotkeyRegStatus, HotkeyRegistry};
 pub use single_instance::{register_activate_message, SingleInstanceGuard};
@@ -36,6 +37,10 @@ pub enum ShellCommand {
         crew_count: u8,
         phase: FlightPhase,
         muted: bool,
+    },
+    SyncMobileState {
+        mode: NavDisplayMode,
+        connection: MobileConnectionState,
     },
     ApplyHotkeys(UserConfig),
     SuspendAllHotkeys,
@@ -176,6 +181,7 @@ fn disabled_replay_statuses() -> HashMap<HotkeyAction, HotkeyRegStatus> {
 enum InternalEvent {
     Menu(tray_icon::menu::MenuId),
     TrayClick,
+    TrayDoubleClick,
     Hotkey(u32),
 }
 
@@ -189,6 +195,8 @@ fn run_shell_thread(
 ) {
     let tid = unsafe { GetCurrentThreadId() };
     *tid_slot.lock().unwrap_or_else(|e| e.into_inner()) = tid;
+    // Publish thread_id BEFORE tray/hotkey init so slow startup never blocks shutdown.
+    let _ = tid_tx.send(tid);
     let activate_msg = register_activate_message();
 
     let (ev_tx, ev_rx) = bounded::<InternalEvent>(64);
@@ -208,12 +216,17 @@ fn run_shell_thread(
             button: MouseButton::Left,
             button_state: MouseButtonState::Up,
             ..
+        } => {
+            let _ = ev_tray.try_send(InternalEvent::TrayClick);
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_APP_SHELL_CMD, WPARAM(0), LPARAM(0));
+            }
         }
-        | TrayIconEvent::DoubleClick {
+        TrayIconEvent::DoubleClick {
             button: MouseButton::Left,
             ..
         } => {
-            let _ = ev_tray.try_send(InternalEvent::TrayClick);
+            let _ = ev_tray.try_send(InternalEvent::TrayDoubleClick);
             unsafe {
                 let _ = PostThreadMessageW(tid, WM_APP_SHELL_CMD, WPARAM(0), LPARAM(0));
             }
@@ -234,7 +247,12 @@ fn run_shell_thread(
     }
 
     let initial_cfg = store.snapshot();
-    let tray = match TrayController::build(&initial_cfg, store.is_hud_locked()) {
+    let tray = match TrayController::build(
+        &initial_cfg,
+        store.is_hud_locked(),
+        store.nav_display_mode(),
+        MobileConnectionState::Waiting,
+    ) {
         Ok(t) => Some(t),
         Err(err) => {
             tracing::error!(%err, "failed to create system tray icon");
@@ -259,7 +277,6 @@ fn run_shell_thread(
         None
     };
 
-    let _ = tid_tx.send(tid);
     tracing::info!(tid, enable_hotkeys, "T5 Win32 shell thread started");
 
     // Blocking GetMessageW pump — 0.0% idle CPU.
@@ -270,8 +287,17 @@ fn run_shell_thread(
             break;
         }
         if msg.message == activate_msg && activate_msg != 0 {
-            tracing::info!("received single-instance activation message; opening settings");
-            store.notify_ui(UiNotify::OpenSettings);
+            let mode = store.nav_display_mode();
+            if matches!(mode, NavDisplayMode::Choosing | NavDisplayMode::Mobile) {
+                tracing::info!(
+                    ?mode,
+                    "received single-instance activation message; opening mode chooser / QR"
+                );
+                store.notify_ui(UiNotify::OpenModeChooser);
+            } else {
+                tracing::info!("received single-instance activation message; opening settings");
+                store.notify_ui(UiNotify::OpenSettings);
+            }
             continue;
         }
         if msg.message == WM_APP_SHELL_CMD {
@@ -327,6 +353,17 @@ fn drain_commands(
                     t.sync_status(&attach, role, session, crew_count, phase, muted);
                 }
             }
+            ShellCommand::SyncMobileState { mode, connection } => {
+                if let Some(t) = tray {
+                    let cfg = store.snapshot();
+                    t.sync_mobile_state(
+                        mode,
+                        connection,
+                        cfg.mobile.lite_hud_enabled,
+                        cfg.hud.visible,
+                    );
+                }
+            }
             ShellCommand::ApplyHotkeys(cfg) => {
                 if let Some(reg) = hotkeys.as_mut() {
                     let statuses = reg.apply_config(&cfg.hotkeys);
@@ -366,7 +403,20 @@ fn drain_internal_events(
     while let Ok(ev) = ev_rx.try_recv() {
         match ev {
             InternalEvent::TrayClick => {
-                store.notify_ui(UiNotify::OpenSettings);
+                // While no navigation mode has been chosen yet (e.g. `--silent` startup), a tray
+                // click opens the mode chooser; otherwise it keeps the established Settings shortcut.
+                if store.nav_display_mode() == NavDisplayMode::Choosing {
+                    store.notify_ui(UiNotify::OpenModeChooser);
+                } else {
+                    store.notify_ui(UiNotify::OpenSettings);
+                }
+            }
+            InternalEvent::TrayDoubleClick => {
+                // On Windows a double-click also emits a single click first; ignore the second
+                // event so we never pop both Settings and Mode Chooser simultaneously.
+                if store.nav_display_mode() == NavDisplayMode::Choosing {
+                    store.notify_ui(UiNotify::OpenModeChooser);
+                }
             }
             InternalEvent::Menu(id) => {
                 let Some(t) = tray else { continue };
@@ -375,6 +425,7 @@ fn drain_internal_events(
                 };
                 match action {
                     TrayAction::OpenSettings => store.notify_ui(UiNotify::OpenSettings),
+                    TrayAction::OpenModeChooser => store.notify_ui(UiNotify::OpenModeChooser),
                     TrayAction::ToggleHudVisible => store.toggle_hud_visible(),
                     TrayAction::ToggleDragLock => {
                         store.toggle_hud_locked();
